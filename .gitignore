@@ -5,6 +5,8 @@ __pycache__/
 outputs/
 sessions/
 LiveJam.app/
+FretPositive.app/
+.hillclimb_artifacts/
 live_jam/live_jam
 jam_bench/render_chicago_guitar
 jam_bench/midi_render
