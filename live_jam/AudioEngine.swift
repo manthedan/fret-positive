@@ -266,6 +266,7 @@ private struct QueuedAction {
 
 final class LiveJamEngine: @unchecked Sendable {
     let engine = AVAudioEngine()
+    private let inputEngine = AVAudioEngine()
     let drums = AVAudioUnitSampler()
     var studioDrums: StudioDrumRack?
     var studioDrumNode: AVAudioSourceNode?
@@ -348,6 +349,8 @@ final class LiveJamEngine: @unchecked Sendable {
     var ear: LiveMusicalEar!
     var brain: LiveBandBrain!
     var onHudUpdate: ((EarFrame, BandDecision?) -> Void)?
+    var onGuitarVisualUpdate: ((Int?, Double, String?, [Int], Bool, Double) -> Void)?
+    var onScheduledBandNotes: (([ScheduledMIDIEvent]) -> Void)?
     var onJamClockStarted: ((Double, Double) -> Void)?
     var onTrackActivity: ((String) -> Void)?
     var onRouteChanged: (() -> Void)?
@@ -356,6 +359,7 @@ final class LiveJamEngine: @unchecked Sendable {
     var onEndingComplete: (() -> Void)?
     var suppressConsoleLogs: Bool = false
     var couchMode: Bool = false
+    private var isMicOnlyMonitor: Bool = false
 
     static func resolveStudioKitURL() -> URL? {
         let exeDir = URL(fileURLWithPath: CommandLine.arguments[0]).deletingLastPathComponent()
@@ -531,81 +535,105 @@ final class LiveJamEngine: @unchecked Sendable {
             windsSourceLabel = style == .orchestra ? "Apple GM Flute" : "Standby"
         }
 
+        try engine.start()
+
         if attachMicTap {
-            guard checkMicrophoneAuthorized() else {
-                throw NSError(domain: "LiveJam", code: 10, userInfo: [
-                    NSLocalizedDescriptionKey: "Microphone access denied. Enable it in System Settings -> Privacy & Security -> Microphone."
-                ])
-            }
-            let inNode = engine.inputNode
-            // Smart Bluetooth-mic avoidance: bind inputNode's AUHAL to Mac Built-In Mic / USB interface
-            // whenever default input is AirPods/Bluetooth (or user selected a specific mic!), keeping AirPods in hi-fi stereo A2DP!
-            let (chosenIn, avoidedBT) = resolvePreferredInputDevice(requestedID: preferredInputDeviceID)
-            avoidedBluetoothMicName = avoidedBT
-            if let chosen = chosenIn {
-                inputDeviceLabel = chosen.name
-                let sysDefIn = getDefaultInputDeviceID()
-                if chosen.id != sysDefIn, let au = inNode.audioUnit {
-                    var devID = chosen.id
-                    let bindErr = AudioUnitSetProperty(
-                        au,
-                        kAudioOutputUnitProperty_CurrentDevice,
-                        kAudioUnitScope_Global,
-                        0,
-                        &devID,
-                        UInt32(MemoryLayout<AudioDeviceID>.size)
-                    )
-                    if bindErr != noErr && !suppressConsoleLogs {
-                        fputs("  [Audio] Warning: could not bind input device '\(chosen.name)' (OSStatus \(bindErr)); using system default.\n", stderr)
-                    }
-                }
-            }
-            let tapInFmt = inNode.outputFormat(forBus: 0)
-            guard tapInFmt.channelCount > 0 && tapInFmt.sampleRate > 0 else {
-                throw NSError(domain: "LiveJam", code: 11, userInfo: [
-                    NSLocalizedDescriptionKey: "No active audio input device detected (channels=\(tapInFmt.channelCount), rate=\(tapInFmt.sampleRate))."
-                ])
-            }
-            sampleRate = tapInFmt.sampleRate
-
-            if let dir = recordDir {
-                try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-                let wavURL = dir.appendingPathComponent("mic_dry.wav")
-                let settings: [String: Any] = [
-                    AVFormatIDKey: kAudioFormatLinearPCM,
-                    AVSampleRateKey: sampleRate,
-                    AVNumberOfChannelsKey: 1,
-                    AVLinearPCMBitDepthKey: 16,
-                    AVLinearPCMIsFloatKey: false,
-                    AVLinearPCMIsBigEndianKey: false,
-                ]
-                let fmtMono = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: sampleRate, channels: 1, interleaved: false)
-                let rf = try AVAudioFile(forWriting: wavURL, settings: settings, commonFormat: .pcmFormatFloat32, interleaved: false)
-                recordQueue.sync {
-                    self.recordFormat = fmtMono
-                    self.recordFile = rf
-                    self.recordFramesWritten = 0
-                }
-                recordedFileURL = wavURL
-            }
-
-            inNode.installTap(onBus: 0, bufferSize: 512, format: nil) { [weak self] buf, when in
-                self?.onAudioTapCallback(buf: buf, when: when)
-            }
-            micTapInstalled = true
-
-            configChangeObserver = NotificationCenter.default.addObserver(
-                forName: .AVAudioEngineConfigurationChange,
-                object: engine,
-                queue: nil
-            ) { [weak self] _ in
-                self?.onRouteChanged?()
-            }
+            try setupAndStartInputEngine(recordDir: recordDir, preferredInputDeviceID: preferredInputDeviceID)
         } else {
             sampleRate = outRate
         }
+        return sampleRate
+    }
 
-        try engine.start()
+    /// Starts ONLY the dedicated microphone capture engine (zero backing audio!) for instant Solo Rousseau Piano visualization!
+    func startMicOnlyMonitor(preferredInputDeviceID: AudioDeviceID? = nil) throws -> Double {
+        isMicOnlyMonitor = true
+        let sr = try setupAndStartInputEngine(recordDir: nil, preferredInputDeviceID: preferredInputDeviceID)
+        let now = ProcessInfo.processInfo.systemUptime
+        sessionQueue.sync {
+            hopAccumulator.removeAll(keepingCapacity: true)
+            hopReadOffset = 0
+            nextHopStartSec = nil
+            _ = sessionFSM.send(.beginJamCountIn, atSec: 0)
+            _ = sessionFSM.send(.startJam(startHostSec: now), atSec: 0)
+        }
+        return sr
+    }
+
+    /// Dedicated separate `inputEngine` for mic capture!
+    /// Never touches `engine.outputNode`, so binding MacBook Pro Microphone while AirPods are active
+    /// succeeds cleanly with ZERO CoreAudio aggregate-device error and ZERO AirPods 16 kHz HFP downgrade!
+    @discardableResult
+    private func setupAndStartInputEngine(recordDir: URL?, preferredInputDeviceID: AudioDeviceID?) throws -> Double {
+        guard checkMicrophoneAuthorized() else {
+            throw NSError(domain: "LiveJam", code: 10, userInfo: [
+                NSLocalizedDescriptionKey: "Microphone access denied. Enable it in System Settings -> Privacy & Security -> Microphone."
+            ])
+        }
+        let inNode = inputEngine.inputNode
+        let (chosenIn, avoidedBT) = resolvePreferredInputDevice(requestedID: preferredInputDeviceID)
+        avoidedBluetoothMicName = avoidedBT
+        if let chosen = chosenIn {
+            inputDeviceLabel = chosen.name
+            let sysDefIn = getDefaultInputDeviceID()
+            if chosen.id != sysDefIn, let au = inNode.audioUnit {
+                var devID = chosen.id
+                let bindErr = AudioUnitSetProperty(
+                    au,
+                    kAudioOutputUnitProperty_CurrentDevice,
+                    kAudioUnitScope_Global,
+                    0,
+                    &devID,
+                    UInt32(MemoryLayout<AudioDeviceID>.size)
+                )
+                if bindErr != noErr && !suppressConsoleLogs {
+                    fputs("  [Audio] Warning: could not bind input device '\(chosen.name)' (OSStatus \(bindErr)); using system default.\n", stderr)
+                }
+            }
+        }
+        let tapInFmt = inNode.outputFormat(forBus: 0)
+        guard tapInFmt.channelCount > 0 && tapInFmt.sampleRate > 0 else {
+            throw NSError(domain: "LiveJam", code: 11, userInfo: [
+                NSLocalizedDescriptionKey: "No active audio input device detected (channels=\(tapInFmt.channelCount), rate=\(tapInFmt.sampleRate))."
+            ])
+        }
+        sampleRate = tapInFmt.sampleRate
+
+        if let dir = recordDir {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            let wavURL = dir.appendingPathComponent("mic_dry.wav")
+            let settings: [String: Any] = [
+                AVFormatIDKey: kAudioFormatLinearPCM,
+                AVSampleRateKey: sampleRate,
+                AVNumberOfChannelsKey: 1,
+                AVLinearPCMBitDepthKey: 16,
+                AVLinearPCMIsFloatKey: false,
+                AVLinearPCMIsBigEndianKey: false,
+            ]
+            let fmtMono = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: sampleRate, channels: 1, interleaved: false)
+            let rf = try AVAudioFile(forWriting: wavURL, settings: settings, commonFormat: .pcmFormatFloat32, interleaved: false)
+            recordQueue.sync {
+                self.recordFormat = fmtMono
+                self.recordFile = rf
+                self.recordFramesWritten = 0
+            }
+            recordedFileURL = wavURL
+        }
+
+        inNode.installTap(onBus: 0, bufferSize: 512, format: nil) { [weak self] buf, when in
+            self?.onAudioTapCallback(buf: buf, when: when)
+        }
+        micTapInstalled = true
+
+        configChangeObserver = NotificationCenter.default.addObserver(
+            forName: .AVAudioEngineConfigurationChange,
+            object: engine,
+            queue: nil
+        ) { [weak self] _ in
+            self?.onRouteChanged?()
+        }
+
+        try inputEngine.start()
         return sampleRate
     }
 
@@ -947,7 +975,10 @@ final class LiveJamEngine: @unchecked Sendable {
     func startLiveJam(cancelCheck: (() -> Bool)? = nil) {
         sessionQueue.sync {
             _ = sessionFSM.send(.beginJamCountIn, atSec: 0)
-            brain.onEmitEvents = { [weak self] events in self?.enqueueEvents(events) }
+            brain.onEmitEvents = { [weak self] events in
+                self?.enqueueEvents(events)
+                self?.onScheduledBandNotes?(events)
+            }
             brain.onCancelBarSlice = { [weak self] barIdx, fromSlot in self?.cancelBarSlice(barIdx: barIdx, fromSlot: fromSlot) }
             brain.onCancelEventsAfterTime = { [weak self] cutoff in self?.cancelEventsAfterTime(cutoff) }
         }
@@ -1029,7 +1060,8 @@ final class LiveJamEngine: @unchecked Sendable {
             configChangeObserver = nil
         }
         if micTapInstalled {
-            engine.inputNode.removeTap(onBus: 0)
+            inputEngine.inputNode.removeTap(onBus: 0)
+            inputEngine.stop()
             micTapInstalled = false
         }
 
@@ -1221,18 +1253,24 @@ final class LiveJamEngine: @unchecked Sendable {
             hopAccumulator.withUnsafeBufferPointer { fullBuf in
                 let slice = UnsafeBufferPointer(start: fullBuf.baseAddress! + startOffset, count: hopN)
                 let (ef, completedBars) = ear.processHop(slice, rawTimeSec: hopEndJam)
-                for bar in completedBars { brain.onBarComplete(bar) }
-                brain.ensureBarScheduledAhead(forNowJamSec: nowJam, lookaheadSec: 0.16)
-                brain.onFrame(ef, nowJamSec: nowJam)
-                if let stopAt = brain.endingStopTimeSec, sessionFSM.endingStopAtJamSec == nil {
-                    _ = sessionFSM.send(.scheduleEnding(stopAtJamSec: stopAt), atSec: nowJam)
+                if !isMicOnlyMonitor, let b = brain {
+                    for bar in completedBars { b.onBarComplete(bar) }
+                    b.ensureBarScheduledAhead(forNowJamSec: nowJam, lookaheadSec: 0.16)
+                    b.onFrame(ef, nowJamSec: nowJam)
+                    if let stopAt = b.endingStopTimeSec, sessionFSM.endingStopAtJamSec == nil {
+                        _ = sessionFSM.send(.scheduleEnding(stopAtJamSec: stopAt), atSec: nowJam)
+                    }
                 }
                 latestFrame = ef
             }
         }
         // Emit the NEWEST frame in this buffer (never the 100ms-stale first hop!)
         if let ef = latestFrame {
-            onHudUpdate?(ef, brain.decisions.last)
+            onHudUpdate?(ef, isMicOnlyMonitor ? nil : brain?.decisions.last)
+            if let visCb = onGuitarVisualUpdate {
+                let liveChord = ef.isSilent ? nil : ear.currentLiveChord()
+                visCb(ef.f0Midi, ef.f0Conf, liveChord?.name, liveChord?.midiNotes ?? [], ef.onset, ef.fastEnergy)
+            }
         }
         // Periodically compact read cursor to avoid unbounded growth
         if hopReadOffset >= hopN * 8 {

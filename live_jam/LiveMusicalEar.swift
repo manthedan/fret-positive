@@ -109,6 +109,9 @@ final class LiveMusicalEar {
     private var freqs: [Float]
     private var binPitchClass: [Int]
     private var chromaScratch = [Double](repeating: 0.0, count: 12)
+    private var bassChromaScratch = [Double](repeating: 0.0, count: 12)
+    private var smoothedChroma = [Double](repeating: 0.0, count: 12)
+    private var smoothedBassChroma = [Double](repeating: 0.0, count: 12)
     private var fluxRing = [Double](repeating: 0.0, count: 45)
     private var fluxCount = 0
     private var fluxWriteIdx = 0
@@ -423,20 +426,30 @@ final class LiveMusicalEar {
         }
 
         // 4) Acoustic-Ready Comping vs. Lead Role Classifier (zero heap alloc + octave/entropy guard!)
-        for k in 0..<12 { chromaScratch[k] = 0.0 }
+        for k in 0..<12 { chromaScratch[k] = 0.0; bassChromaScratch[k] = 0.0 }
         var loEnergy = 0.0
         var hiEnergy = 0.0
         for i in 1...halfN {
             let f = freqs[i]
             let p2 = Double(mag[i] * mag[i])
             let pc = binPitchClass[i]
-            if pc >= 0 { chromaScratch[pc] += p2 }
+            if pc >= 0 {
+                chromaScratch[pc] += p2
+                if f >= 75.0 && f <= 260.0 { bassChromaScratch[pc] += p2 }
+            }
             if f >= 80.0 && f <= 2500.0 {
                 loEnergy += p2
                 if f >= 400.0 { hiEnergy += p2 }
             }
         }
         let cSum = chromaScratch.reduce(0.0, +) + 1e-12
+        let bSum = bassChromaScratch.reduce(0.0, +) + 1e-12
+        for k in 0..<12 {
+            let nc = chromaScratch[k] / cSum
+            let nb = bassChromaScratch[k] / bSum
+            smoothedChroma[k] = isSilent ? smoothedChroma[k] * 0.72 : (0.38 * nc + 0.62 * smoothedChroma[k])
+            smoothedBassChroma[k] = isSilent ? smoothedBassChroma[k] * 0.72 : (0.38 * nb + 0.62 * smoothedBassChroma[k])
+        }
         var chromaEnt = 0.0
         for k in 0..<12 {
             let p = chromaScratch[k] / cSum
@@ -683,5 +696,30 @@ final class LiveMusicalEar {
         let hz = sampleRate / max(tauF, 1.0)
         let conf = min(1.0, max(0.0, 1.0 - val))
         return (hz, conf)
+    }
+
+    /// Fast real-time chord estimator from smoothed 12-tone harmonic + bass chroma (used by Rousseau visualizer!).
+    func currentLiveChord() -> (name: String, midiNotes: [Int])? {
+        let total = smoothedChroma.reduce(0.0, +)
+        guard total > 0.15 else { return nil }
+        let names = ["C", "C#", "D", "Eb", "E", "F", "F#", "G", "Ab", "A", "Bb", "B"]
+        var bestScore = -1e9
+        var bestRoot = 0
+        var bestIsMinor = false
+        for r in 0..<12 {
+            let sMaj = 1.15 * smoothedChroma[r] + 0.95 * smoothedChroma[(r + 4) % 12] + 0.85 * smoothedChroma[(r + 7) % 12]
+                - 0.25 * smoothedChroma[(r + 3) % 12] - 0.20 * smoothedChroma[(r + 1) % 12]
+                + 0.45 * smoothedBassChroma[r]
+            if sMaj > bestScore { bestScore = sMaj; bestRoot = r; bestIsMinor = false }
+            let sMin = 1.15 * smoothedChroma[r] + 0.95 * smoothedChroma[(r + 3) % 12] + 0.85 * smoothedChroma[(r + 7) % 12]
+                - 0.25 * smoothedChroma[(r + 4) % 12] - 0.20 * smoothedChroma[(r + 1) % 12]
+                + 0.45 * smoothedBassChroma[r]
+            if sMin > bestScore { bestScore = sMin; bestRoot = r; bestIsMinor = true }
+        }
+        guard bestScore > 0.36 else { return nil }
+        let base = 48 + bestRoot // C3..B3 root
+        let third = bestIsMinor ? 3 : 4
+        let notes = [base, base + third, base + 7, base + 12]
+        return (names[bestRoot] + (bestIsMinor ? "m" : ""), notes)
     }
 }
