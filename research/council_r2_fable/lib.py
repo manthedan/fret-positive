@@ -1,7 +1,8 @@
 import numpy as np, soundfile as sf, os
 from scipy.signal import lfilter
 SR=48000
-FX='/private/tmp/claude-501/-Users-macthedan--t3-scratch-2026-11-23-our-mockery-app-has-made-b957728e/7eb06b61-67b2-4b6f-8139-555be81aec88/scratchpad/fx'
+# Synthetic fixture dir (*.f32 + *.gt.csv); memo.wav lives in its parent.
+FX=os.environ.get('COUNCIL_FX_DIR', os.path.join(os.path.dirname(os.path.abspath(__file__)), 'fx'))
 SP=os.path.dirname(FX)
 REAL={
  'solo':os.path.expanduser('~/Documents/LiveJamSessions/solo_20261124_001256/mic_dry.wav'),
