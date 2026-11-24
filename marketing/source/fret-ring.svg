@@ -1,0 +1,45 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 400" role="img" aria-label="The beat ring: a chord in the middle, four beats counted around it">
+  <style>
+    .fr-arc { stroke-dasharray: 100; stroke-dashoffset: 100; animation: fr-sweep 1.9048s linear infinite; }
+    .fr-dot { fill: none; stroke: var(--on-disc, #fff8ec); stroke-width: 3; animation: fr-beat 1.9048s steps(1, end) infinite; }
+    .fr-dot:nth-of-type(2) { animation-delay: 0.4762s; }
+    .fr-dot:nth-of-type(3) { animation-delay: 0.9524s; }
+    .fr-dot:nth-of-type(4) { animation-delay: 1.4286s; }
+    .fr-chord { opacity: 0; animation: fr-chord 7.619s steps(1, end) infinite; }
+    .fr-chord:nth-of-type(2) { animation-delay: 1.9048s; }
+    .fr-chord:nth-of-type(3) { animation-delay: 3.8095s; }
+    .fr-chord:nth-of-type(4) { animation-delay: 5.7143s; }
+    .fr-wave { animation: fr-breathe 1.9048s ease-in-out infinite; transform-origin: 200px 200px; }
+    @keyframes fr-sweep { to { stroke-dashoffset: 0; } }
+    @keyframes fr-beat { 0% { fill: var(--glow, #fccc7a); stroke: var(--glow, #fccc7a); } 25%, 100% { fill: none; stroke: var(--on-disc, #fff8ec); } }
+    @keyframes fr-chord { 0% { opacity: 1; } 25%, 100% { opacity: 0; } }
+    @keyframes fr-breathe { 0%, 100% { transform: scale(1); opacity: 0.55; } 12% { transform: scale(1.025); opacity: 0.9; } }
+    @media (prefers-reduced-motion: reduce) {
+      .fr-arc { animation: none; stroke-dashoffset: 32; }
+      .fr-dot, .fr-wave { animation: none; }
+      .fr-dot:nth-of-type(3) { fill: var(--glow, #fccc7a); stroke: var(--glow, #fccc7a); }
+      .fr-chord { animation: none; }
+      .fr-chord:nth-of-type(1) { opacity: 1; }
+    }
+  </style>
+  <g fill="none" stroke="var(--glow, #fccc7a)">
+    <circle class="fr-wave" cx="200" cy="200" r="190" stroke-width="1" opacity="0.5" />
+    <circle cx="200" cy="200" r="176" stroke-width="1" opacity="0.28" />
+  </g>
+  <circle cx="200" cy="200" r="158" fill="none" stroke="var(--rule, #3a2a20)" stroke-width="9" />
+  <circle class="fr-arc" cx="200" cy="200" r="158" fill="none" stroke="var(--glow, #fccc7a)" stroke-width="9" stroke-linecap="round" pathLength="100" transform="rotate(-90 200 200)" />
+  <circle cx="200" cy="200" r="132" fill="var(--disc, #1e120e)" />
+  <text x="200" y="128" text-anchor="middle" font-family="var(--font-sans, sans-serif)" font-size="15" font-weight="700" letter-spacing="2.4" fill="var(--glow, #fccc7a)">BAR</text>
+  <g font-family="var(--font-serif, Georgia, serif)" font-size="126" font-weight="700" text-anchor="middle" fill="var(--on-disc, #fff8ec)">
+    <text class="fr-chord" x="200" y="244">D</text>
+    <text class="fr-chord" x="200" y="244">A<tspan font-size="62" dy="0">m</tspan></text>
+    <text class="fr-chord" x="200" y="244">C</text>
+    <text class="fr-chord" x="200" y="244">G</text>
+  </g>
+  <g>
+    <circle class="fr-dot" cx="155" cy="284" r="8" />
+    <circle class="fr-dot" cx="185" cy="284" r="8" />
+    <circle class="fr-dot" cx="215" cy="284" r="8" />
+    <circle class="fr-dot" cx="245" cy="284" r="8" />
+  </g>
+</svg>
