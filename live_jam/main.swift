@@ -368,7 +368,19 @@ func runSelfTests() {
     check(autoPicked?.id == 20 && avoided == "AirPods Pro" && manualPicked?.id == 10 && avoidedManual == nil && !realInputs.isEmpty,
           "14. Smart BT-mic avoidance (AirPods -> \(autoPicked?.name ?? "nil") | real inputs found=\(realInputs.count))")
 
-    print("\nSelf-test result: \(failures == 0 ? "ALL 14 PASSED" : "\(failures) FAILED")")
+    // 15) Guaranteed Nod/Answer cue + Orchestra Bar-1 5-bus presence (Horns + Flute audible from Bar 1!)
+    let nodBrain = LiveBandBrain(bpm: 126.0, style: .orchestra, rootMidi: 38, keyName: "D")
+    nodBrain.scheduleOpeningBar()
+    let bar0HasHorns = nodBrain.allScheduledEvents.contains { $0.barIdx == 0 && $0.track == "horns" }
+    let bar0HasWinds = nodBrain.allScheduledEvents.contains { $0.barIdx == 0 && $0.track == "winds" }
+    _ = nodBrain.requestNodAnswer(nowJamSec: 0.8) // Locks featured answer for Bar 2 (idx 1)
+    nodBrain.ensureBarScheduledAhead(forNowJamSec: nodBrain.barSec - 0.1, lookaheadSec: 0.16, maxBars: 4)
+    let bar1NodFlute = nodBrain.allScheduledEvents.filter { $0.barIdx == 1 && $0.track == "winds" && $0.logicalSlot >= 4 }.count
+    let bar1NodMode = nodBrain.decisions.last?.mode ?? ""
+    check(bar0HasHorns && bar0HasWinds && bar1NodFlute >= 4 && bar1NodMode == "lick_answer",
+          "15. Guaranteed Nod cue & Bar-1 5-bus Orchestra (bar1Horns=\(bar0HasHorns), bar1Flute=\(bar0HasWinds), nodFluteNotes=\(bar1NodFlute))")
+
+    print("\nSelf-test result: \(failures == 0 ? "ALL 15 PASSED" : "\(failures) FAILED")")
     exit(failures == 0 ? 0 : 1)
 }
 

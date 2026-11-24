@@ -560,7 +560,13 @@ struct JamStudioView: View {
                         .font(.system(size: 11, weight: .heavy, design: .monospaced))
                         .foregroundColor(.white.opacity(0.6))
                     Spacer()
-                    Toggle("Record", isOn: $vm.recordSession)
+                    Toggle("Couch", isOn: $vm.couchMode)
+                        .toggleStyle(.checkbox)
+                        .font(.system(size: 11))
+                        .foregroundColor(vm.couchMode ? accentAmber : .white.opacity(0.7))
+                        .disabled(vm.isLiveOrBusy)
+                        .help("Speaker Bleed Guard: raises mic gate & lowers speaker spill when jamming without headphones")
+                    Toggle("Rec", isOn: $vm.recordSession)
                         .toggleStyle(.checkbox)
                         .font(.system(size: 11))
                         .foregroundColor(.white.opacity(0.7))
@@ -569,6 +575,7 @@ struct JamStudioView: View {
 
                 LazyVGrid(columns: [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)], spacing: 8) {
                     cuePadButton(title: "Nod / Answer", keyHint: "SPACE", icon: "sparkles", color: accentCyan, action: vm.cueNodAnswer)
+                        .help("Nod at the band: triggers a featured Flute + Horn / Brass melodic answer & drum fill on Beat 2 or next bar!")
                     cuePadButton(title: "Breakdown", keyHint: "B", icon: "arrow.down.to.line", color: accentAmber, action: vm.cueBreakdown)
                     cuePadButton(title: "Shared Ending", keyHint: "E", icon: "flag.checkered", color: accentRose, action: vm.cueSharedEnding)
                     cuePadButton(title: "Reset Riff", keyHint: "R", icon: "arrow.counterclockwise", color: Color.white.opacity(0.75), action: vm.cueResetRiff)
@@ -631,41 +638,51 @@ struct JamStudioView: View {
             }
 
             mixerChannelStrip(
+                trackKey: "drums",
                 title: vm.style == .orchestra ? "Percussion" : "Drums",
                 subtitle: vm.drumSourceLabel,
                 shortcut: nil,
+                isUnusedInStyle: false,
                 muted: $vm.drumsMuted,
                 volume: $vm.drumsVolume,
                 color: accentAmber
             )
             mixerChannelStrip(
+                trackKey: "bass",
                 title: vm.style == .orchestra ? "Contrabass" : "Bass",
                 subtitle: vm.bassSourceLabel,
                 shortcut: nil,
+                isUnusedInStyle: false,
                 muted: $vm.bassMuted,
                 volume: $vm.bassVolume,
                 color: accentEmerald
             )
             mixerChannelStrip(
+                trackKey: "keys",
                 title: vm.style == .orchestra ? "Strings" : "Rhodes Keys",
                 subtitle: vm.keysSourceLabel,
                 shortcut: "M",
+                isUnusedInStyle: false,
                 muted: $vm.keysMuted,
                 volume: $vm.keysVolume,
                 color: accentCyan
             )
             mixerChannelStrip(
+                trackKey: "horns",
                 title: vm.style == .orchestra ? "French Horns" : "Horn Section",
-                subtitle: vm.hornsSourceLabel,
+                subtitle: vm.style == .neosoul ? "Unused in Neo-Soul" : vm.hornsSourceLabel,
                 shortcut: "H",
+                isUnusedInStyle: vm.style == .neosoul,
                 muted: $vm.hornsMuted,
                 volume: $vm.hornsVolume,
                 color: Color(red: 0.96, green: 0.54, blue: 0.32)
             )
             mixerChannelStrip(
+                trackKey: "winds",
                 title: "Solo Flute",
-                subtitle: vm.windsSourceLabel,
+                subtitle: vm.style == .orchestra ? vm.windsSourceLabel : "Orchestra mode only",
                 shortcut: "W",
+                isUnusedInStyle: vm.style != .orchestra,
                 muted: $vm.windsMuted,
                 volume: $vm.windsVolume,
                 color: Color(red: 0.72, green: 0.62, blue: 0.98)
@@ -685,44 +702,58 @@ struct JamStudioView: View {
         .overlay(RoundedRectangle(cornerRadius: 14).stroke(panelBorder, lineWidth: 1))
     }
 
-    private func mixerChannelStrip(title: String, subtitle: String, shortcut: String?, muted: Binding<Bool>, volume: Binding<Double>, color: Color) -> some View {
-        VStack(alignment: .leading, spacing: 5) {
+    private func mixerChannelStrip(trackKey: String, title: String, subtitle: String, shortcut: String?, isUnusedInStyle: Bool, muted: Binding<Bool>, volume: Binding<Double>, color: Color) -> some View {
+        let isPlayingNow = vm.activeBusTracks.contains(trackKey) && !muted.wrappedValue && !isUnusedInStyle
+        return VStack(alignment: .leading, spacing: 5) {
             HStack(spacing: 6) {
                 Circle()
-                    .fill(muted.wrappedValue ? Color.white.opacity(0.2) : color)
-                    .frame(width: 7, height: 7)
+                    .fill(isUnusedInStyle || muted.wrappedValue ? Color.white.opacity(0.14) : (isPlayingNow ? color : color.opacity(0.42)))
+                    .frame(width: 8, height: 8)
+                    .shadow(color: isPlayingNow ? color.opacity(0.95) : .clear, radius: 6)
+                    .scaleEffect(isPlayingNow ? 1.25 : 1.0)
+                    .animation(.easeOut(duration: 0.12), value: isPlayingNow)
                 VStack(alignment: .leading, spacing: 0) {
                     Text(title)
                         .font(.system(size: 12, weight: .bold))
-                        .foregroundColor(muted.wrappedValue ? .white.opacity(0.4) : .white)
+                        .foregroundColor(isUnusedInStyle || muted.wrappedValue ? .white.opacity(0.35) : .white)
                     Text(subtitle)
                         .font(.system(size: 9))
                         .foregroundColor(.white.opacity(0.45))
                         .lineLimit(1)
                 }
                 Spacer()
-                Button(action: { muted.wrappedValue.toggle() }) {
-                    Text(muted.wrappedValue ? "MUTED" : (shortcut ?? "ON"))
-                        .font(.system(size: 9, weight: .heavy, design: .monospaced))
-                        .foregroundColor(muted.wrappedValue ? .white : .black)
-                        .padding(.horizontal, 7)
+                if isUnusedInStyle {
+                    Text("OFF")
+                        .font(.system(size: 9, weight: .bold, design: .monospaced))
+                        .foregroundColor(.white.opacity(0.3))
+                        .padding(.horizontal, 6)
                         .padding(.vertical, 3)
-                        .background(RoundedRectangle(cornerRadius: 5).fill(muted.wrappedValue ? accentRose : color.opacity(0.85)))
+                        .background(RoundedRectangle(cornerRadius: 5).fill(Color.white.opacity(0.05)))
+                } else {
+                    Button(action: { muted.wrappedValue.toggle() }) {
+                        Text(muted.wrappedValue ? "MUTED" : (shortcut ?? "ON"))
+                            .font(.system(size: 9, weight: .heavy, design: .monospaced))
+                            .foregroundColor(muted.wrappedValue ? .white : .black)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 3)
+                            .background(RoundedRectangle(cornerRadius: 5).fill(muted.wrappedValue ? accentRose : color.opacity(0.85)))
+                    }
+                    .buttonStyle(.plain)
                 }
-                .buttonStyle(.plain)
             }
             HStack(spacing: 6) {
                 Slider(value: volume, in: 0.0...1.4)
                     .controlSize(.small)
-                    .tint(muted.wrappedValue ? .gray : color)
+                    .tint(muted.wrappedValue || isUnusedInStyle ? .gray : color)
+                    .disabled(isUnusedInStyle)
                 Text("\(Int((volume.wrappedValue * 100).rounded()))%")
                     .font(.system(size: 10, design: .monospaced))
-                    .foregroundColor(.white.opacity(0.55))
+                    .foregroundColor(.white.opacity(isUnusedInStyle ? 0.25 : 0.55))
                     .frame(width: 34, alignment: .trailing)
             }
         }
         .padding(8)
-        .background(Color.white.opacity(0.04))
+        .background(Color.white.opacity(isUnusedInStyle ? 0.02 : 0.04))
         .clipShape(RoundedRectangle(cornerRadius: 9))
     }
 
