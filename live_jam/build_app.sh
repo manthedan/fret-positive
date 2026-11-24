@@ -26,6 +26,7 @@ swiftc -O \
   "$LIVE_DIR/ChordChart.swift" \
   "$LIVE_DIR/StudioDrumRack.swift" \
   "$LIVE_DIR/LiveMusicalEar.swift" \
+  "$LIVE_DIR/JITMPECore.swift" \
   "$LIVE_DIR/PolyphonicGuitarTracker.swift" \
   "$LIVE_DIR/LiveBandBrain.swift" \
   "$LIVE_DIR/AudioEngine.swift" \
@@ -35,9 +36,12 @@ swiftc -O \
   "$LIVE_DIR/gui/LiveJamApp.swift" \
   -o "$MACOS_DIR/LiveJam"
 
-# 2. Bundle Studio SoCal Drum Kit directly inside Resources/kit_socal
+# 2. Bundle Studio SoCal Drum Kit & MIT JIT-MPE S-s1 weights (403 KB) inside Resources
 if [ -d "$LIVE_DIR/kit_socal" ]; then
   cp -R "$LIVE_DIR/kit_socal" "$RES_DIR/kit_socal"
+fi
+if [ -f "$LIVE_DIR/models/jit_mpe_s1.bin" ]; then
+  cp "$LIVE_DIR/models/jit_mpe_s1.bin" "$RES_DIR/jit_mpe_s1.bin"
 fi
 
 # 3. Write Info.plist with Microphone usage description so macOS shows the real native prompt
