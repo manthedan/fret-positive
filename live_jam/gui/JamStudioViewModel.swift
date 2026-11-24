@@ -500,10 +500,10 @@ final class JamStudioViewModel: ObservableObject {
                     }
                 }
 
-                engine.onPolyGuitarUpdate = { [weak self] notes, chordLbl, rms in
+                engine.onGuitarVisualEvents = { [weak self] events, jamStartHost in
                     Task { @MainActor [weak self] in
                         guard let self = self, self.phase == .jamming else { return }
-                        self.rousseauVis.ingestPolyphonicGuitar(notes: notes, chordLabel: chordLbl, rms: rms)
+                        self.rousseauVis.ingest(events: events, jamStartHostSec: jamStartHost)
                     }
                 }
 
@@ -631,10 +631,10 @@ final class JamStudioViewModel: ObservableObject {
                         self.playerRole = role
                     }
                 }
-                engine.onPolyGuitarUpdate = { [weak self] notes, chordLbl, rms in
+                engine.onGuitarVisualEvents = { [weak self] events, jamStartHost in
                     Task { @MainActor [weak self] in
                         guard let self = self, self.phase == .soloMonitor else { return }
-                        self.rousseauVis.ingestPolyphonicGuitar(notes: notes, chordLabel: chordLbl, rms: rms)
+                        self.rousseauVis.ingest(events: events, jamStartHostSec: jamStartHost)
                     }
                 }
                 Task { @MainActor [weak self] in
@@ -663,10 +663,10 @@ final class JamStudioViewModel: ObservableObject {
 
     private func startSoloDecayTimer() {
         stopVisualAudioClock()
-        visualClockTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in
+        visualClockTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 30.0, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self = self else { return }
-                self.rousseauVis.pruneAndDecay(now: ProcessInfo.processInfo.systemUptime)
+                self.rousseauVis.prune(now: ProcessInfo.processInfo.systemUptime)
             }
         }
     }
@@ -839,8 +839,8 @@ final class JamStudioViewModel: ObservableObject {
         if currentChord != newCurChord { currentChord = newCurChord }
         if nextChord != newNxtChord { nextChord = newNxtChord }
 
-        // Smoothly decay Rousseau visualizer ribbons/particles & expire bus activity LEDs
-        rousseauVis.pruneAndDecay(now: now)
+        // Prune expired Rousseau visualizer ribbons/particles & expire bus activity LEDs
+        rousseauVis.prune(now: now)
         if !activeBusTracks.isEmpty {
             let expired = activeBusTracks.filter { (now - (trackLastActiveHost[$0] ?? 0)) > 0.22 }
             for t in expired { activeBusTracks.remove(t) }

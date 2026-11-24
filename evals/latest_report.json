@@ -144,8 +144,8 @@
         "answers": 3,
         "breakdowns": 1,
         "ending": true,
-        "mean_hop_ms": 0.012,
-        "p99_hop_ms": 0.023
+        "mean_hop_ms": 0.013,
+        "p99_hop_ms": 0.028
       }
     },
     {
@@ -244,8 +244,8 @@
         "answers": 0,
         "breakdowns": 0,
         "ending": false,
-        "mean_hop_ms": 0.018,
-        "p99_hop_ms": 0.024
+        "mean_hop_ms": 0.017,
+        "p99_hop_ms": 0.026
       }
     },
     {
@@ -294,8 +294,8 @@
         "answers": 0,
         "breakdowns": 0,
         "ending": false,
-        "mean_hop_ms": 0.018,
-        "p99_hop_ms": 0.026
+        "mean_hop_ms": 0.017,
+        "p99_hop_ms": 0.024
       }
     },
     {
@@ -345,7 +345,7 @@
         "breakdowns": 0,
         "ending": false,
         "mean_hop_ms": 0.018,
-        "p99_hop_ms": 0.024
+        "p99_hop_ms": 0.025
       }
     },
     {
@@ -395,7 +395,7 @@
         "breakdowns": 3,
         "ending": false,
         "mean_hop_ms": 0.008,
-        "p99_hop_ms": 0.011
+        "p99_hop_ms": 0.013
       }
     },
     {
@@ -445,7 +445,7 @@
         "breakdowns": 0,
         "ending": true,
         "mean_hop_ms": 0.016,
-        "p99_hop_ms": 0.022
+        "p99_hop_ms": 0.025
       }
     },
     {
@@ -494,7 +494,7 @@
         "answers": 0,
         "breakdowns": 0,
         "ending": false,
-        "mean_hop_ms": 0.018,
+        "mean_hop_ms": 0.017,
         "p99_hop_ms": 0.025
       }
     },
@@ -545,7 +545,7 @@
         "breakdowns": 0,
         "ending": true,
         "mean_hop_ms": 0.013,
-        "p99_hop_ms": 0.024
+        "p99_hop_ms": 0.023
       }
     },
     {

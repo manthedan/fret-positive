@@ -380,25 +380,42 @@ func runSelfTests() {
     check(bar0HasHorns && bar0HasWinds && bar1NodFlute >= 4 && bar1NodMode == "lick_answer",
           "15. Guaranteed Nod cue & Bar-1 5-bus Orchestra (bar1Horns=\(bar0HasHorns), bar1Flute=\(bar0HasWinds), nodFluteNotes=\(bar1NodFlute))")
 
-    // 16) PolyphonicGuitarTracker tracks overlapping two-string acoustic notes simultaneously (E2 + B3!)
+    // 16) Council v2 PolyphonicGuitarTracker: SuperFlux + Staged Differential Power locks 134ms pluck over ringing bass!
     let polyTest = PolyphonicGuitarTracker(sampleRate: 48000.0, noiseFloorRMS: 0.008)
-    var pBuf = [Float](repeating: 0, count: polyTest.hopSize)
-    var seenPolyBoth = false
-    for hop in 0..<25 {
-        for j in 0..<polyTest.hopSize {
-            let t = Double(hop * polyTest.hopSize + j) / 48000.0
-            // Simulate ringing D3 (146.83 Hz = MIDI 50) + F#4 (369.99 Hz = MIDI 66) with realistic acoustic harmonics!
-            let d3 = 0.28 * sin(2 * .pi * 146.83 * t) + 0.18 * sin(2 * .pi * 293.66 * t) + 0.10 * sin(2 * .pi * 440.49 * t)
-            let fs4 = 0.26 * sin(2 * .pi * 369.99 * t) + 0.16 * sin(2 * .pi * 739.99 * t) + 0.09 * sin(2 * .pi * 1109.98 * t)
-            pBuf[j] = Float(d3 + fs4)
+    let srPoly = 48000.0
+    let totalPolyN = Int(0.80 * srPoly)
+    var polyWave = [Float](repeating: 0, count: totalPolyN)
+    for i in 0..<totalPolyN {
+        let t = Double(i) / srPoly
+        var v = 0.0
+        // Ringing bass D3 (146.83 Hz = MIDI 50) plucked at t=0.10s
+        if t >= 0.10 {
+            let dt = t - 0.10
+            let env = min(1.0, dt / 0.004) * exp(-dt * 2.2)
+            v += env * (0.28 * sin(2 * .pi * 146.83 * dt) + 0.22 * sin(2 * .pi * 293.66 * dt) + 0.14 * sin(2 * .pi * 440.49 * dt) + 0.08 * sin(2 * .pi * 587.33 * dt))
         }
-        pBuf.withUnsafeBufferPointer { ptr in
-            let pf = polyTest.processHop(ptr, timeSec: Double((hop + 1) * polyTest.hopSize) / 48000.0)
-            let mids = Set(pf.activeNotes.map { $0.midi })
-            if mids.contains(50) && mids.contains(66) && mids.count <= 3 { seenPolyBoth = true }
+        // High F#4 (369.99 Hz = MIDI 66) plucked at t=0.25s over ringing D3, then RE-PLUCKED 134ms later at t=0.384s!
+        // Include realistic 6-harmonic acoustic string overtones (damping the prior vibration on re-pluck!)
+        let activeF4Onset: Double? = (t >= 0.384) ? 0.384 : ((t >= 0.25) ? 0.25 : nil)
+        if let onsetT = activeF4Onset {
+            let dt = t - onsetT
+            let env = min(1.0, dt / 0.0025) * exp(-dt * 6.5)
+            for h in 1...6 {
+                let amp = 0.30 / Double(h)
+                v += env * amp * sin(2 * .pi * 369.99 * Double(h) * dt)
+            }
+        }
+        polyWave[i] = Float(v)
+    }
+    var polyMidis: [Int] = []
+    polyWave.withUnsafeBufferPointer { ptr in
+        for ev in polyTest.processSamples(ptr) {
+            if case .noteOn(_, let m, _, _, _) = ev.kind { polyMidis.append(m) }
         }
     }
-    check(seenPolyBoth, "16. PolyphonicGuitarTracker simultaneous two-string lock (D3 + F#4 with zero ghost clutter)")
+    let foundD3 = polyMidis.contains(50)
+    let foundTwoFS4 = polyMidis.filter { $0 == 66 }.count >= 2
+    check(foundD3 && foundTwoFS4, "16. Council v2 PolyphonicGuitarTracker (D3 + 134ms F#4 repeat over drone: midis=\(polyMidis))")
 
     print("\nSelf-test result: \(failures == 0 ? "ALL 16 PASSED" : "\(failures) FAILED")")
     exit(failures == 0 ? 0 : 1)
