@@ -340,12 +340,15 @@ final class PolyphonicGuitarTracker {
             }
         }
 
-        // 2) Staged Differential-Power Pitch Identification (21ms / 43ms / 64ms)
+        // 2) Staged Differential-Power Pitch Identification (skipping initial wooden body thump T(1,1) @ ~180Hz!)
+        //    - Stage 0 (21ms @ +4ms): ultra-fast commit (~25ms) for clean isolated trebles >= A3 with no low-end thump
+        //    - Stage 1 (43ms @ +18ms): acoustic body resonance T(1,1) decays 4x -> dead-on 220Hz A3 / 293Hz D4 / 370Hz F#4!
+        //    - Stage 2 (64ms @ +20ms): full-ring tie-breaker for quiet bass & simultaneous chord strums!
         let scale = sampleRate > 64000.0 ? 2 : 1
         let stages: [(win: Int, minMidi: Int, needRatio: Double, postShift: Int64)] = [
-            (1024 * scale, 57, 1.50, -Int64(64 * scale)), // Stage 0 (21.3ms): isolated trebles >= A3 commit fast!
-            (2048 * scale, 40, 1.28, -Int64(32 * scale)), // Stage 1 (42.7ms): full guitar range E2..C6 + strums!
-            (3072 * scale, 40, 0.00,  Int64(0)),          // Stage 2 (64.0ms): tie-breaker for quiet bass & rich chords!
+            (1024 * scale, 57, 1.50,  Int64(192 * scale)), // Stage 0: +4ms shift, 21.3ms win -> ~25ms commit
+            (2048 * scale, 40, 1.25,  Int64(864 * scale)), // Stage 1: +18ms shift (past body thump!), 42.7ms win -> ~60ms commit
+            (3072 * scale, 40, 0.00,  Int64(960 * scale)), // Stage 2: +20ms shift, 64.0ms win -> ~84ms tie-breaker
         ]
         let guardSamples = Int64(256 * scale)
 
@@ -589,17 +592,29 @@ final class PolyphonicGuitarTracker {
                     }
                 }
                 let explRatio = expl / max(tot, 1e-12)
-                // Allow warm acoustic notes with 2 strong harmonics (e.g. fundamental + 2nd harmonic) when they dominate the pluck!
+                // Warm fingerstyle real acoustic notes (e.g. thumb/finger-plucked D4, A3) often have just
+                // 2 dominant harmonics (fundamental h=1 + octave h=2) alongside wooden body thump (~98Hz / ~185Hz)!
+                let maxRemAmp = remaining.reduce(0.0) { max($0, $1.amp) }
+                let dominantWarmPair = (iter == 0 && hitCount6 >= 2 && found[0] >= 0.65 * maxRemAmp && H >= 2 && found[1] >= 0.08 * found[0] && explRatio >= 0.34)
                 let hasLowAnchor = (found[0] > 0.14 * ref) || (H >= 2 && found[1] > 0.14 * ref)
-                let minHitsOK = (hitCount6 >= min(3, Hp)) || (iter == 0 && hitCount6 >= 2 && hasLowAnchor && explRatio >= 0.55)
+                let minHitsOK = (hitCount6 >= min(3, Hp)) || dominantWarmPair || (iter == 0 && hitCount6 >= 2 && hasLowAnchor && explRatio >= 0.50)
                 if !minHitsOK { continue }
 
-                let pres = wHitSum / max(wSum, 1e-9)
+                var pres = wHitSum / max(wSum, 1e-9)
+                // Don't crush a pure, warm 2-harmonic fingerpicked fundamental (h=1 is loudest peak + clean h=2)
+                // just because finger-flesh plucking rolls off harmonics h=3..8!
+                if dominantWarmPair && pres < 0.58 {
+                    pres = 0.58 + (pres * 0.35)
+                }
                 // Preserve crisp odd-harmonic octave accuracy (penalize sub-octave ghosts lacking h=1,3,5)
                 let oddEnergy = found[0] + (H >= 3 ? found[2] : 0.0) + (H >= 5 ? found[4] : 0.0)
                 let evenEnergy = (H >= 2 ? found[1] : 0.0) + (H >= 4 ? found[3] : 0.0) + (H >= 6 ? found[5] : 0.0)
                 let oddPenalty: Double = (oddEnergy < 0.08 * evenEnergy && f0 < 260.0) ? 0.60 : 1.0
-                let score = explRatio * pow(pres, 1.30) * oddPenalty
+                // Penalize wooden body-thump false bass (Helmholtz A0 ~98Hz): a real bass string (E2..A2) has h=2 or h=4,
+                // whereas a body thump accompanying a treble pluck has lone ~98Hz + a single treble note (no h=2 & no h=4)!
+                let isLikelyBodyThump = (f0 < 115.0 && H >= 4 && found[1] < 0.15 * found[0] && found[3] < 0.08 * found[0])
+                let bodyPenalty: Double = isLikelyBodyThump ? 0.45 : 1.0
+                let score = explRatio * pow(pres, 1.25) * oddPenalty * bodyPenalty
 
                 if score > bestScore {
                     secondScore = bestScore
