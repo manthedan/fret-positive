@@ -76,6 +76,8 @@ struct StageTheme: Equatable {
     static let radius: CGFloat = 12
     static let emerald = Color(red: 0.36, green: 0.88, blue: 0.62)
     static let recordRed = Color(red: 1.0, green: 0.40, blue: 0.40)
+    /// Restrained rose for Stop: separates it from the mixer strips without neon glare.
+    static let stopRose = Color(red: 0.94, green: 0.36, blue: 0.42)
     static let warning = Color(red: 1.0, green: 0.56, blue: 0.50)
 
     static func == (a: StageTheme, b: StageTheme) -> Bool { a.style == b.style }
@@ -275,7 +277,8 @@ extension View {
     }
 }
 
-/// A labelled on/off pill: icon + word, with an unmistakable lit state. Never an unlabeled mystery icon.
+/// A labelled on/off pill: icon + word + state. Lit pills stay calm — a dark surface with a whisper of
+/// the venue accent and a soft hairline — so three of them in a row never compete with the stage.
 struct TogglePill: View {
     let title: String
     let symbolOn: String
@@ -284,7 +287,7 @@ struct TogglePill: View {
     var tint: Color = .white
     var ink: Color = .white
     var keycap: String? = nil
-    /// Shown but not changeable right now (e.g. recording is fixed for the take in progress).
+    /// Shown but not changeable right now (e.g. Couch Mode is fixed for the jam in progress).
     var locked: Bool = false
     var height: CGFloat = 26
     let action: () -> Void
@@ -294,25 +297,80 @@ struct TogglePill: View {
             HStack(spacing: 6) {
                 Image(systemName: isOn ? symbolOn : symbolOff)
                     .font(.system(size: height * 0.44, weight: .bold))
-                    .foregroundStyle(isOn ? tint : ink.opacity(0.70))
+                    .foregroundStyle(isOn ? tint.opacity(0.92) : ink.opacity(0.66))
                 Text(title)
                     .font(.system(size: height * 0.45, weight: .bold, design: .rounded))
-                    .foregroundStyle(ink.opacity(isOn ? 0.96 : 0.74))
+                    .foregroundStyle(ink.opacity(isOn ? 0.92 : 0.74))
                 Text(isOn ? "On" : "Off")
                     .font(.system(size: height * 0.38, weight: .heavy, design: .rounded))
-                    .foregroundStyle(isOn ? tint : ink.opacity(0.66))
+                    .foregroundStyle(ink.opacity(isOn ? 0.74 : 0.62))
                 if let k = keycap {
                     Keycap(label: k, ink: ink, size: height * 0.34)
                 }
             }
             .padding(.horizontal, height * 0.42)
             .frame(height: height)
-            .background(Capsule().fill(isOn ? tint.opacity(0.14) : Color.black.opacity(0.26)))
-            .overlay(Capsule().strokeBorder(isOn ? tint.opacity(0.55) : StageTheme.hairline, lineWidth: 1))
+            .calmPill(tint: isOn ? tint : nil)
             .contentShape(Capsule())
         }
         .buttonStyle(StagePressStyle(scale: locked ? 1.0 : 0.95))
         .accessibilityLabel(Text("\(title), \(isOn ? "on" : "off")"))
+    }
+}
+
+extension View {
+    /// The one surface every stage-bar pill shares: dark glass, `tint 0.14` when lit, a subtle hairline.
+    func calmPill(tint: Color?) -> some View {
+        self
+            .background(Capsule().fill(tint.map { $0.opacity(0.14) } ?? Color.clear))
+            .background(Capsule().fill(Color.black.opacity(0.30)))
+            .overlay(Capsule().strokeBorder(tint.map { $0.opacity(0.24) } ?? StageTheme.hairline, lineWidth: 1))
+    }
+}
+
+/// Recording has three honest states, and only one of them is red:
+///   Off     — nothing will be recorded
+///   Armed   — the next take will be recorded (a muted outline dot, never crimson)
+///   Live    — a take is being recorded right now (the single live red dot on screen)
+struct RecPill: View {
+    let isOn: Bool
+    /// True only while audio is actually being written (jamming or Solo Glow, with recording on).
+    let live: Bool
+    var ink: Color = .white
+    var locked: Bool = false
+    var height: CGFloat = 26
+    let action: () -> Void
+
+    var body: some View {
+        let recording = isOn && live
+        Button(action: { if !locked { action() } }) {
+            HStack(spacing: 6) {
+                ZStack {
+                    if recording {
+                        Circle().fill(StageTheme.recordRed)
+                            .frame(width: height * 0.30, height: height * 0.30)
+                    } else {
+                        Circle().strokeBorder(isOn ? StageTheme.recordRed.opacity(0.62) : ink.opacity(0.50), lineWidth: 1.5)
+                            .frame(width: height * 0.36, height: height * 0.36)
+                    }
+                }
+                .frame(width: height * 0.40, height: height * 0.40)
+                Text(recording ? "Recording" : "Rec")
+                    .font(.system(size: height * 0.45, weight: .bold, design: .rounded))
+                    .foregroundStyle(ink.opacity(isOn ? 0.92 : 0.74))
+                if !recording {
+                    Text(isOn ? "Armed" : "Off")
+                        .font(.system(size: height * 0.38, weight: .heavy, design: .rounded))
+                        .foregroundStyle(ink.opacity(isOn ? 0.74 : 0.62))
+                }
+            }
+            .padding(.horizontal, height * 0.42)
+            .frame(height: height)
+            .calmPill(tint: recording ? StageTheme.recordRed : (isOn ? ink : nil))
+            .contentShape(Capsule())
+        }
+        .buttonStyle(StagePressStyle(scale: locked ? 1.0 : 0.95))
+        .accessibilityLabel(Text(recording ? "Recording" : (isOn ? "Recording armed" : "Recording off")))
     }
 }
 

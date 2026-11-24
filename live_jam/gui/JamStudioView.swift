@@ -6,7 +6,7 @@ import AppKit
 //
 // One stage, three clean modes, zero reflow:
 //
-//   Stage        top bar · stage bar · soundhole (≈ 60%) · narration · dock (chart · setup/cues · players)
+//   Stage        top bar · stage bar · soundhole (≈ 60%) · narration · dock (chart · setup/cues · active players)
 //   Piano Glow   exactly the same frame, with the Rousseau piano in place of the soundhole
 //   Solo Glow    the piano takes ≈ 85% of the window; the dock collapses into one 58 pt footer
 //
@@ -31,7 +31,14 @@ struct JamStudioView: View {
                 .ignoresSafeArea()
 
                 VStack(spacing: 8) {
-                    TopBar(vm: vm, width: window.size.width)
+                    // Top chrome is one tight block (top bar + stage bar, 4 pt apart) so the stage — and the
+                    // rising ribbons in Piano Glow — get every point of height the window can spare.
+                    VStack(spacing: 4) {
+                        TopBar(vm: vm, width: window.size.width)
+                        if !solo {
+                            StageBar(vm: vm)
+                        }
+                    }
                     if let err = vm.errorBanner {
                         errorBanner(err, theme: theme)
                             .transition(.move(edge: .top).combined(with: .opacity))
@@ -41,7 +48,6 @@ struct JamStudioView: View {
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
                         SoloFooter(vm: vm)
                     } else {
-                        StageBar(vm: vm)
                         stage
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
                         NarrationStrip(vm: vm)
@@ -165,7 +171,7 @@ struct JamStudioView: View {
     }
 }
 
-// MARK: - Top Bar (brand · venue tabs · audio route capsule · shortcuts)
+// MARK: - Top Bar (brand · venue tabs / solo label · audio route capsule · shortcuts)
 
 struct TopBar: View {
     @ObservedObject var vm: JamStudioViewModel
@@ -173,21 +179,29 @@ struct TopBar: View {
     @Namespace private var tabSpace
     @State private var showRoute = false
 
-    static let height: CGFloat = 40
+    static let height: CGFloat = 36
 
     var body: some View {
         let theme = vm.theme
-        // Brand · venue tabs (centred in the free space) · route capsule · shortcuts — one row, never overlapping.
-        HStack(spacing: 8) {
-            brand(theme: theme)
-            Spacer(minLength: 4)
-            venueTabs(theme: theme)
-                .layoutPriority(2)
-            Spacer(minLength: 4)
-            routeCapsule(theme: theme)
-                .layoutPriority(1)
-            shortcutsButton(theme: theme)
-                .layoutPriority(2)
+        // The centre piece lives in its own ZStack layer, pinned to the window midpoint: nothing on either
+        // side can push it. Underneath, brand and route share the leftover space equally around an invisible
+        // twin of the centre piece, and the route capsule steps down to a shorter form when its half is tight.
+        ZStack {
+            HStack(spacing: 10) {
+                brand(theme: theme)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                // Always the tabs' width, even in Solo Glow, so the route capsule keeps one form across modes.
+                venueTabs(theme: theme, ghost: true)
+                    .hidden()
+                    .accessibilityHidden(true)
+                    .allowsHitTesting(false)
+                HStack(spacing: 8) {
+                    routeCapsule(theme: theme)
+                    shortcutsButton(theme: theme)
+                }
+                .frame(maxWidth: .infinity, alignment: .trailing)
+            }
+            center(theme: theme)
         }
         .frame(height: TopBar.height)
     }
@@ -208,7 +222,37 @@ struct TopBar: View {
         .accessibilityHidden(true)
     }
 
-    private func venueTabs(theme: StageTheme) -> some View {
+    /// Band styles while there is a band to choose; one serene line while it is just you and the guitar.
+    @ViewBuilder
+    private func center(theme: StageTheme) -> some View {
+        if vm.phase == .soloMonitor {
+            soloLabel(theme: theme)
+        } else {
+            venueTabs(theme: theme, ghost: false)
+        }
+    }
+
+    private func soloLabel(theme: StageTheme) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: "sparkles")
+                .font(.system(size: 11.5, weight: .bold))
+                .foregroundStyle(theme.accent)
+            Text("Solo Glow")
+                .font(.system(size: 13, weight: .bold, design: .rounded))
+                .foregroundStyle(theme.ink.opacity(0.94))
+            Text("·")
+                .font(.system(size: 13, weight: .bold, design: .rounded))
+                .foregroundStyle(theme.ink.opacity(0.50))
+            Text("Guitar Only")
+                .font(.system(size: 13, weight: .medium, design: .rounded))
+                .foregroundStyle(theme.ink.opacity(0.78))
+        }
+        .fixedSize()
+        .frame(height: 32)
+        .accessibilityElement(children: .combine)
+    }
+
+    private func venueTabs(theme: StageTheme, ghost: Bool) -> some View {
         let locked = vm.isLiveOrBusy
         let showIcons = width >= 1300
         return HStack(spacing: 2) {
@@ -230,7 +274,7 @@ struct TopBar: View {
                     .frame(height: 26)
                     .fixedSize()
                     .background {
-                        if selected {
+                        if selected, !ghost {
                             Capsule()
                                 .fill(theme.accent.opacity(locked ? 0.78 : 1.0))
                                 .matchedGeometryEffect(id: "venue", in: tabSpace)
@@ -246,75 +290,30 @@ struct TopBar: View {
         .padding(3)
         .background(Capsule().fill(Color.black.opacity(0.30)))
         .overlay(Capsule().strokeBorder(StageTheme.hairline, lineWidth: 1))
+        .fixedSize()
         // Subtly dimmed while live: still legible, clearly not the thing to touch right now.
         .opacity(locked ? 0.82 : 1.0)
     }
 
-    // MARK: Audio route capsule — one calm sentence: [mic level] Mic → Output · BT mic bypassed · latency
+    // MARK: Audio route capsule — one calm sentence: mic → output · BT-safe shield · latency
+
+    /// How much of the route sentence fits in the space left beside the centred tabs.
+    private enum RouteDetail {
+        case full          // Mic → Output · "BT mic bypassed" · latency
+        case shield        // Mic → Output · shield icon · latency
+        case tight         // the same with shorter names
+        case outputOnly    // Output · latency
+    }
 
     private func routeCapsule(theme: StageTheme) -> some View {
         let avoided = vm.avoidedBluetoothMicName != nil
-        let micOpen = vm.phase == .jamming || vm.phase == .soloMonitor || isCalibrating
-        let ms = Int((vm.calibratedOffsetSec * 1000.0).rounded())
-        let roomy = width >= 1280
-        let nameWidth: CGFloat = roomy ? 136 : 118
         return Button { showRoute.toggle() } label: {
-            HStack(spacing: 8) {
-                MicLevelMini(signal: vm.signal, active: micOpen)
-                Text(JamStudioViewModel.shortDeviceName(vm.resolvedInputName))
-                    .font(.system(size: 12, weight: .semibold, design: .rounded))
-                    .foregroundStyle(theme.ink.opacity(0.94))
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-                    .frame(maxWidth: nameWidth)
-                    .fixedSize()
-                Image(systemName: "arrow.right")
-                    .font(.system(size: 9.5, weight: .heavy))
-                    .foregroundStyle(theme.ink.opacity(0.74))
-                HStack(spacing: 4) {
-                    Image(systemName: outputSymbol)
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(theme.ink.opacity(0.86))
-                    Text(JamStudioViewModel.shortDeviceName(vm.outputDeviceName))
-                        .font(.system(size: 12, weight: .semibold, design: .rounded))
-                        .foregroundStyle(theme.ink.opacity(0.94))
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                        .frame(maxWidth: nameWidth)
-                        .fixedSize()
-                }
-                if avoided {
-                    HStack(spacing: 4) {
-                        Image(systemName: "checkmark.shield.fill").font(.system(size: 9.5, weight: .bold))
-                        if roomy {
-                            Text("BT mic bypassed").font(.system(size: 10.5, weight: .bold, design: .rounded))
-                        }
-                    }
-                    .foregroundStyle(StageTheme.emerald)
-                    .padding(.horizontal, 7)
-                    .frame(height: 18)
-                    .background(Capsule().fill(StageTheme.emerald.opacity(0.13)))
-                    .overlay(Capsule().strokeBorder(StageTheme.emerald.opacity(0.40), lineWidth: 1))
-                }
-                Rectangle().fill(Color.white.opacity(0.16)).frame(width: 1, height: 13)
-                HStack(spacing: 4) {
-                    if vm.hasCalibrated {
-                        Image(systemName: "checkmark").font(.system(size: 8.5, weight: .heavy))
-                            .foregroundStyle(StageTheme.emerald)
-                    }
-                    Text("\(vm.hasCalibrated ? "" : "~")\(ms) ms")
-                        .font(.system(size: 11.5, weight: .bold, design: .rounded))
-                        .monospacedDigit()
-                        .foregroundStyle(theme.ink.opacity(0.88))
-                }
-                Image(systemName: "chevron.down")
-                    .font(.system(size: 8.5, weight: .heavy))
-                    .foregroundStyle(theme.ink.opacity(0.70))
+            ViewThatFits(in: .horizontal) {
+                routeLabel(theme: theme, detail: .full)
+                routeLabel(theme: theme, detail: .shield)
+                routeLabel(theme: theme, detail: .tight)
+                routeLabel(theme: theme, detail: .outputOnly)
             }
-            .padding(.horizontal, 11)
-            .frame(height: 28)
-            .background(Capsule().fill(Color.black.opacity(0.30)))
-            .overlay(Capsule().strokeBorder(StageTheme.hairline, lineWidth: 1))
             .contentShape(Capsule())
         }
         .buttonStyle(StagePressStyle())
@@ -322,9 +321,80 @@ struct TopBar: View {
             AudioRoutePopover(vm: vm, close: { showRoute = false })
         }
         .help(avoided
-              ? "Listening on \(vm.resolvedInputName), so \(vm.avoidedBluetoothMicName ?? "your headphones") stay in hi-fi stereo. Click for audio settings."
-              : "Mic \(vm.resolvedInputName) → \(vm.outputDeviceName) · \(vm.calibrationSummary). Click for audio settings.")
-        .accessibilityLabel(Text("Audio route: \(vm.resolvedInputName) to \(vm.outputDeviceName), \(ms) milliseconds"))
+              ? "Listening on \(vm.resolvedInputName), so \(vm.avoidedBluetoothMicName ?? "your headphones") stay in hi-fi stereo · \(vm.latencyLabel). Click for audio settings."
+              : "Mic \(vm.resolvedInputName) → \(vm.outputDeviceName) · \(vm.latencyLabel). Click for audio settings.")
+        .accessibilityLabel(Text("Audio route: \(vm.resolvedInputName) to \(vm.outputDeviceName), \(vm.latencyLabel)"))
+    }
+
+    private func routeLabel(theme: StageTheme, detail: RouteDetail) -> some View {
+        let avoided = vm.avoidedBluetoothMicName != nil
+        // The three little bars ride the mic only while the band is live. In Solo Glow the footer carries
+        // the one real meter, and at rest there is nothing to meter.
+        let metering = vm.phase == .jamming || isCalibrating
+        let listening = metering || vm.phase == .soloMonitor
+        let nameLimit = detail == .tight || detail == .outputOnly ? 12 : 18
+        return HStack(spacing: 8) {
+            if detail != .outputOnly {
+                MicLevelMini(signal: vm.signal, active: listening, metering: metering)
+                Text(TopBar.clipped(JamStudioViewModel.shortDeviceName(vm.resolvedInputName), nameLimit))
+                    .font(.system(size: 12, weight: .semibold, design: .rounded))
+                    .foregroundStyle(theme.ink.opacity(0.94))
+                    .lineLimit(1)
+                Image(systemName: "arrow.right")
+                    .font(.system(size: 9.5, weight: .heavy))
+                    .foregroundStyle(theme.ink.opacity(0.74))
+            }
+            HStack(spacing: 4) {
+                Image(systemName: outputSymbol)
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(theme.ink.opacity(0.86))
+                Text(TopBar.clipped(JamStudioViewModel.shortDeviceName(vm.outputDeviceName), nameLimit))
+                    .font(.system(size: 12, weight: .semibold, design: .rounded))
+                    .foregroundStyle(theme.ink.opacity(0.94))
+                    .lineLimit(1)
+            }
+            if avoided {
+                if detail == .full {
+                    HStack(spacing: 4) {
+                        Image(systemName: "checkmark.shield.fill").font(.system(size: 9.5, weight: .bold))
+                        Text("BT mic bypassed").font(.system(size: 10.5, weight: .bold, design: .rounded))
+                    }
+                    .foregroundStyle(StageTheme.emerald)
+                    .padding(.horizontal, 7)
+                    .frame(height: 18)
+                    .background(Capsule().fill(StageTheme.emerald.opacity(0.13)))
+                    .overlay(Capsule().strokeBorder(StageTheme.emerald.opacity(0.30), lineWidth: 1))
+                } else {
+                    Image(systemName: "checkmark.shield.fill")
+                        .font(.system(size: 10.5, weight: .bold))
+                        .foregroundStyle(StageTheme.emerald)
+                }
+            }
+            Rectangle().fill(Color.white.opacity(0.16)).frame(width: 1, height: 13)
+            HStack(spacing: 4) {
+                if vm.hasCalibrated {
+                    Image(systemName: "checkmark").font(.system(size: 8.5, weight: .heavy))
+                        .foregroundStyle(StageTheme.emerald)
+                }
+                Text(vm.latencyShortLabel)
+                    .font(.system(size: 11.5, weight: .bold, design: .rounded))
+                    .monospacedDigit()
+                    .foregroundStyle(theme.ink.opacity(0.88))
+            }
+            Image(systemName: "chevron.down")
+                .font(.system(size: 8.5, weight: .heavy))
+                .foregroundStyle(theme.ink.opacity(0.70))
+        }
+        .padding(.horizontal, 11)
+        .frame(height: 28)
+        .fixedSize()
+        .background(Capsule().fill(Color.black.opacity(0.30)))
+        .overlay(Capsule().strokeBorder(StageTheme.hairline, lineWidth: 1))
+    }
+
+    /// Long device names are shortened in the string itself, so every capsule form has an exact width.
+    private static func clipped(_ name: String, _ limit: Int) -> String {
+        name.count > limit ? String(name.prefix(limit - 1)).trimmingCharacters(in: .whitespaces) + "…" : name
     }
 
     private var isCalibrating: Bool {
@@ -345,7 +415,7 @@ struct TopBar: View {
         Button { vm.showShortcuts.toggle() } label: {
             HStack(spacing: 6) {
                 Keycap(label: "?", ink: theme.ink, size: 9.5)
-                if width >= 1240 {
+                if width >= 1440 {
                     Text("Shortcuts")
                         .font(.system(size: 12, weight: .semibold, design: .rounded))
                         .foregroundStyle(theme.ink.opacity(0.86))
@@ -353,6 +423,7 @@ struct TopBar: View {
             }
             .padding(.horizontal, 9)
             .frame(height: 28)
+            .fixedSize()
             .background(Capsule().fill(Color.black.opacity(0.30)))
             .overlay(Capsule().strokeBorder(StageTheme.hairline, lineWidth: 1))
             .contentShape(Capsule())
@@ -363,30 +434,35 @@ struct TopBar: View {
     }
 }
 
-/// Three tiny bars that ride the live mic level (flat and quiet when no mic is open).
+/// The mic glyph, plus three tiny bars that ride the live level while the band is playing.
 private struct MicLevelMini: View {
     let signal: StageSignal
+    /// A mic is open (the glyph turns emerald).
     let active: Bool
+    /// Show the level bars (off wherever another meter already does the job).
+    var metering: Bool = true
 
     var body: some View {
         HStack(spacing: 5) {
             Image(systemName: "mic.fill")
                 .font(.system(size: 10.5, weight: .bold))
                 .foregroundStyle(active ? StageTheme.emerald : Color.white.opacity(0.80))
-            TimelineView(.animation(minimumInterval: 1.0 / 20.0, paused: !active)) { _ in
-                Canvas { ctx, size in
-                    let level = active ? min(1.0, max(0.0, signal.frame().mic)) : 0.0
-                    let barW: CGFloat = 2.5
-                    for i in 0..<3 {
-                        let threshold = Double(i) * 0.26
-                        let lit = level > threshold + 0.04
-                        let h = size.height * CGFloat(0.45 + 0.275 * Double(i))
-                        let rect = CGRect(x: CGFloat(i) * (barW + 2), y: size.height - h, width: barW, height: h)
-                        ctx.fill(Path(roundedRect: rect, cornerRadius: 1.2), with: .color(lit ? StageTheme.emerald : Color.white.opacity(0.26)))
+            if metering {
+                TimelineView(.animation(minimumInterval: 1.0 / 20.0, paused: !active)) { _ in
+                    Canvas { ctx, size in
+                        let level = active ? min(1.0, max(0.0, signal.frame().mic)) : 0.0
+                        let barW: CGFloat = 2.5
+                        for i in 0..<3 {
+                            let threshold = Double(i) * 0.26
+                            let lit = level > threshold + 0.04
+                            let h = size.height * CGFloat(0.45 + 0.275 * Double(i))
+                            let rect = CGRect(x: CGFloat(i) * (barW + 2), y: size.height - h, width: barW, height: h)
+                            ctx.fill(Path(roundedRect: rect, cornerRadius: 1.2), with: .color(lit ? StageTheme.emerald : Color.white.opacity(0.26)))
+                        }
                     }
                 }
+                .frame(width: 12, height: 11)
             }
-            .frame(width: 12, height: 11)
         }
         .accessibilityHidden(true)
     }
@@ -420,14 +496,21 @@ struct AudioRoutePopover: View {
                 }
             }
 
-            VStack(alignment: .leading, spacing: 6) {
-                Text("OUTPUT").stageLabel(theme.ink.opacity(0.80), size: 10)
-                HStack(spacing: 10) {
+            // System output: a read-out, not a picker — macOS decides where the band plays, so this row is
+            // deliberately flat (no card, no chevron, no checkmark).
+            VStack(alignment: .leading, spacing: 7) {
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Text("SYSTEM OUTPUT").stageLabel(theme.ink.opacity(0.80), size: 10)
+                    Text("(macOS Sound)")
+                        .font(.system(size: 10.5, weight: .medium, design: .rounded))
+                        .foregroundStyle(theme.ink.opacity(0.66))
+                }
+                HStack(alignment: .top, spacing: 10) {
                     Image(systemName: vm.isBluetooth ? "headphones" : "hifispeaker.fill")
                         .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(theme.accent)
+                        .foregroundStyle(theme.ink.opacity(0.80))
                         .frame(width: 22)
-                    VStack(alignment: .leading, spacing: 1) {
+                    VStack(alignment: .leading, spacing: 2) {
                         Text(vm.outputDeviceName)
                             .font(.system(size: 12.5, weight: .semibold, design: .rounded))
                             .foregroundStyle(theme.ink)
@@ -436,32 +519,35 @@ struct AudioRoutePopover: View {
                             .font(.system(size: 11, weight: .medium, design: .rounded))
                             .foregroundStyle(theme.ink.opacity(0.76))
                             .lineLimit(2)
+                            .fixedSize(horizontal: false, vertical: true)
+                        if let bt = vm.avoidedBluetoothMicName {
+                            Label("BT mic bypassed — \(bt) stays in hi-fi stereo", systemImage: "checkmark.shield.fill")
+                                .font(.system(size: 11, weight: .semibold, design: .rounded))
+                                .foregroundStyle(StageTheme.emerald)
+                                .padding(.top, 2)
+                        }
                     }
                     Spacer(minLength: 0)
                 }
                 .padding(.horizontal, 10)
-                .padding(.vertical, 8)
-                .stagePanel(cornerRadius: 10)
-                if let bt = vm.avoidedBluetoothMicName {
-                    Label("BT mic bypassed — \(bt) stays in hi-fi stereo", systemImage: "checkmark.shield.fill")
-                        .font(.system(size: 11.5, weight: .semibold, design: .rounded))
-                        .foregroundStyle(StageTheme.emerald)
-                }
+                .accessibilityElement(children: .combine)
             }
 
             VStack(alignment: .leading, spacing: 6) {
                 Text("LATENCY").stageLabel(theme.ink.opacity(0.80), size: 10)
                 HStack(spacing: 10) {
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text("\(vm.hasCalibrated ? "" : "~")\(Int((vm.calibratedOffsetSec * 1000.0).rounded())) ms \(vm.hasCalibrated ? "calibrated" : "route estimate")")
+                    HStack(spacing: 6) {
+                        if vm.hasCalibrated {
+                            Image(systemName: "checkmark.circle.fill")
+                                .font(.system(size: 12, weight: .bold))
+                                .foregroundStyle(StageTheme.emerald)
+                        }
+                        Text(vm.latencyLabel)
                             .font(.system(size: 13, weight: .bold, design: .rounded))
                             .monospacedDigit()
                             .foregroundStyle(theme.ink)
-                        Text(vm.calibrationSummary)
-                            .font(.system(size: 11, weight: .medium, design: .rounded))
-                            .monospacedDigit()
-                            .foregroundStyle(theme.ink.opacity(0.76))
                             .lineLimit(1)
+                            .fixedSize()
                     }
                     Spacer(minLength: 8)
                     if idle {
@@ -469,21 +555,22 @@ struct AudioRoutePopover: View {
                             close()
                             vm.runCalibrationOnly()
                         } label: {
-                            HStack(spacing: 6) {
+                            HStack(spacing: 7) {
                                 Image(systemName: "metronome.fill").font(.system(size: 11, weight: .bold))
                                 Text("Calibrate Latency").font(.system(size: 12.5, weight: .bold, design: .rounded))
                                     .lineLimit(1)
-                                Text("⌘K").font(.system(size: 10.5, weight: .semibold, design: .rounded)).opacity(0.7)
+                                Keycap(label: "⌘K", ink: .black, size: 9.5, onLight: true)
                             }
                             .fixedSize()
                             .foregroundStyle(Color.black.opacity(0.88))
-                            .padding(.horizontal, 12)
+                            .padding(.leading, 12)
+                            .padding(.trailing, 8)
                             .frame(height: 30)
                             .background(Capsule().fill(theme.accent))
                             .contentShape(Capsule())
                         }
                         .buttonStyle(StagePressStyle())
-                        .help("Four clicks — clap or strum along, and the band locks to your hands")
+                        .help("Four clicks — clap or strum along, and the band locks to your hands (⌘K)")
                     }
                 }
                 .padding(.horizontal, 10)
@@ -505,19 +592,19 @@ struct AudioRoutePopover: View {
             }
         }
         .padding(16)
-        .frame(width: 430)
+        .frame(width: 470)
         .background(theme.baseTop)
         .preferredColorScheme(.dark)
     }
 
     private var outputDetail: String {
         if vm.isBluetooth {
-            return "Bluetooth — the band is delayed to match, so calibrate once for a tight pocket."
+            return "Bluetooth — the band is delayed to match. Calibrate once for a tight pocket."
         }
         if vm.outputDeviceName.localizedCaseInsensitiveContains("Speakers") {
             return "Built-in speakers — Couch Mode guards against the band bleeding into the mic."
         }
-        return "Wired / low-latency output."
+        return "Wired, low-latency output."
     }
 
     private func inputRow(theme: StageTheme, selected: Bool, title: String, detail: String, symbol: String, enabled: Bool, action: @escaping () -> Void) -> some View {
@@ -576,7 +663,7 @@ struct ShortcutSheet: View {
         Row(keys: ["P"], text: "Stage ⇄ Piano Glow"),
         Row(keys: ["S"], text: "Solo Glow (guitar only)"),
         Row(keys: ["G"], text: "Fret diagrams on / off"),
-        Row(keys: ["1", "2", "3", "4", "5"], text: "Mute a player, left to right"),
+        Row(keys: ["1", "–", "5"], text: "Mute a player, left to right"),
     ]
     private let setup: [Row] = [
         Row(keys: ["T"], text: "Tap tempo"),

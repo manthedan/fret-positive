@@ -443,7 +443,7 @@ struct HeroStage: View {
         }
     }
 
-    // MARK: Symmetric flanks — the same three rows on both sides, so both fret diagrams share one baseline
+    // MARK: Flanks — GRIP ← hero chord → NEXT. Both fret diagrams share one baseline.
 
     private var showsChords: Bool {
         switch vm.phase {
@@ -452,35 +452,41 @@ struct HeroStage: View {
         }
     }
 
+    /// Left: just `GRIP` and the diagram for the chord in the soundhole (the chord's name is said once,
+    /// in the hero). Right: `NEXT →`, the next chord's name and its diagram.
     private func flank(theme: StageTheme, diameter: CGFloat, isNext: Bool) -> some View {
         let gripW = min(150, max(84, diameter * 0.33))
         let gripH = gripW / 0.86
         let glyph = max(30, diameter * 0.135)
         let labelSize = max(11, diameter * 0.032)
         let label = isNext ? vm.nextChord : vm.currentChord
-        let changing = vm.nextChord != vm.currentChord
-        let anticipating = isNext && vm.phase == .jamming && vm.currentBeat == 3 && changing
+        let anticipating = isNext && vm.isAnticipatingChange
         let labelColor: Color = anticipating ? theme.accent : theme.ink.opacity(0.84)
         let shape = GuitarShapes.shape(for: label)
         // The grip column on the left is purely the diagram's; without diagrams only NEXT remains.
         let visible = showsChords && (isNext || vm.showDiagrams)
 
         return VStack(spacing: 0) {
-            HStack(spacing: 6) {
-                Text(isNext ? "NEXT" : "GRIP").stageLabel(labelColor, size: labelSize)
-                if isNext {
+            if isNext {
+                HStack(spacing: 6) {
+                    Text("NEXT").stageLabel(labelColor, size: labelSize)
                     Image(systemName: "arrow.right")
                         .font(.system(size: labelSize * 0.92, weight: .heavy))
                         .foregroundStyle(labelColor)
                 }
+                .frame(height: labelSize * 1.5)
+                ChordGlyph(label: label, size: glyph, design: theme.heroDesign, weight: theme.heroWeight,
+                           color: theme.ink.opacity(anticipating ? 1.0 : 0.94), bassColor: theme.accent, minScale: 0.5)
+                    .padding(.horizontal, 10)
+                    .frame(height: glyph * 1.2)
+                    .id(label)
+                    .transition(.opacity)
+            } else {
+                // Same two rows as the right flank, so the diagrams line up — with the label resting
+                // directly on the diagram instead of a second copy of the chord name.
+                Text("GRIP").stageLabel(labelColor, size: labelSize)
+                    .frame(height: labelSize * 1.5 + glyph * 1.2, alignment: .bottom)
             }
-            .frame(height: labelSize * 1.5)
-            ChordGlyph(label: label, size: glyph, design: theme.heroDesign, weight: theme.heroWeight,
-                       color: theme.ink.opacity(isNext ? (anticipating ? 1.0 : 0.94) : 0.94), bassColor: theme.accent, minScale: 0.5)
-                .padding(.horizontal, 10)
-                .frame(height: glyph * 1.2)
-                .id(label)
-                .transition(.opacity)
             Color.clear.frame(height: max(6, diameter * 0.018))
             ZStack {
                 if let shape = shape {
@@ -507,7 +513,7 @@ struct HeroStage: View {
     }
 }
 
-// MARK: - Stage Bar (lens · Solo Glow  ………  Grips · Couch · Rec)
+// MARK: - Stage Bar (lens · Solo Glow  ………  Grips [Stage lens only] · Couch · Rec)
 
 struct StageBar: View {
     @ObservedObject var vm: JamStudioViewModel
@@ -523,22 +529,27 @@ struct StageBar: View {
                     .transition(.opacity)
             }
             Spacer(minLength: 8)
-            TogglePill(title: "Grips", symbolOn: "guitars.fill", symbolOff: "guitars", isOn: vm.showDiagrams,
-                       tint: theme.accent, ink: theme.ink, keycap: "G") { vm.showDiagrams.toggle() }
-                .help(vm.showDiagrams ? "Hide the fret diagrams (G)" : "Show a fret diagram for the current and next chord (G)")
+            // Grips belong to the Stage lens only: Piano Glow draws no chord diagrams, so it shows no toggle.
+            if vm.stageDisplayMode != .rousseau {
+                TogglePill(title: "Grips", symbolOn: "guitars.fill", symbolOff: "guitars", isOn: vm.showDiagrams,
+                           tint: theme.accent, ink: theme.ink, keycap: "G") { vm.showDiagrams.toggle() }
+                    .help(vm.showDiagrams ? "Hide the fret diagrams (G)" : "Show a fret diagram for the current and next chord (G)")
+                    .transition(.opacity)
+            }
             TogglePill(title: "Couch", symbolOn: "sofa.fill", symbolOff: "sofa", isOn: vm.couchMode,
                        tint: theme.accent, ink: theme.ink, locked: !idle) { vm.toggleCouchMode() }
                 .help(idle
                       ? "Couch Mode: speaker-bleed guard for playing through the Mac's own speakers (raises the pick gate, trims the band)"
                       : "Couch Mode is \(vm.couchMode ? "on" : "off") for this jam — stop to change it")
-            TogglePill(title: "Rec", symbolOn: "record.circle.fill", symbolOff: "record.circle", isOn: vm.recordSession,
-                       tint: StageTheme.recordRed, ink: theme.ink, locked: !idle) { vm.toggleRecording() }
+            // Armed while you set up (muted outline dot); the one live red dot only while a take is rolling.
+            RecPill(isOn: vm.recordSession, live: vm.isRecordingLive, ink: theme.ink, locked: !idle) { vm.toggleRecording() }
                 .help(idle
-                      ? (vm.recordSession ? "Each jam is recorded to Documents/LiveJamSessions (⌘R)" : "Not recording (⌘R)")
+                      ? (vm.recordSession ? "Armed — each jam is recorded to Documents/LiveJamSessions (⌘R)" : "Not recording (⌘R)")
                       : (vm.recordSession ? "Recording this jam to Documents/LiveJamSessions" : "This jam is not being recorded"))
         }
         .frame(height: 30)
         .animation(.easeOut(duration: 0.18), value: idle)
+        .animation(.easeOut(duration: 0.18), value: vm.stageDisplayMode)
     }
 
     private func lensToggle(theme: StageTheme) -> some View {
@@ -626,10 +637,8 @@ struct NarrationStrip: View {
             TimelineView(.periodic(from: .now, by: 0.25)) { _ in
                 let secs = Int(vm.elapsedJamSeconds())
                 let f = vm.signal.frame()
+                // No dot here: the live recording light lives in exactly one place (the Rec pill, top right).
                 HStack(spacing: 7) {
-                    Circle()
-                        .fill(vm.recordSession ? StageTheme.recordRed : theme.ink.opacity(0.45))
-                        .frame(width: 7, height: 7)
                     Text(String(format: "%d:%02d", secs / 60, secs % 60))
                         .font(.system(size: 13, weight: .bold, design: .rounded))
                         .monospacedDigit()

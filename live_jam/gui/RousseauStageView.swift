@@ -318,8 +318,8 @@ struct RousseauCanvas: View {
         }
 
         // 4) Top scrim (ribbons dissolve into the dark, the musical overlay keeps ≥ 12:1) + venue-tinted bloom
-        let scrimSolid = min(stageH * 0.34, 122)
-        let scrimH = min(stageH * 0.52, scrimSolid + 86)
+        let scrimSolid = min(stageH * 0.31, 112)
+        let scrimH = min(stageH * 0.50, scrimSolid + 84)
         ctx.fill(Path(CGRect(x: 0, y: 0, width: W, height: scrimH)), with: .linearGradient(
             Gradient(stops: [
                 .init(color: obsidian.opacity(0.98), location: 0.0),
@@ -516,23 +516,37 @@ struct BeatPips: View {
     }
 }
 
-// MARK: - Piano Glow stage (canvas + clear musical overlay)
+// MARK: - Piano Glow stage (canvas + one centred musical header)
+//
+// Everything you read while playing sits in a single strip at the top centre, sized for a music stand
+// three metres away:   BAR 6 · 2 OF 2            NEXT →
+//                                 D7   ● ○ ○ ○   Am7
+// Now on the left, the countable beat in the middle, what is coming on the right — one glance, no corners.
 
 struct RousseauStageView: View {
     @ObservedObject var vm: JamStudioViewModel
     @ObservedObject var vis: RousseauVisualizerState
 
+    private static let heroSize: CGFloat = 58
+    private static let nextSize: CGFloat = 34
+    private static let cellWidth: CGFloat = 300
+    private static let gap: CGFloat = 26
+
     var body: some View {
         let theme = vm.theme
         ZStack(alignment: .top) {
             RousseauCanvas(vis: vis, theme: theme)
-            HStack(alignment: .top, spacing: 16) {
-                heroBlock(theme: theme)
-                Spacer(minLength: 12)
-                sideBlock(theme: theme)
+            VStack(spacing: 3) {
+                if solo {
+                    soloHeader(theme: theme)
+                } else {
+                    lockup(theme: theme)
+                }
+                voicingLine(theme: theme)
+                    .frame(height: 22)
             }
             .padding(.horizontal, 22)
-            .padding(.top, 16)
+            .padding(.top, 12)
         }
         .clipShape(RoundedRectangle(cornerRadius: StageTheme.radius, style: .continuous))
         .overlay(
@@ -541,13 +555,15 @@ struct RousseauStageView: View {
         )
     }
 
-    // MARK: Top-left: hero chord + the notes the guitar is sounding
-
     private var solo: Bool { vm.phase == .soloMonitor }
+
+    private var isCountIn: Bool {
+        if case .countingIn = vm.phase { return true }
+        return false
+    }
 
     private var heroCaption: String {
         switch vm.phase {
-        case .soloMonitor: return "YOU'RE PLAYING"
         case .jamming:
             let n = max(1, vm.chartBars.count)
             return "BAR \(vm.currentBar)  ·  \(vm.activeBarIndexInChart + 1) OF \(n)"
@@ -556,39 +572,81 @@ struct RousseauStageView: View {
         }
     }
 
-    @ViewBuilder
-    private func heroBlock(theme: StageTheme) -> some View {
-        VStack(alignment: .leading, spacing: 3) {
-            Text(heroCaption)
-                .stageLabel(theme.ink.opacity(0.84), size: 11)
-                .monospacedDigit()
-            Group {
-                if solo {
-                    if let hero = vis.heroLabel {
-                        ChordGlyph(label: hero, size: 60, design: theme.heroDesign, weight: theme.heroWeight,
-                                   color: .white, bassColor: theme.accent, minScale: 0.55)
+    // MARK: Band lockup: now · beat · next
+
+    private func lockup(theme: StageTheme) -> some View {
+        let anticipating = vm.isAnticipatingChange
+        let cueColor: Color = anticipating ? theme.accent : theme.ink.opacity(0.84)
+        let pips = BeatPips(signal: vm.signal, theme: theme, radius: 6, spacing: 20, lively: vm.phase != .idle)
+        return VStack(spacing: 0) {
+            // Captions share one line…
+            HStack(spacing: RousseauStageView.gap) {
+                Text(heroCaption)
+                    .stageLabel(vm.phase == .jamming ? theme.accent : theme.ink.opacity(0.84), size: 11)
+                    .monospacedDigit()
+                    .lineLimit(1)
+                    .frame(width: RousseauStageView.cellWidth, alignment: .trailing)
+                pips.hidden().frame(height: 1)
+                HStack(spacing: 6) {
+                    Text(isCountIn ? "FIRST" : "NEXT").stageLabel(cueColor, size: 11)
+                    Image(systemName: "arrow.right")
+                        .font(.system(size: 10.5, weight: .heavy))
+                        .foregroundStyle(cueColor)
+                }
+                .frame(width: RousseauStageView.cellWidth, alignment: .leading)
+            }
+            .frame(height: 16)
+            // …and the two chords share one baseline, with the beat counted between them.
+            HStack(alignment: .firstTextBaseline, spacing: RousseauStageView.gap) {
+                Group {
+                    if case .countingIn(let beat, _) = vm.phase {
+                        Text("\(beat)")
+                            .font(.system(size: RousseauStageView.heroSize, weight: theme.heroWeight, design: theme.heroDesign))
+                            .monospacedDigit()
+                            .foregroundStyle(beat == 1 ? theme.accent : Color.white)
                     } else {
-                        Text("Listening…")
-                            .font(.system(size: 40, weight: .bold, design: theme.heroDesign))
-                            .foregroundStyle(Color.white)
+                        ChordGlyph(label: vm.currentChord, size: RousseauStageView.heroSize, design: theme.heroDesign, weight: theme.heroWeight,
+                                   color: .white, bassColor: theme.accent, minScale: 0.55)
+                            .id(vm.currentChord)
+                            .transition(.opacity)
                     }
-                } else if case .countingIn(let beat, _) = vm.phase {
-                    Text("\(beat)")
-                        .font(.system(size: 60, weight: theme.heroWeight, design: theme.heroDesign))
-                        .monospacedDigit()
-                        .foregroundStyle(beat == 1 ? theme.accent : Color.white)
-                } else {
-                    ChordGlyph(label: vm.currentChord, size: 60, design: theme.heroDesign, weight: theme.heroWeight,
+                }
+                .frame(width: RousseauStageView.cellWidth, alignment: .trailing)
+                pips
+                    .alignmentGuide(.firstTextBaseline) { d in d[VerticalAlignment.center] + RousseauStageView.heroSize * 0.34 }
+                ChordGlyph(label: isCountIn ? vm.currentChord : vm.nextChord, size: RousseauStageView.nextSize,
+                           design: theme.heroDesign, weight: theme.heroWeight,
+                           color: Color.white.opacity(anticipating ? 1.0 : 0.90), bassColor: theme.accent, minScale: 0.55)
+                    .id(isCountIn ? vm.currentChord : vm.nextChord)
+                    .transition(.opacity)
+                    .frame(width: RousseauStageView.cellWidth, alignment: .leading)
+            }
+            .frame(height: 64)
+        }
+        .animation(.easeOut(duration: 0.14), value: vm.currentChord)
+        .animation(.easeOut(duration: 0.16), value: vm.nextChord)
+        .animation(.easeOut(duration: 0.16), value: anticipating)
+    }
+
+    // MARK: Solo header: just what your guitar is sounding
+
+    private func soloHeader(theme: StageTheme) -> some View {
+        VStack(spacing: 0) {
+            Text("YOU'RE PLAYING")
+                .stageLabel(theme.ink.opacity(0.84), size: 11)
+                .frame(height: 16)
+            Group {
+                if let hero = vis.heroLabel {
+                    ChordGlyph(label: hero, size: RousseauStageView.heroSize, design: theme.heroDesign, weight: theme.heroWeight,
                                color: .white, bassColor: theme.accent, minScale: 0.55)
-                        .id(vm.currentChord)
-                        .transition(.opacity)
+                } else {
+                    Text("Listening…")
+                        .font(.system(size: 38, weight: .bold, design: theme.heroDesign))
+                        .foregroundStyle(Color.white.opacity(0.92))
                 }
             }
-            .frame(height: 68, alignment: .leading)
-            .frame(maxWidth: 420, alignment: .leading)
-            .animation(.easeOut(duration: 0.14), value: vm.currentChord)
-            voicingLine(theme: theme)
-                .frame(height: 22, alignment: .leading)
+            .frame(height: 64)
+            .frame(maxWidth: 520)
         }
     }
 
@@ -596,19 +654,15 @@ struct RousseauStageView: View {
     private func voicingLine(theme: StageTheme) -> some View {
         let sounding = vis.voicing
         let shown = sounding.isEmpty ? vis.lastVoicing : sounding
-        if case .countingIn = vm.phase {
-            Text("then \(ChordParts(vm.currentChord).plain)")
-                .font(.system(size: 15, weight: .semibold, design: .rounded))
-                .foregroundStyle(theme.ink.opacity(0.84))
-        } else if !shown.isEmpty, vm.phase == .jamming || solo {
+        if !shown.isEmpty, vm.phase == .jamming || solo {
             HStack(spacing: 7) {
                 Image(systemName: "guitars.fill")
                     .font(.system(size: 11, weight: .bold))
                     .foregroundStyle(theme.accent.opacity(sounding.isEmpty ? 0.70 : 1.0))
                 Text(shown.map { RousseauVisualizerState.prettyNoteName($0) }.joined(separator: "  •  "))
-                    .font(.system(size: 15, weight: .semibold, design: .rounded))
+                    .font(.system(size: 14, weight: .semibold, design: .rounded))
                     .monospacedDigit()
-                    .foregroundStyle(Color.white.opacity(sounding.isEmpty ? 0.72 : 0.96))
+                    .foregroundStyle(Color.white.opacity(sounding.isEmpty ? 0.72 : 0.92))
                     .lineLimit(1)
             }
         } else {
@@ -623,52 +677,8 @@ struct RousseauStageView: View {
         switch vm.phase {
         case .soloMonitor: return "Pluck a string or strum a chord — every note lights its key"
         case .jamming:     return "Play along — the notes you sound appear here"
+        case .countingIn:  return "Four clicks, then you're in"
         default:           return "Press Space to jam, and your guitar lights up the keys"
-        }
-    }
-
-    // MARK: Top-right: what's next (jam) or the calm solo tag
-
-    @ViewBuilder
-    private func sideBlock(theme: StageTheme) -> some View {
-        if solo {
-            HStack(spacing: 9) {
-                Image(systemName: "sparkles")
-                    .font(.system(size: 11, weight: .bold))
-                    .foregroundStyle(theme.accent)
-                Text("SOLO GLOW  ·  GUITAR ONLY")
-                    .stageLabel(Color.white.opacity(0.92), size: 10.5)
-                Rectangle().fill(Color.white.opacity(0.18)).frame(width: 1, height: 12)
-                Image(systemName: "mic.fill")
-                    .font(.system(size: 10, weight: .bold))
-                    .foregroundStyle(Color.white.opacity(0.80))
-                MicLevelBar(signal: vm.signal, width: 72, height: 5)
-            }
-            .padding(.horizontal, 12)
-            .frame(height: 28)
-            .background(Capsule().fill(Color.black.opacity(0.55)))
-            .overlay(Capsule().strokeBorder(StageTheme.hairline, lineWidth: 1))
-            .fixedSize()
-        } else {
-            let changing = vm.nextChord != vm.currentChord
-            let anticipating = vm.phase == .jamming && vm.currentBeat == 3 && changing
-            VStack(alignment: .trailing, spacing: 8) {
-                HStack(alignment: .firstTextBaseline, spacing: 8) {
-                    Text("NEXT")
-                        .stageLabel(anticipating ? theme.accent : theme.ink.opacity(0.84), size: 11)
-                    Image(systemName: "arrow.right")
-                        .font(.system(size: 11, weight: .heavy))
-                        .foregroundStyle(anticipating ? theme.accent : theme.ink.opacity(0.84))
-                    ChordGlyph(label: vm.nextChord, size: 30, design: theme.heroDesign, weight: theme.heroWeight,
-                               color: Color.white.opacity(anticipating ? 1.0 : 0.92), bassColor: theme.accent, minScale: 0.55)
-                        .id(vm.nextChord)
-                        .transition(.opacity)
-                }
-                .frame(height: 36)
-                BeatPips(signal: vm.signal, theme: theme, radius: 5, spacing: 17, lively: vm.phase != .idle)
-            }
-            .animation(.easeOut(duration: 0.16), value: vm.nextChord)
-            .animation(.easeOut(duration: 0.16), value: anticipating)
         }
     }
 }

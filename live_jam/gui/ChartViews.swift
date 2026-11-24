@@ -73,6 +73,9 @@ struct ChartLane: View {
         let jamming = vm.phase == .jamming
         return HStack(spacing: 8) {
             Text("CHART").stageLabel(theme.ink.opacity(0.84))
+            if jamming {
+                Text("·").stageLabel(theme.ink.opacity(0.50))
+            }
             Text(headerDetail(theme: theme, barCount: barCount))
                 .font(.system(size: 11.5, weight: .medium, design: .rounded))
                 .monospacedDigit()
@@ -85,7 +88,8 @@ struct ChartLane: View {
             }
             Spacer(minLength: 8)
             if idle {
-                if !vm.usesBuiltInChanges {
+                // Offered only when it would actually change something.
+                if !vm.chartMatchesBuiltIn {
                     laneButton(symbol: "arrow.uturn.backward", title: "Built-in", theme: theme) {
                         vm.isEditingChartText = false
                         vm.resetToBuiltInChanges()
@@ -121,8 +125,6 @@ struct ChartLane: View {
             return vm.usesBuiltInChanges
                 ? "built-in \(theme.shortName.lowercased()) changes in \(ChordParts(vm.keyName).plain) · \(bars) · click a bar to edit"
                 : "\(bars) · click a bar to edit"
-        case .jamming:
-            return "\(bars) · bar \(vm.activeBarIndexInChart + 1) of \(barCount)"
         default:
             return bars
         }
@@ -198,19 +200,14 @@ struct ChartLane: View {
                                         fallbackProgress: (Double(vm.currentBeat) + 0.5) / 4.0)
                     }
                     HStack(spacing: 0) {
-                        ChordGlyph(label: bar.first, size: glyph, design: theme.heroDesign, weight: theme.heroWeight,
-                                   color: theme.ink.opacity(chordOpacity(isCurrent: isCurrent, half: 0, split: bar.second != nil, jamming: jamming)),
-                                   bassColor: theme.accent)
-                            .frame(maxWidth: .infinity)
+                        chordHalf(theme: theme, label: bar.first, glyph: glyph, isCurrent: isCurrent, half: 0,
+                                  split: bar.second != nil, jamming: jamming)
                         if let second = bar.second {
                             Rectangle().fill(theme.ink.opacity(0.18)).frame(width: 1, height: rowH * 0.42)
-                            ChordGlyph(label: second, size: glyph, design: theme.heroDesign, weight: theme.heroWeight,
-                                       color: theme.ink.opacity(chordOpacity(isCurrent: isCurrent, half: 1, split: true, jamming: jamming)),
-                                       bassColor: theme.accent)
-                                .frame(maxWidth: .infinity)
+                            chordHalf(theme: theme, label: second, glyph: glyph, isCurrent: isCurrent, half: 1,
+                                      split: true, jamming: jamming)
                         }
                     }
-                    .padding(.horizontal, 5)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
@@ -244,12 +241,28 @@ struct ChartLane: View {
         .accessibilityLabel(Text("Bar \(index + 1): \(bar.label)"))
     }
 
+    /// One chord of a bar. In a split bar that is sounding, only the half under the beat is lit:
+    /// beats 1–2 the first chord, beats 3–4 the second — the other half steps back.
+    private func chordHalf(theme: StageTheme, label: String, glyph: CGFloat, isCurrent: Bool, half: Int, split: Bool, jamming: Bool) -> some View {
+        let activeHalf = isCurrent && split && (half == 1) == (vm.currentBeat >= 2)
+        return ChordGlyph(label: label, size: glyph, design: theme.heroDesign, weight: theme.heroWeight,
+                          color: theme.ink.opacity(chordOpacity(isCurrent: isCurrent, half: half, split: split, jamming: jamming)),
+                          bassColor: theme.accent)
+            .padding(.horizontal, 5)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(theme.accent.opacity(activeHalf ? 0.16 : 0.0))
+            .overlay(alignment: .bottom) {
+                Rectangle().fill(theme.accent.opacity(activeHalf ? 0.90 : 0.0)).frame(height: 2)
+            }
+            .animation(.easeOut(duration: 0.12), value: activeHalf)
+    }
+
     private func chordOpacity(isCurrent: Bool, half: Int, split: Bool, jamming: Bool) -> Double {
         guard jamming else { return 0.94 }
         guard isCurrent else { return 0.76 }
         guard split else { return 1.0 }
         let inSecondHalf = vm.currentBeat >= 2
-        return (half == 1) == inSecondHalf ? 1.0 : 0.72
+        return (half == 1) == inSecondHalf ? 1.0 : 0.46
     }
 
     // MARK: Whole-chart text editing (replaces the cells in place — the dock never grows)
