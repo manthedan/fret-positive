@@ -2,67 +2,81 @@ import SwiftUI
 import UniformTypeIdentifiers
 import AppKit
 
-// MARK: - Main Studio Window View (Dark Hardware Studio Aesthetic)
+// MARK: - Main Studio Window (v2.0)
+//
+// One stage, three clean modes, zero reflow:
+//
+//   Stage        top bar · stage bar · soundhole (≈ 60%) · narration · dock (chart · setup/cues · players)
+//   Piano Glow   exactly the same frame, with the Rousseau piano in place of the soundhole
+//   Solo Glow    the piano takes ≈ 85% of the window; the dock collapses into one 58 pt footer
+//
+// The dock stays ≤ 30% of the window in Idle and Jamming, and its slots never change height.
 
 struct JamStudioView: View {
     @ObservedObject var vm: JamStudioViewModel
     @State private var isDropTargeted = false
-
-    private let studioBg = Color(red: 0.08, green: 0.085, blue: 0.10)
-    private let panelBg = Color(red: 0.125, green: 0.132, blue: 0.155)
-    private let panelBorder = Color.white.opacity(0.08)
-    private let accentAmber = Color(red: 0.96, green: 0.68, blue: 0.22)
-    private let accentCyan = Color(red: 0.25, green: 0.80, blue: 0.92)
-    private let accentEmerald = Color(red: 0.22, green: 0.84, blue: 0.56)
-    private let accentRose = Color(red: 0.94, green: 0.34, blue: 0.44)
+    @State private var focus = UnitPoint(x: 0.5, y: 0.40)
 
     var body: some View {
-        ZStack {
-            studioBg.ignoresSafeArea()
-
-            VStack(spacing: 14) {
-                topHeaderBar
-                if let err = vm.errorBanner {
-                    errorBannerView(err)
+        let theme = vm.theme
+        let solo = vm.phase == .soloMonitor
+        GeometryReader { window in
+            ZStack {
+                ZStack {
+                    StageBackdrop(theme: theme, signal: vm.signal, focus: focus, lively: vm.phase != .idle)
+                        .id(theme.style)
+                        .transition(.opacity)
                 }
+                .animation(.easeInOut(duration: 0.7), value: theme.style)
+                .ignoresSafeArea()
 
-                HStack(alignment: .top, spacing: 14) {
-                    // Left + Center Stage & Controls
-                    VStack(spacing: 14) {
-                        chordTeleprompterStage
-                        styleAndProgressionCard
-                        liveEarAndCueRow
+                VStack(spacing: 8) {
+                    TopBar(vm: vm, width: window.size.width)
+                    if let err = vm.errorBanner {
+                        errorBanner(err, theme: theme)
+                            .transition(.move(edge: .top).combined(with: .opacity))
                     }
-                    .frame(maxWidth: .infinity)
+                    if solo {
+                        RousseauStageView(vm: vm, vis: vm.rousseauVis)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        SoloFooter(vm: vm)
+                    } else {
+                        StageBar(vm: vm)
+                        stage
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        NarrationStrip(vm: vm)
+                        ChartLane(vm: vm, maxVisibleRows: window.size.height >= 790 ? 2 : 1)
+                        deck(compact: window.size.width < 1180)
+                        BandRow(vm: vm, compact: window.size.width < 1180)
+                    }
+                }
+                .padding(.horizontal, 18)
+                .padding(.bottom, 14)
+                .animation(.easeOut(duration: 0.2), value: vm.errorBanner)
 
-                    // Right Rail: 5-Bus Studio Mixer
-                    studioMixerRail
-                        .frame(width: 248)
+                if vm.showShortcuts {
+                    ShortcutSheet(vm: vm)
+                        .transition(.opacity.combined(with: .scale(scale: 0.97)))
+                }
+                if isDropTargeted {
+                    dropOverlay(theme: theme)
+                        .transition(.opacity)
                 }
             }
-            .padding(16)
-
-            if isDropTargeted {
-                RoundedRectangle(cornerRadius: 16)
-                    .strokeBorder(accentCyan, style: StrokeStyle(lineWidth: 3, dash: [10, 6]))
-                    .background(accentCyan.opacity(0.10))
-                    .overlay(
-                        VStack(spacing: 8) {
-                            Image(systemName: "waveform.badge.magnifyingglass")
-                                .font(.system(size: 42, weight: .semibold))
-                                .foregroundColor(accentCyan)
-                            Text("Drop Local Audio File to Auto-Detect Chords On-Device")
-                                .font(.title3.weight(.semibold))
-                                .foregroundColor(.white)
-                        }
-                    )
-                    .padding(10)
+            .coordinateSpace(name: "stage")
+            .onPreferenceChange(SoundholeCenterKey.self) { center in
+                guard let c = center, window.size.width > 1, window.size.height > 1 else { return }
+                let next = UnitPoint(x: c.x / window.size.width, y: c.y / window.size.height)
+                if abs(next.x - focus.x) > 0.002 || abs(next.y - focus.y) > 0.002 { focus = next }
             }
         }
-        .frame(minWidth: 960, minHeight: 680)
+        .ignoresSafeArea(.container, edges: .top)
+        .frame(minWidth: 1040, minHeight: 700)
         .preferredColorScheme(.dark)
+        .animation(.easeOut(duration: 0.18), value: vm.showShortcuts)
+        .animation(.easeOut(duration: 0.15), value: isDropTargeted)
         .onDrop(of: [UTType.fileURL], isTargeted: $isDropTargeted) { providers in
-            guard let item = providers.first else { return false }
+            guard vm.phase == .idle, let item = providers.first else { return false }
             item.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { data, _ in
                 if let urlData = data as? Data, let url = URL(dataRepresentation: urlData, relativeTo: nil) {
                     Task { @MainActor in vm.detectChordsFromFile(url: url) }
@@ -71,849 +85,810 @@ struct JamStudioView: View {
             return true
         }
         .sheet(item: $vm.debrief) { summary in
-            debriefSheet(summary)
+            DebriefSheet(debrief: summary, close: { vm.debrief = nil })
         }
     }
 
-    // MARK: - Top Transport & Device Bar
-
-    private var topHeaderBar: some View {
-        HStack(spacing: 12) {
-            HStack(spacing: 10) {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 10)
-                        .fill(LinearGradient(colors: [accentAmber, Color.orange], startPoint: .topLeading, endPoint: .bottomTrailing))
-                        .frame(width: 36, height: 36)
-                    Image(systemName: "guitars.fill")
-                        .font(.system(size: 18, weight: .bold))
-                        .foregroundColor(.black)
-                }
-                VStack(alignment: .leading, spacing: 1) {
-                    Text("Live Acoustic Jam Studio")
-                        .font(.system(size: 16, weight: .bold, design: .rounded))
-                        .foregroundColor(.white)
-                    Text("Zero-Cloud CoreAudio Reactive Band & Full Orchestra")
-                        .font(.system(size: 11))
-                        .foregroundColor(.white.opacity(0.55))
-                }
-            }
-
-            Spacer()
-
-            // Input Mic Picker (Auto-Avoids AirPods Mic!) + Output & Calibration pill
-            HStack(spacing: 10) {
-                Menu {
-                    Button {
-                        vm.selectInputDevice(nil)
-                    } label: {
-                        Text("\(vm.selectedInputDeviceID == nil ? "✓ " : "")Auto (Avoid AirPods / BT Mic) → \(vm.resolvedInputName)")
-                    }
-                    Divider()
-                    ForEach(vm.availableInputDevices) { dev in
-                        Button {
-                            vm.selectInputDevice(dev.id)
-                        } label: {
-                            let tag = dev.isBluetooth ? " [BT - lowers output quality]" : (dev.isBuiltIn ? " [Mac Built-In]" : "")
-                            Text("\(vm.selectedInputDeviceID == dev.id ? "✓ " : "")\(dev.name)\(tag)")
-                        }
-                    }
-                    Divider()
-                    Button("Refresh Audio Devices") { vm.refreshOutputDevice() }
-                } label: {
-                    HStack(spacing: 5) {
-                        Image(systemName: "mic.fill")
-                            .font(.system(size: 10, weight: .bold))
-                            .foregroundColor(vm.avoidedBluetoothMicName != nil ? accentEmerald : accentCyan)
-                        VStack(alignment: .leading, spacing: 0) {
-                            Text("Mic: \(vm.resolvedInputName)")
-                                .font(.system(size: 11, weight: .semibold))
-                                .foregroundColor(.white.opacity(0.92))
-                                .lineLimit(1)
-                            Text(vm.avoidedBluetoothMicName != nil ? "Auto-avoided BT mic (hi-fi stereo!)" : (vm.selectedInputDeviceID == nil ? "Auto (avoids AirPods mic)" : "Manual input"))
-                                .font(.system(size: 9, design: .monospaced))
-                                .foregroundColor(vm.avoidedBluetoothMicName != nil ? accentEmerald : .white.opacity(0.5))
-                        }
-                    }
-                }
-                .menuStyle(.borderlessButton)
-                .disabled(vm.isLiveOrBusy)
-
-                Divider().frame(height: 24).opacity(0.25)
-
-                Circle()
-                    .fill(vm.isBluetooth ? accentAmber : accentEmerald)
-                    .frame(width: 8, height: 8)
-                VStack(alignment: .leading, spacing: 0) {
-                    Text("Out: \(vm.outputDeviceName)")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundColor(.white.opacity(0.9))
-                        .lineLimit(1)
-                    Text(vm.calibrationSummary)
-                        .font(.system(size: 9, design: .monospaced))
-                        .foregroundColor(.white.opacity(0.55))
-                }
-                Button(action: { vm.runCalibrationOnly() }) {
-                    Label("Calibrate", systemImage: "metronome")
-                        .font(.system(size: 11, weight: .semibold))
-                }
-                .buttonStyle(.bordered)
-                .disabled(vm.isLiveOrBusy)
-            }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 6)
-            .background(panelBg)
-            .clipShape(RoundedRectangle(cornerRadius: 10))
-            .overlay(RoundedRectangle(cornerRadius: 10).stroke(panelBorder, lineWidth: 1))
-
-            // Primary Start / Stop Jam Button
-            Button(action: {
-                if vm.isLiveOrBusy { vm.stopJam() } else { vm.startJam() }
-            }) {
-                HStack(spacing: 8) {
-                    Image(systemName: vm.isLiveOrBusy ? "stop.fill" : "play.fill")
-                        .font(.system(size: 14, weight: .bold))
-                    Text(vm.isLiveOrBusy ? "STOP JAM" : "START JAM")
-                        .font(.system(size: 14, weight: .heavy, design: .rounded))
-                }
-                .foregroundColor(vm.isLiveOrBusy ? .white : .black)
-                .padding(.horizontal, 20)
-                .padding(.vertical, 10)
-                .background(
-                    RoundedRectangle(cornerRadius: 10)
-                        .fill(vm.isLiveOrBusy ? accentRose : accentEmerald)
-                )
-            }
-            .buttonStyle(.plain)
-            .disabled(!vm.isChordTextValid && !vm.isLiveOrBusy)
+    /// The stage frame: soundhole or piano, same size either way (one click, zero reflow).
+    @ViewBuilder
+    private var stage: some View {
+        if vm.showsPianoGlow {
+            RousseauStageView(vm: vm, vis: vm.rousseauVis)
+                .transition(.opacity)
+        } else {
+            HeroStage(vm: vm)
+                .transition(.opacity)
         }
     }
 
-    private func errorBannerView(_ msg: String) -> some View {
-        HStack {
+    /// Setup tiles while you are choosing; cue pads the moment the band is live. Same slot, same height.
+    @ViewBuilder
+    private func deck(compact: Bool) -> some View {
+        switch vm.phase {
+        case .jamming:
+            CuePadRow(vm: vm)
+                .transition(.opacity)
+        case .idle:
+            SetupRow(vm: vm, compact: compact)
+                .transition(.opacity)
+        default:
+            WarmupRow(vm: vm)
+                .transition(.opacity)
+        }
+    }
+
+    private func errorBanner(_ msg: String, theme: StageTheme) -> some View {
+        HStack(spacing: 10) {
             Image(systemName: "exclamationmark.triangle.fill")
-                .foregroundColor(accentAmber)
+                .foregroundStyle(StageTheme.warning)
             Text(msg)
-                .font(.system(size: 12, weight: .medium))
-                .foregroundColor(.white)
+                .font(.system(size: 12.5, weight: .semibold, design: .rounded))
+                .foregroundStyle(theme.ink)
+                .lineLimit(2)
             Spacer()
-            Button("Dismiss") { vm.errorBanner = nil }
-                .buttonStyle(.plain)
-                .font(.system(size: 11, weight: .semibold))
-                .foregroundColor(.white.opacity(0.7))
+            Button { vm.errorBanner = nil } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 10, weight: .heavy))
+                    .foregroundStyle(theme.ink.opacity(0.86))
+                    .frame(width: 22, height: 22)
+                    .background(Circle().fill(Color.white.opacity(0.10)))
+                    .contentShape(Circle())
+            }
+            .buttonStyle(StagePressStyle())
+            .help("Dismiss")
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
-        .background(accentRose.opacity(0.22))
-        .clipShape(RoundedRectangle(cornerRadius: 8))
-        .overlay(RoundedRectangle(cornerRadius: 8).stroke(accentRose.opacity(0.5), lineWidth: 1))
+        .padding(.horizontal, 14)
+        .padding(.vertical, 9)
+        .stagePanel(tint: StageTheme.warning, strength: 2.4)
     }
 
-    // MARK: - Hero Guitar-in-Lap Chord Teleprompter Stage
-
-    private var chordTeleprompterStage: some View {
-        VStack(spacing: 14) {
-            HStack(alignment: .center) {
-                // Bar counter & Style Badge
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(vm.phase == .jamming ? "BAR \(String(format: "%02d", vm.currentBar))" : "READY TO JAM")
-                        .font(.system(size: 12, weight: .heavy, design: .monospaced))
-                        .foregroundColor(vm.phase == .jamming ? accentCyan : .white.opacity(0.5))
-                    Text(styleTitle(vm.style))
-                        .font(.system(size: 14, weight: .semibold))
-                        .foregroundColor(.white.opacity(0.85))
-                }
-
-                Spacer()
-
-                // 4-Beat Glowing Pulse Strip
-                HStack(spacing: 14) {
-                    ForEach(0..<4, id: \.self) { beat in
-                        let isActive = (vm.phase == .jamming || isCountingInOrCalibrating) && vm.currentBeat == beat
-                        let beatColor: Color = (beat == 0) ? accentAmber : accentCyan
-                        Circle()
-                            .fill(isActive ? beatColor : Color.white.opacity(0.14))
-                            .frame(width: beat == 0 ? 18 : 14, height: beat == 0 ? 18 : 14)
-                            .shadow(color: isActive ? beatColor.opacity(0.85) : .clear, radius: 8)
-                            .scaleEffect(isActive ? 1.18 : 1.0)
-                            .animation(.easeOut(duration: 0.08), value: vm.currentBeat)
-                    }
-                }
-
-                Spacer()
-
-                // Stage View Toggle (Chord Teleprompter <-> Rousseau Light-Up Piano!) + Solo Guitar Glow button
-                HStack(spacing: 6) {
-                    Picker("", selection: $vm.stageDisplayMode) {
-                        ForEach(StageDisplayMode.allCases, id: \.self) { m in
-                            Text(m.rawValue).tag(m)
-                        }
-                    }
-                    .pickerStyle(.segmented)
-                    .frame(width: 156)
-
-                    Button(action: { vm.toggleSoloPianoMonitor() }) {
-                        HStack(spacing: 4) {
-                            Image(systemName: vm.phase == .soloMonitor ? "stop.circle.fill" : "sparkles")
-                                .font(.system(size: 11, weight: .bold))
-                            Text(vm.phase == .soloMonitor ? "Stop Solo" : "Solo Glow")
-                                .font(.system(size: 11, weight: .bold))
-                        }
-                        .foregroundColor(vm.phase == .soloMonitor ? .white : .black)
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 5)
-                        .background(RoundedRectangle(cornerRadius: 7).fill(vm.phase == .soloMonitor ? accentRose : accentAmber))
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(vm.isLiveOrBusy && vm.phase != .soloMonitor)
-                    .help("Listen to your acoustic guitar solo and light up the Rousseau piano keys + sparks in real time!")
-                }
-            }
-
-            if vm.stageDisplayMode == .rousseau {
-                RousseauStageView(vm: vm, vis: vm.rousseauVis)
-            } else {
-            // Centerpiece: Current Chord -> Next Chord (or Calibration / Count-In Overlay)
-            Group {
-                switch vm.phase {
-                case .calibrating(let stage, let beat, let total):
-                    VStack(spacing: 8) {
-                        Text("LATENCY & ROOM CALIBRATION")
-                            .font(.system(size: 12, weight: .heavy, design: .monospaced))
-                            .foregroundColor(accentAmber)
-                        Text(stage)
-                            .font(.system(size: 24, weight: .bold, design: .rounded))
-                            .foregroundColor(.white)
-                        if beat > 0 {
-                            Text("\(beat) / \(total)")
-                                .font(.system(size: 32, weight: .heavy, design: .monospaced))
-                                .foregroundColor(accentCyan)
-                        }
-                    }
-                    .frame(height: 112)
-
-                case .countingIn(let beat, _):
-                    VStack(spacing: 6) {
-                        Text("COUNT-IN")
-                            .font(.system(size: 13, weight: .heavy, design: .monospaced))
-                            .foregroundColor(accentAmber)
-                        Text("\(beat)")
-                            .font(.system(size: 74, weight: .black, design: .rounded))
-                            .foregroundColor(beat == 1 ? accentAmber : .white)
-                    }
-                    .frame(height: 112)
-
-                case .starting:
-                    HStack(spacing: 10) {
-                        ProgressView().scaleEffect(0.9)
-                        Text("Loading Studio Instruments & Starting CoreAudio...")
-                            .font(.system(size: 15, weight: .semibold))
-                            .foregroundColor(.white.opacity(0.8))
-                    }
-                    .frame(height: 112)
-
-                case .idle, .jamming, .soloMonitor:
-                    HStack(alignment: .firstTextBaseline, spacing: 26) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("NOW PLAYING")
-                                .font(.system(size: 10, weight: .bold, design: .monospaced))
-                                .foregroundColor(.white.opacity(0.45))
-                            Text(vm.currentChord)
-                                .font(.system(size: 72, weight: .black, design: .rounded))
-                                .foregroundColor(.white)
-                                .minimumScaleFactor(0.5)
-                                .lineLimit(1)
-                        }
-                        Image(systemName: "arrow.right")
-                            .font(.system(size: 26, weight: .bold))
-                            .foregroundColor(.white.opacity(0.3))
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("NEXT BAR")
-                                .font(.system(size: 10, weight: .bold, design: .monospaced))
-                                .foregroundColor(.white.opacity(0.45))
-                            Text(vm.nextChord)
-                                .font(.system(size: 40, weight: .bold, design: .rounded))
-                                .foregroundColor(.white.opacity(0.55))
-                                .minimumScaleFactor(0.6)
-                                .lineLimit(1)
-                        }
-                        Spacer()
-                        // Live Arrangement Energy Tier Pillar (T1 / T2 / T3)
-                        VStack(alignment: .trailing, spacing: 6) {
-                            Text("BAND ENERGY")
-                                .font(.system(size: 10, weight: .bold, design: .monospaced))
-                                .foregroundColor(.white.opacity(0.45))
-                            HStack(alignment: .bottom, spacing: 5) {
-                                ForEach(1...3, id: \.self) { t in
-                                    let active = vm.phase == .jamming && vm.bandTier >= t
-                                    RoundedRectangle(cornerRadius: 4)
-                                        .fill(active ? tierColor(t) : Color.white.opacity(0.12))
-                                        .frame(width: 14, height: CGFloat(14 + t * 10))
-                                }
-                            }
-                            Text(vm.bandMode)
-                                .font(.system(size: 11, weight: .heavy, design: .monospaced))
-                                .foregroundColor(modeBadgeColor(vm.bandMode))
-                        }
-                    }
-                    .frame(height: 112)
-                }
-            }
-            } // end stageDisplayMode else
-
-            // Full Bar-by-Bar Chord Progression Pill Strip
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 8) {
-                    ForEach(Array(vm.displayedChartBars.enumerated()), id: \.offset) { idx, label in
-                        let isCur = (vm.phase == .jamming && vm.activeBarIndexInChart == idx)
-                        HStack(spacing: 5) {
-                            Text("\(idx + 1)")
-                                .font(.system(size: 10, weight: .bold, design: .monospaced))
-                                .foregroundColor(isCur ? .black.opacity(0.65) : .white.opacity(0.4))
-                            Text(label)
-                                .font(.system(size: 14, weight: .bold, design: .rounded))
-                                .foregroundColor(isCur ? .black : .white.opacity(0.9))
-                        }
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 6)
-                        .background(
-                            RoundedRectangle(cornerRadius: 8)
-                                .fill(isCur ? accentAmber : Color.white.opacity(0.07))
-                        )
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 8)
-                                .stroke(isCur ? accentAmber : panelBorder, lineWidth: 1)
-                        )
-                    }
-                }
+    private func dropOverlay(theme: StageTheme) -> some View {
+        ZStack {
+            Color.black.opacity(0.62)
+            RoundedRectangle(cornerRadius: 24, style: .continuous)
+                .strokeBorder(theme.accent, style: StrokeStyle(lineWidth: 2.5, dash: [10, 7]))
+                .padding(18)
+            VStack(spacing: 12) {
+                Image(systemName: "waveform.badge.magnifyingglass")
+                    .font(.system(size: 52, weight: .semibold))
+                    .foregroundStyle(theme.accent)
+                Text(vm.phase == .idle ? "Drop it — I'll work out the chords" : "Stop first to learn a new song")
+                    .font(.system(size: 24, weight: .bold, design: .rounded))
+                    .foregroundStyle(theme.ink)
+                Text("Analysed entirely on this Mac. Nothing leaves it.")
+                    .font(.system(size: 13, weight: .medium, design: .rounded))
+                    .foregroundStyle(theme.ink.opacity(0.80))
             }
         }
-        .padding(18)
-        .background(
-            LinearGradient(
-                colors: [Color(red: 0.14, green: 0.15, blue: 0.19), Color(red: 0.105, green: 0.112, blue: 0.14)],
-                startPoint: .topLeading, endPoint: .bottomTrailing
-            )
-        )
-        .clipShape(RoundedRectangle(cornerRadius: 16))
-        .overlay(RoundedRectangle(cornerRadius: 16).stroke(Color.white.opacity(0.10), lineWidth: 1))
+        .ignoresSafeArea()
+        .allowsHitTesting(false)
+    }
+}
+
+// MARK: - Top Bar (brand · venue tabs · audio route capsule · shortcuts)
+
+struct TopBar: View {
+    @ObservedObject var vm: JamStudioViewModel
+    let width: CGFloat
+    @Namespace private var tabSpace
+    @State private var showRoute = false
+
+    static let height: CGFloat = 40
+
+    var body: some View {
+        let theme = vm.theme
+        // Brand · venue tabs (centred in the free space) · route capsule · shortcuts — one row, never overlapping.
+        HStack(spacing: 8) {
+            brand(theme: theme)
+            Spacer(minLength: 4)
+            venueTabs(theme: theme)
+                .layoutPriority(2)
+            Spacer(minLength: 4)
+            routeCapsule(theme: theme)
+                .layoutPriority(1)
+            shortcutsButton(theme: theme)
+                .layoutPriority(2)
+        }
+        .frame(height: TopBar.height)
     }
 
-    // MARK: - Style, Tempo, Presets & Custom Chord Chart Card
+    private func brand(theme: StageTheme) -> some View {
+        HStack(spacing: 8) {
+            ZStack {
+                Circle().strokeBorder(theme.accent.opacity(0.85), lineWidth: 1.6)
+                Circle().fill(theme.accent.opacity(0.85)).frame(width: 4, height: 4)
+            }
+            .frame(width: 16, height: 16)
+            Text("Live Jam")
+                .font(.system(size: 13, weight: .bold, design: .rounded))
+                .foregroundStyle(theme.ink.opacity(0.90))
+                .fixedSize()
+        }
+        .padding(.leading, 64)      // the top bar shares the title-bar band with the traffic lights
+        .accessibilityHidden(true)
+    }
 
-    private var styleAndProgressionCard: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            // Style Selector + Preset Picker
-            HStack(spacing: 8) {
-                ForEach([JamStyle.orchestra, .funk, .blues, .neosoul], id: \.self) { st in
-                    let selected = (vm.style == st)
-                    Button(action: { vm.selectStyle(st) }) {
-                        HStack(spacing: 6) {
-                            Image(systemName: styleIcon(st))
-                                .font(.system(size: 12, weight: .semibold))
-                            Text(styleShortName(st))
-                                .font(.system(size: 12, weight: .bold))
-                        }
-                        .foregroundColor(selected ? .black : .white.opacity(0.85))
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 7)
-                        .background(
-                            RoundedRectangle(cornerRadius: 8)
-                                .fill(selected ? accentCyan : Color.white.opacity(0.07))
-                        )
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(vm.isLiveOrBusy)
-                }
-
-                Spacer()
-
-                Menu {
-                    ForEach(JamPreset.all) { preset in
-                        Button("\(preset.name) — \(preset.chords.isEmpty ? preset.keyName : preset.chords) (\(Int(preset.bpm)) BPM)") {
-                            vm.applyPreset(preset)
-                        }
-                    }
+    private func venueTabs(theme: StageTheme) -> some View {
+        let locked = vm.isLiveOrBusy
+        let showIcons = width >= 1300
+        return HStack(spacing: 2) {
+            ForEach(StageTheme.allStyles, id: \.self) { st in
+                let t = StageTheme.forStyle(st)
+                let selected = vm.style == st
+                Button {
+                    guard !locked else { return }
+                    withAnimation(.spring(response: 0.42, dampingFraction: 0.82)) { vm.selectStyle(st) }
                 } label: {
-                    Label("Presets", systemImage: "sparkles")
-                        .font(.system(size: 12, weight: .semibold))
-                }
-                .disabled(vm.isLiveOrBusy)
-
-                Button(action: { vm.openAudioFilePicker() }) {
-                    if vm.isDetectingChords {
-                        ProgressView().scaleEffect(0.6)
-                    } else {
-                        Label("Detect Chords...", systemImage: "waveform.badge.magnifyingglass")
-                            .font(.system(size: 12, weight: .semibold))
-                    }
-                }
-                .buttonStyle(.bordered)
-                .disabled(vm.isLiveOrBusy || vm.isDetectingChords)
-                .help("Analyze a local WAV/MP3/M4A file 100% on-device to extract its chord chart")
-            }
-
-            // Chord Progression Field + Tempo Slider + Tap Tempo
-            HStack(spacing: 12) {
-                VStack(alignment: .leading, spacing: 4) {
                     HStack(spacing: 6) {
-                        Text("CHORD PROGRESSION")
-                            .font(.system(size: 10, weight: .bold, design: .monospaced))
-                            .foregroundColor(.white.opacity(0.5))
-                        if !vm.chordsText.trimmingCharacters(in: .whitespaces).isEmpty {
-                            Image(systemName: vm.isChordTextValid ? "checkmark.circle.fill" : "xmark.circle.fill")
-                                .font(.system(size: 11))
-                                .foregroundColor(vm.isChordTextValid ? accentEmerald : accentRose)
-                        } else {
-                            Text("(using built-in \(vm.style.rawValue) changes in \(vm.keyName))")
-                                .font(.system(size: 10))
-                                .foregroundColor(.white.opacity(0.4))
+                        if showIcons {
+                            Image(systemName: t.icon).font(.system(size: 10.5, weight: .bold))
+                        }
+                        Text(t.shortName).font(.system(size: 12.5, weight: .bold, design: .rounded))
+                    }
+                    .foregroundStyle(selected ? Color.black.opacity(0.88) : theme.ink.opacity(0.80))
+                    .padding(.horizontal, 13)
+                    .frame(height: 26)
+                    .fixedSize()
+                    .background {
+                        if selected {
+                            Capsule()
+                                .fill(theme.accent.opacity(locked ? 0.78 : 1.0))
+                                .matchedGeometryEffect(id: "venue", in: tabSpace)
                         }
                     }
-                    TextField("e.g. D | Am | C | G  or  C | G/B | Am7 | F G", text: $vm.chordsText)
-                        .textFieldStyle(.roundedBorder)
-                        .font(.system(size: 13, weight: .semibold, design: .monospaced))
-                        .disabled(vm.isLiveOrBusy)
-                        .onChange(of: vm.chordsText) { _, _ in vm.syncIdlePreviewChords() }
+                    .contentShape(Capsule())
                 }
-                .frame(maxWidth: .infinity)
-
-                // Key Picker (for built-in progressions or ending tonic fallback)
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("KEY")
-                        .font(.system(size: 10, weight: .bold, design: .monospaced))
-                        .foregroundColor(.white.opacity(0.5))
-                    Picker("", selection: $vm.keyName) {
-                        ForEach(["D", "G", "C", "A", "E", "F", "Bb", "Am", "Em", "Bm", "Cm", "Dm"], id: \.self) { k in
-                            Text(k).tag(k)
-                        }
-                    }
-                    .labelsHidden()
-                    .frame(width: 68)
-                    .disabled(vm.isLiveOrBusy)
-                    .onChange(of: vm.keyName) { _, _ in vm.syncIdlePreviewChords() }
-                }
-
-                // BPM Slider + Tap Tempo
-                VStack(alignment: .leading, spacing: 4) {
-                    HStack {
-                        Text("TEMPO: \(Int(vm.bpm)) BPM")
-                            .font(.system(size: 10, weight: .bold, design: .monospaced))
-                            .foregroundColor(.white.opacity(0.5))
-                        Spacer()
-                        Button("Tap") { vm.tapTempo() }
-                            .buttonStyle(.bordered)
-                            .controlSize(.mini)
-                            .disabled(vm.isLiveOrBusy)
-                    }
-                    Slider(value: $vm.bpm, in: 60...180, step: 1)
-                        .frame(width: 170)
-                        .disabled(vm.isLiveOrBusy)
-                }
+                .buttonStyle(StagePressStyle(scale: locked ? 1.0 : 0.965))
+                .help(locked ? "\(t.venue) — stop to change the style" : "\(t.venue) — \(t.blurb)")
+                .accessibilityAddTraits(selected ? .isSelected : [])
             }
         }
-        .padding(14)
-        .background(panelBg)
-        .clipShape(RoundedRectangle(cornerRadius: 14))
-        .overlay(RoundedRectangle(cornerRadius: 14).stroke(panelBorder, lineWidth: 1))
+        .padding(3)
+        .background(Capsule().fill(Color.black.opacity(0.30)))
+        .overlay(Capsule().strokeBorder(StageTheme.hairline, lineWidth: 1))
+        // Subtly dimmed while live: still legible, clearly not the thing to touch right now.
+        .opacity(locked ? 0.82 : 1.0)
     }
 
-    // MARK: - Live Acoustic Ear + Performance Cue Pads
+    // MARK: Audio route capsule — one calm sentence: [mic level] Mic → Output · BT mic bypassed · latency
 
-    private var liveEarAndCueRow: some View {
-        HStack(alignment: .top, spacing: 14) {
-            // Acoustic Ear Telemetry Card
-            VStack(alignment: .leading, spacing: 10) {
-                HStack {
-                    Label("ACOUSTIC EAR", systemImage: "mic.fill")
-                        .font(.system(size: 11, weight: .heavy, design: .monospaced))
-                        .foregroundColor(.white.opacity(0.6))
-                    Spacer()
-                    Text(vm.playerRole)
-                        .font(.system(size: 11, weight: .heavy, design: .monospaced))
-                        .foregroundColor(.black)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 3)
-                        .background(Capsule().fill(roleBadgeColor(vm.playerRole)))
+    private func routeCapsule(theme: StageTheme) -> some View {
+        let avoided = vm.avoidedBluetoothMicName != nil
+        let micOpen = vm.phase == .jamming || vm.phase == .soloMonitor || isCalibrating
+        let ms = Int((vm.calibratedOffsetSec * 1000.0).rounded())
+        let roomy = width >= 1280
+        let nameWidth: CGFloat = roomy ? 136 : 118
+        return Button { showRoute.toggle() } label: {
+            HStack(spacing: 8) {
+                MicLevelMini(signal: vm.signal, active: micOpen)
+                Text(JamStudioViewModel.shortDeviceName(vm.resolvedInputName))
+                    .font(.system(size: 12, weight: .semibold, design: .rounded))
+                    .foregroundStyle(theme.ink.opacity(0.94))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .frame(maxWidth: nameWidth)
+                    .fixedSize()
+                Image(systemName: "arrow.right")
+                    .font(.system(size: 9.5, weight: .heavy))
+                    .foregroundStyle(theme.ink.opacity(0.74))
+                HStack(spacing: 4) {
+                    Image(systemName: outputSymbol)
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(theme.ink.opacity(0.86))
+                    Text(JamStudioViewModel.shortDeviceName(vm.outputDeviceName))
+                        .font(.system(size: 12, weight: .semibold, design: .rounded))
+                        .foregroundStyle(theme.ink.opacity(0.94))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .frame(maxWidth: nameWidth)
+                        .fixedSize()
                 }
-
-                // Smooth Mic Level Bar
-                GeometryReader { geo in
-                    ZStack(alignment: .leading) {
-                        RoundedRectangle(cornerRadius: 5)
-                            .fill(Color.white.opacity(0.08))
-                        RoundedRectangle(cornerRadius: 5)
-                            .fill(LinearGradient(colors: [accentEmerald, accentAmber, accentRose], startPoint: .leading, endPoint: .trailing))
-                            .frame(width: max(4, geo.size.width * CGFloat(vm.micLevel)))
-                            .animation(.linear(duration: 0.05), value: vm.micLevel)
-                    }
-                }
-                .frame(height: 12)
-
-                Text(vm.bandReason)
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundColor(.white.opacity(0.82))
-                    .lineLimit(2)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-
-                if !vm.cueFeed.isEmpty {
-                    Divider().opacity(0.2)
-                    VStack(alignment: .leading, spacing: 3) {
-                        ForEach(vm.cueFeed.prefix(3), id: \.self) { item in
-                            Text("• \(item)")
-                                .font(.system(size: 10, design: .monospaced))
-                                .foregroundColor(.white.opacity(0.55))
-                                .lineLimit(1)
+                if avoided {
+                    HStack(spacing: 4) {
+                        Image(systemName: "checkmark.shield.fill").font(.system(size: 9.5, weight: .bold))
+                        if roomy {
+                            Text("BT mic bypassed").font(.system(size: 10.5, weight: .bold, design: .rounded))
                         }
                     }
+                    .foregroundStyle(StageTheme.emerald)
+                    .padding(.horizontal, 7)
+                    .frame(height: 18)
+                    .background(Capsule().fill(StageTheme.emerald.opacity(0.13)))
+                    .overlay(Capsule().strokeBorder(StageTheme.emerald.opacity(0.40), lineWidth: 1))
+                }
+                Rectangle().fill(Color.white.opacity(0.16)).frame(width: 1, height: 13)
+                HStack(spacing: 4) {
+                    if vm.hasCalibrated {
+                        Image(systemName: "checkmark").font(.system(size: 8.5, weight: .heavy))
+                            .foregroundStyle(StageTheme.emerald)
+                    }
+                    Text("\(vm.hasCalibrated ? "" : "~")\(ms) ms")
+                        .font(.system(size: 11.5, weight: .bold, design: .rounded))
+                        .monospacedDigit()
+                        .foregroundStyle(theme.ink.opacity(0.88))
+                }
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 8.5, weight: .heavy))
+                    .foregroundStyle(theme.ink.opacity(0.70))
+            }
+            .padding(.horizontal, 11)
+            .frame(height: 28)
+            .background(Capsule().fill(Color.black.opacity(0.30)))
+            .overlay(Capsule().strokeBorder(StageTheme.hairline, lineWidth: 1))
+            .contentShape(Capsule())
+        }
+        .buttonStyle(StagePressStyle())
+        .popover(isPresented: $showRoute, arrowEdge: .bottom) {
+            AudioRoutePopover(vm: vm, close: { showRoute = false })
+        }
+        .help(avoided
+              ? "Listening on \(vm.resolvedInputName), so \(vm.avoidedBluetoothMicName ?? "your headphones") stay in hi-fi stereo. Click for audio settings."
+              : "Mic \(vm.resolvedInputName) → \(vm.outputDeviceName) · \(vm.calibrationSummary). Click for audio settings.")
+        .accessibilityLabel(Text("Audio route: \(vm.resolvedInputName) to \(vm.outputDeviceName), \(ms) milliseconds"))
+    }
+
+    private var isCalibrating: Bool {
+        if case .calibrating = vm.phase { return true }
+        return false
+    }
+
+    private var outputSymbol: String {
+        let n = vm.outputDeviceName.lowercased()
+        if n.contains("airpods max") { return "airpodsmax" }
+        if n.contains("airpods pro") { return "airpodspro" }
+        if n.contains("airpods") { return "airpods" }
+        if n.contains("speaker") { return "laptopcomputer" }
+        return vm.isBluetooth ? "headphones" : "hifispeaker.fill"
+    }
+
+    private func shortcutsButton(theme: StageTheme) -> some View {
+        Button { vm.showShortcuts.toggle() } label: {
+            HStack(spacing: 6) {
+                Keycap(label: "?", ink: theme.ink, size: 9.5)
+                if width >= 1240 {
+                    Text("Shortcuts")
+                        .font(.system(size: 12, weight: .semibold, design: .rounded))
+                        .foregroundStyle(theme.ink.opacity(0.86))
+                }
+            }
+            .padding(.horizontal, 9)
+            .frame(height: 28)
+            .background(Capsule().fill(Color.black.opacity(0.30)))
+            .overlay(Capsule().strokeBorder(StageTheme.hairline, lineWidth: 1))
+            .contentShape(Capsule())
+        }
+        .buttonStyle(StagePressStyle())
+        .help("Keyboard shortcuts (?)")
+        .accessibilityLabel(Text("Keyboard shortcuts"))
+    }
+}
+
+/// Three tiny bars that ride the live mic level (flat and quiet when no mic is open).
+private struct MicLevelMini: View {
+    let signal: StageSignal
+    let active: Bool
+
+    var body: some View {
+        HStack(spacing: 5) {
+            Image(systemName: "mic.fill")
+                .font(.system(size: 10.5, weight: .bold))
+                .foregroundStyle(active ? StageTheme.emerald : Color.white.opacity(0.80))
+            TimelineView(.animation(minimumInterval: 1.0 / 20.0, paused: !active)) { _ in
+                Canvas { ctx, size in
+                    let level = active ? min(1.0, max(0.0, signal.frame().mic)) : 0.0
+                    let barW: CGFloat = 2.5
+                    for i in 0..<3 {
+                        let threshold = Double(i) * 0.26
+                        let lit = level > threshold + 0.04
+                        let h = size.height * CGFloat(0.45 + 0.275 * Double(i))
+                        let rect = CGRect(x: CGFloat(i) * (barW + 2), y: size.height - h, width: barW, height: h)
+                        ctx.fill(Path(roundedRect: rect, cornerRadius: 1.2), with: .color(lit ? StageTheme.emerald : Color.white.opacity(0.26)))
+                    }
+                }
+            }
+            .frame(width: 12, height: 11)
+        }
+        .accessibilityHidden(true)
+    }
+}
+
+// MARK: - Audio Route Popover (input picker · output · latency calibration)
+
+struct AudioRoutePopover: View {
+    @ObservedObject var vm: JamStudioViewModel
+    let close: () -> Void
+
+    var body: some View {
+        let theme = vm.theme
+        let idle = vm.phase == .idle
+        VStack(alignment: .leading, spacing: 14) {
+            VStack(alignment: .leading, spacing: 6) {
+                Text("INPUT MIC").stageLabel(theme.ink.opacity(0.80), size: 10)
+                inputRow(theme: theme, selected: vm.selectedInputDeviceID == nil,
+                         title: "Automatic", detail: "Avoids Bluetooth mics → \(JamStudioViewModel.shortDeviceName(vm.resolvedInputName))",
+                         symbol: "wand.and.stars", enabled: idle) { vm.selectInputDevice(nil) }
+                ForEach(vm.availableInputDevices) { dev in
+                    inputRow(theme: theme, selected: vm.selectedInputDeviceID == dev.id,
+                             title: dev.name,
+                             detail: dev.isBluetooth ? "Bluetooth — drops your headphones to call quality" : (dev.isBuiltIn ? "Built-in" : "External"),
+                             symbol: dev.isBluetooth ? "headphones" : "mic", enabled: idle) { vm.selectInputDevice(dev.id) }
+                }
+                if !idle {
+                    Text("Stop to choose a different microphone.")
+                        .font(.system(size: 11, weight: .medium, design: .rounded))
+                        .foregroundStyle(theme.ink.opacity(0.74))
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text("OUTPUT").stageLabel(theme.ink.opacity(0.80), size: 10)
+                HStack(spacing: 10) {
+                    Image(systemName: vm.isBluetooth ? "headphones" : "hifispeaker.fill")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(theme.accent)
+                        .frame(width: 22)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(vm.outputDeviceName)
+                            .font(.system(size: 12.5, weight: .semibold, design: .rounded))
+                            .foregroundStyle(theme.ink)
+                            .lineLimit(1)
+                        Text(outputDetail)
+                            .font(.system(size: 11, weight: .medium, design: .rounded))
+                            .foregroundStyle(theme.ink.opacity(0.76))
+                            .lineLimit(2)
+                    }
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 8)
+                .stagePanel(cornerRadius: 10)
+                if let bt = vm.avoidedBluetoothMicName {
+                    Label("BT mic bypassed — \(bt) stays in hi-fi stereo", systemImage: "checkmark.shield.fill")
+                        .font(.system(size: 11.5, weight: .semibold, design: .rounded))
+                        .foregroundStyle(StageTheme.emerald)
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text("LATENCY").stageLabel(theme.ink.opacity(0.80), size: 10)
+                HStack(spacing: 10) {
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text("\(vm.hasCalibrated ? "" : "~")\(Int((vm.calibratedOffsetSec * 1000.0).rounded())) ms \(vm.hasCalibrated ? "calibrated" : "route estimate")")
+                            .font(.system(size: 13, weight: .bold, design: .rounded))
+                            .monospacedDigit()
+                            .foregroundStyle(theme.ink)
+                        Text(vm.calibrationSummary)
+                            .font(.system(size: 11, weight: .medium, design: .rounded))
+                            .monospacedDigit()
+                            .foregroundStyle(theme.ink.opacity(0.76))
+                            .lineLimit(1)
+                    }
+                    Spacer(minLength: 8)
+                    if idle {
+                        Button {
+                            close()
+                            vm.runCalibrationOnly()
+                        } label: {
+                            HStack(spacing: 6) {
+                                Image(systemName: "metronome.fill").font(.system(size: 11, weight: .bold))
+                                Text("Calibrate Latency").font(.system(size: 12.5, weight: .bold, design: .rounded))
+                                    .lineLimit(1)
+                                Text("⌘K").font(.system(size: 10.5, weight: .semibold, design: .rounded)).opacity(0.7)
+                            }
+                            .fixedSize()
+                            .foregroundStyle(Color.black.opacity(0.88))
+                            .padding(.horizontal, 12)
+                            .frame(height: 30)
+                            .background(Capsule().fill(theme.accent))
+                            .contentShape(Capsule())
+                        }
+                        .buttonStyle(StagePressStyle())
+                        .help("Four clicks — clap or strum along, and the band locks to your hands")
+                    }
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 8)
+                .stagePanel(cornerRadius: 10)
+            }
+
+            if idle {
+                Button { vm.refreshOutputDevice() } label: {
+                    Label("Refresh audio devices", systemImage: "arrow.clockwise")
+                        .font(.system(size: 11.5, weight: .semibold, design: .rounded))
+                        .foregroundStyle(theme.ink.opacity(0.86))
+                        .padding(.horizontal, 10)
+                        .frame(height: 26)
+                        .background(Capsule().fill(Color.white.opacity(0.08)))
+                        .contentShape(Capsule())
+                }
+                .buttonStyle(StagePressStyle())
+            }
+        }
+        .padding(16)
+        .frame(width: 430)
+        .background(theme.baseTop)
+        .preferredColorScheme(.dark)
+    }
+
+    private var outputDetail: String {
+        if vm.isBluetooth {
+            return "Bluetooth — the band is delayed to match, so calibrate once for a tight pocket."
+        }
+        if vm.outputDeviceName.localizedCaseInsensitiveContains("Speakers") {
+            return "Built-in speakers — Couch Mode guards against the band bleeding into the mic."
+        }
+        return "Wired / low-latency output."
+    }
+
+    private func inputRow(theme: StageTheme, selected: Bool, title: String, detail: String, symbol: String, enabled: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: { if enabled { action() } }) {
+            HStack(spacing: 10) {
+                Image(systemName: symbol)
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .foregroundStyle(selected ? theme.accent : theme.ink.opacity(0.80))
+                    .frame(width: 22)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(title)
+                        .font(.system(size: 12.5, weight: .semibold, design: .rounded))
+                        .foregroundStyle(theme.ink)
+                        .lineLimit(1)
+                    Text(detail)
+                        .font(.system(size: 11, weight: .medium, design: .rounded))
+                        .foregroundStyle(theme.ink.opacity(0.76))
+                        .lineLimit(1)
                 }
                 Spacer(minLength: 0)
+                if selected {
+                    Image(systemName: "checkmark")
+                        .font(.system(size: 11, weight: .heavy))
+                        .foregroundStyle(theme.accent)
+                }
             }
-            .padding(14)
-            .frame(maxWidth: .infinity, minHeight: 162)
-            .background(panelBg)
-            .clipShape(RoundedRectangle(cornerRadius: 14))
-            .overlay(RoundedRectangle(cornerRadius: 14).stroke(panelBorder, lineWidth: 1))
+            .padding(.horizontal, 10)
+            .padding(.vertical, 7)
+            .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Color.white.opacity(selected ? 0.10 : 0.04)))
+            .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(selected ? theme.accent.opacity(0.6) : StageTheme.hairline, lineWidth: 1))
+            .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        }
+        .buttonStyle(StagePressStyle(scale: enabled ? 0.98 : 1.0))
+    }
+}
 
-            // Performance Cue Pads (Clickable + Single-Key Shortcuts)
-            VStack(alignment: .leading, spacing: 10) {
+// MARK: - Keyboard Shortcut Sheet
+
+struct ShortcutSheet: View {
+    @ObservedObject var vm: JamStudioViewModel
+
+    private struct Row: Identifiable {
+        let id = UUID()
+        let keys: [String]
+        let text: String
+    }
+
+    private let jam: [Row] = [
+        Row(keys: ["space"], text: "Start · nod to the band"),
+        Row(keys: ["esc"], text: "Stop"),
+        Row(keys: ["B"], text: "Breakdown on the next bar"),
+        Row(keys: ["E"], text: "Shared ending"),
+        Row(keys: ["R"], text: "Forget my riff"),
+    ]
+    private let stage: [Row] = [
+        Row(keys: ["P"], text: "Stage ⇄ Piano Glow"),
+        Row(keys: ["S"], text: "Solo Glow (guitar only)"),
+        Row(keys: ["G"], text: "Fret diagrams on / off"),
+        Row(keys: ["1", "2", "3", "4", "5"], text: "Mute a player, left to right"),
+    ]
+    private let setup: [Row] = [
+        Row(keys: ["T"], text: "Tap tempo"),
+        Row(keys: ["↑", "↓"], text: "Tempo ±1  (⇧ for ±5)"),
+        Row(keys: ["⌘1", "–", "⌘4"], text: "Switch venue style"),
+        Row(keys: ["⌘E"], text: "Type the chart"),
+        Row(keys: ["⌘O"], text: "Learn chords from audio"),
+        Row(keys: ["⌘K"], text: "Calibrate latency"),
+        Row(keys: ["⌘R"], text: "Record sessions on / off"),
+    ]
+
+    var body: some View {
+        let theme = vm.theme
+        ZStack {
+            Color.black.opacity(0.60)
+                .ignoresSafeArea()
+                .onTapGesture { vm.showShortcuts = false }
+            VStack(alignment: .leading, spacing: 16) {
                 HStack {
-                    Label("LIVE BAND CUES", systemImage: "hand.raised.fill")
-                        .font(.system(size: 11, weight: .heavy, design: .monospaced))
-                        .foregroundColor(.white.opacity(0.6))
+                    Text("Hands on the guitar")
+                        .font(.system(size: 20, weight: .bold, design: theme.heroDesign))
+                        .foregroundStyle(theme.ink)
                     Spacer()
-                    Toggle("Couch", isOn: $vm.couchMode)
-                        .toggleStyle(.checkbox)
-                        .font(.system(size: 11))
-                        .foregroundColor(vm.couchMode ? accentAmber : .white.opacity(0.7))
-                        .disabled(vm.isLiveOrBusy)
-                        .help("Speaker Bleed Guard: raises mic gate & lowers speaker spill when jamming without headphones")
-                    Toggle("Rec", isOn: $vm.recordSession)
-                        .toggleStyle(.checkbox)
-                        .font(.system(size: 11))
-                        .foregroundColor(.white.opacity(0.7))
-                        .disabled(vm.isLiveOrBusy)
+                    Keycap(label: "esc", ink: theme.ink, size: 10)
                 }
-
-                LazyVGrid(columns: [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)], spacing: 8) {
-                    cuePadButton(title: "Nod / Answer", keyHint: "SPACE", icon: "sparkles", color: accentCyan, action: vm.cueNodAnswer)
-                        .help("Nod at the band: triggers a featured Flute + Horn / Brass melodic answer & drum fill on Beat 2 or next bar!")
-                    cuePadButton(title: "Breakdown", keyHint: "B", icon: "arrow.down.to.line", color: accentAmber, action: vm.cueBreakdown)
-                    cuePadButton(title: "Shared Ending", keyHint: "E", icon: "flag.checkered", color: accentRose, action: vm.cueSharedEnding)
-                    cuePadButton(title: "Reset Riff", keyHint: "R", icon: "arrow.counterclockwise", color: Color.white.opacity(0.75), action: vm.cueResetRiff)
+                HStack(alignment: .top, spacing: 28) {
+                    VStack(alignment: .leading, spacing: 16) {
+                        section("WHILE JAMMING", rows: jam, theme: theme)
+                        section("THE STAGE & THE BAND", rows: stage, theme: theme)
+                    }
+                    section("SETTING UP", rows: setup, theme: theme)
                 }
             }
-            .padding(14)
-            .frame(minWidth: 280, maxWidth: 280, minHeight: 162)
-            .background(panelBg)
-            .clipShape(RoundedRectangle(cornerRadius: 14))
-            .overlay(RoundedRectangle(cornerRadius: 14).stroke(panelBorder, lineWidth: 1))
+            .padding(24)
+            .frame(width: 720)
+            .background(RoundedRectangle(cornerRadius: 20, style: .continuous).fill(theme.baseTop))
+            .stagePanel(cornerRadius: 20)
+            .shadow(color: .black.opacity(0.5), radius: 40, y: 12)
         }
     }
 
-    private func cuePadButton(title: String, keyHint: String, icon: String, color: Color, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            VStack(alignment: .leading, spacing: 4) {
-                HStack {
-                    Image(systemName: icon)
-                        .font(.system(size: 12, weight: .bold))
-                        .foregroundColor(color)
-                    Spacer()
-                    Text(keyHint)
-                        .font(.system(size: 9, weight: .bold, design: .monospaced))
-                        .foregroundColor(.white.opacity(0.45))
-                        .padding(.horizontal, 5)
-                        .padding(.vertical, 2)
-                        .background(Color.white.opacity(0.08))
-                        .clipShape(RoundedRectangle(cornerRadius: 4))
-                }
-                Text(title)
-                    .font(.system(size: 12, weight: .bold))
-                    .foregroundColor(.white)
-            }
-            .padding(10)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(Color.white.opacity(vm.phase == .jamming ? 0.08 : 0.04))
-            .clipShape(RoundedRectangle(cornerRadius: 10))
-            .overlay(RoundedRectangle(cornerRadius: 10).stroke(vm.phase == .jamming ? color.opacity(0.35) : panelBorder, lineWidth: 1))
-        }
-        .buttonStyle(.plain)
-        .disabled(vm.phase != .jamming)
-    }
-
-    // MARK: - Right Rail: 5-Bus Studio Mixer
-
-    private var studioMixerRail: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                Label("5-BUS MIXER", systemImage: "slider.vertical.3")
-                    .font(.system(size: 11, weight: .heavy, design: .monospaced))
-                    .foregroundColor(.white.opacity(0.65))
-                Spacer()
-                Text(vm.style == .orchestra ? "HALL" : "ROOM")
-                    .font(.system(size: 9, weight: .bold, design: .monospaced))
-                    .foregroundColor(accentAmber)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
-                    .background(accentAmber.opacity(0.15))
-                    .clipShape(Capsule())
-            }
-
-            mixerChannelStrip(
-                trackKey: "drums",
-                title: vm.style == .orchestra ? "Percussion" : "Drums",
-                subtitle: vm.drumSourceLabel,
-                shortcut: nil,
-                isUnusedInStyle: false,
-                muted: $vm.drumsMuted,
-                volume: $vm.drumsVolume,
-                color: accentAmber
-            )
-            mixerChannelStrip(
-                trackKey: "bass",
-                title: vm.style == .orchestra ? "Contrabass" : "Bass",
-                subtitle: vm.bassSourceLabel,
-                shortcut: nil,
-                isUnusedInStyle: false,
-                muted: $vm.bassMuted,
-                volume: $vm.bassVolume,
-                color: accentEmerald
-            )
-            mixerChannelStrip(
-                trackKey: "keys",
-                title: vm.style == .orchestra ? "Strings" : "Rhodes Keys",
-                subtitle: vm.keysSourceLabel,
-                shortcut: "M",
-                isUnusedInStyle: false,
-                muted: $vm.keysMuted,
-                volume: $vm.keysVolume,
-                color: accentCyan
-            )
-            mixerChannelStrip(
-                trackKey: "horns",
-                title: vm.style == .orchestra ? "French Horns" : "Horn Section",
-                subtitle: vm.style == .neosoul ? "Unused in Neo-Soul" : vm.hornsSourceLabel,
-                shortcut: "H",
-                isUnusedInStyle: vm.style == .neosoul,
-                muted: $vm.hornsMuted,
-                volume: $vm.hornsVolume,
-                color: Color(red: 0.96, green: 0.54, blue: 0.32)
-            )
-            mixerChannelStrip(
-                trackKey: "winds",
-                title: "Solo Flute",
-                subtitle: vm.style == .orchestra ? vm.windsSourceLabel : "Orchestra mode only",
-                shortcut: "W",
-                isUnusedInStyle: vm.style != .orchestra,
-                muted: $vm.windsMuted,
-                volume: $vm.windsVolume,
-                color: Color(red: 0.72, green: 0.62, blue: 0.98)
-            )
-
-            Spacer(minLength: 4)
-
-            Text("Shortcuts: Space=Nod • B=Break • E=End • M/H/W=Mute • Esc=Stop")
-                .font(.system(size: 10))
-                .foregroundColor(.white.opacity(0.4))
-                .fixedSize(horizontal: false, vertical: true)
-        }
-        .padding(14)
-        .frame(maxHeight: .infinity)
-        .background(panelBg)
-        .clipShape(RoundedRectangle(cornerRadius: 14))
-        .overlay(RoundedRectangle(cornerRadius: 14).stroke(panelBorder, lineWidth: 1))
-    }
-
-    private func mixerChannelStrip(trackKey: String, title: String, subtitle: String, shortcut: String?, isUnusedInStyle: Bool, muted: Binding<Bool>, volume: Binding<Double>, color: Color) -> some View {
-        let isPlayingNow = vm.activeBusTracks.contains(trackKey) && !muted.wrappedValue && !isUnusedInStyle
-        return VStack(alignment: .leading, spacing: 5) {
-            HStack(spacing: 6) {
-                Circle()
-                    .fill(isUnusedInStyle || muted.wrappedValue ? Color.white.opacity(0.14) : (isPlayingNow ? color : color.opacity(0.42)))
-                    .frame(width: 8, height: 8)
-                    .shadow(color: isPlayingNow ? color.opacity(0.95) : .clear, radius: 6)
-                    .scaleEffect(isPlayingNow ? 1.25 : 1.0)
-                    .animation(.easeOut(duration: 0.12), value: isPlayingNow)
-                VStack(alignment: .leading, spacing: 0) {
-                    Text(title)
-                        .font(.system(size: 12, weight: .bold))
-                        .foregroundColor(isUnusedInStyle || muted.wrappedValue ? .white.opacity(0.35) : .white)
-                    Text(subtitle)
-                        .font(.system(size: 9))
-                        .foregroundColor(.white.opacity(0.45))
+    private func section(_ title: String, rows: [Row], theme: StageTheme) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(title).stageLabel(theme.accent, size: 10)
+            ForEach(rows) { row in
+                HStack(spacing: 10) {
+                    HStack(spacing: 3) {
+                        ForEach(row.keys, id: \.self) { k in
+                            if k == "–" {
+                                Text("–").foregroundStyle(theme.ink.opacity(0.7))
+                            } else {
+                                Keycap(label: k, ink: theme.ink, size: 10)
+                            }
+                        }
+                    }
+                    .frame(width: 124, alignment: .leading)
+                    Text(row.text)
+                        .font(.system(size: 12.5, weight: .medium, design: .rounded))
+                        .foregroundStyle(theme.ink.opacity(0.90))
                         .lineLimit(1)
                 }
-                Spacer()
-                if isUnusedInStyle {
-                    Text("OFF")
-                        .font(.system(size: 9, weight: .bold, design: .monospaced))
-                        .foregroundColor(.white.opacity(0.3))
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 3)
-                        .background(RoundedRectangle(cornerRadius: 5).fill(Color.white.opacity(0.05)))
-                } else {
-                    Button(action: { muted.wrappedValue.toggle() }) {
-                        Text(muted.wrappedValue ? "MUTED" : (shortcut ?? "ON"))
-                            .font(.system(size: 9, weight: .heavy, design: .monospaced))
-                            .foregroundColor(muted.wrappedValue ? .white : .black)
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 3)
-                            .background(RoundedRectangle(cornerRadius: 5).fill(muted.wrappedValue ? accentRose : color.opacity(0.85)))
-                    }
-                    .buttonStyle(.plain)
-                }
-            }
-            HStack(spacing: 6) {
-                Slider(value: volume, in: 0.0...1.4)
-                    .controlSize(.small)
-                    .tint(muted.wrappedValue || isUnusedInStyle ? .gray : color)
-                    .disabled(isUnusedInStyle)
-                Text("\(Int((volume.wrappedValue * 100).rounded()))%")
-                    .font(.system(size: 10, design: .monospaced))
-                    .foregroundColor(.white.opacity(isUnusedInStyle ? 0.25 : 0.55))
-                    .frame(width: 34, alignment: .trailing)
             }
         }
-        .padding(8)
-        .background(Color.white.opacity(isUnusedInStyle ? 0.02 : 0.04))
-        .clipShape(RoundedRectangle(cornerRadius: 9))
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
+}
 
-    // MARK: - Post-Jam Pocket & Phrasing Debrief Sheet
+// MARK: - Post-Jam Pocket & Phrasing Debrief
 
-    private func debriefSheet(_ d: JamDebrief) -> some View {
-        VStack(alignment: .leading, spacing: 16) {
-            HStack {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Post-Jam Pocket & Phrasing Debrief")
-                        .font(.system(size: 20, weight: .bold, design: .rounded))
-                    Text("\(d.styleName) • \(d.keyOrChart) @ \(Int(d.bpm)) BPM • \(d.barsPlayed) bars")
-                        .font(.system(size: 12, design: .monospaced))
-                        .foregroundColor(.secondary)
+struct DebriefSheet: View {
+    let debrief: JamDebrief
+    let close: () -> Void
+
+    var body: some View {
+        let theme = StageTheme.forStyle(debrief.style)
+        let d = debrief
+        VStack(alignment: .leading, spacing: 18) {
+            HStack(alignment: .top) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(d.sharedEnding ? "You landed it together." : "That was a jam.")
+                        .font(.system(size: 26, weight: .bold, design: theme.heroDesign))
+                        .foregroundStyle(theme.ink)
+                    Text("\(theme.venue)  ·  \(ChordParts.prettySuffix(d.keyOrChart).replacingOccurrences(of: "#", with: "♯"))  ·  \(Int(d.bpm)) BPM  ·  \(d.barsPlayed) bars  ·  \(Int(d.durationSec) / 60):\(String(format: "%02d", Int(d.durationSec) % 60))")
+                        .font(.system(size: 12, weight: .medium, design: .rounded))
+                        .monospacedDigit()
+                        .foregroundStyle(theme.ink.opacity(0.78))
+                        .lineLimit(1)
+                        .truncationMode(.middle)
                 }
                 Spacer()
-                Button("Done") { vm.debrief = nil }
-                    .buttonStyle(.borderedProminent)
+                Button(action: close) {
+                    HStack(spacing: 6) {
+                        Text("Done").font(.system(size: 13, weight: .bold, design: .rounded))
+                        Text("↩").font(.system(size: 11, weight: .bold)).opacity(0.55)
+                    }
+                    .foregroundStyle(Color.black.opacity(0.85))
+                    .padding(.horizontal, 16)
+                    .frame(height: 32)
+                    .background(Capsule().fill(theme.accent))
+                    .contentShape(Capsule())
+                }
+                .buttonStyle(StagePressStyle())
+                .keyboardShortcut(.defaultAction)
             }
 
-            Divider()
+            pocketCard(theme: theme)
 
-            HStack(spacing: 14) {
-                statBox(
-                    label: "TIMING POCKET",
-                    value: d.medianOffsetMs.map { String(format: "%+.1f ms", $0) } ?? "—",
-                    detail: d.pocketFeel
-                )
-                statBox(
-                    label: "PICKED ONSETS",
-                    value: "\(d.pickedOnsets)",
-                    detail: "Comp \(d.compingBars) • Lead \(d.leadBars) • Space \(d.spaceBars)"
-                )
-                statBox(
-                    label: "BAND MOMENTS",
-                    value: "\(d.answersCount) answers",
-                    detail: "Breakdowns \(d.breakdownsCount) • Ending \(d.sharedEnding ? "Yes" : "No")"
-                )
+            HStack(alignment: .top, spacing: 12) {
+                phrasingCard(theme: theme)
+                momentsCard(theme: theme)
             }
 
             if let dir = d.sessionDir {
-                HStack {
-                    Image(systemName: "folder.fill").foregroundColor(accentAmber)
+                HStack(spacing: 10) {
+                    Image(systemName: "folder.fill").foregroundStyle(theme.accent)
                     Text(dir.path)
                         .font(.system(size: 11, design: .monospaced))
-                        .foregroundColor(.secondary)
+                        .foregroundStyle(theme.ink.opacity(0.76))
                         .lineLimit(1)
                         .truncationMode(.middle)
                     Spacer()
-                    Button("Reveal in Finder") {
+                    Button {
                         NSWorkspace.shared.activateFileViewerSelecting([dir])
+                    } label: {
+                        Text("Reveal in Finder")
+                            .font(.system(size: 11.5, weight: .semibold, design: .rounded))
+                            .foregroundStyle(theme.ink.opacity(0.9))
+                            .padding(.horizontal, 11)
+                            .frame(height: 26)
+                            .background(Capsule().fill(Color.white.opacity(0.10)))
+                            .contentShape(Capsule())
                     }
-                    .buttonStyle(.bordered)
+                    .buttonStyle(StagePressStyle())
                 }
-                .padding(10)
-                .background(Color.white.opacity(0.05))
-                .clipShape(RoundedRectangle(cornerRadius: 8))
+                .padding(.horizontal, 12)
+                .padding(.vertical, 9)
+                .stagePanel()
             }
         }
-        .padding(22)
-        .frame(width: 560)
+        .padding(26)
+        .frame(width: 640)
+        .background(
+            ZStack {
+                LinearGradient(colors: [theme.baseTop, theme.baseBottom], startPoint: .top, endPoint: .bottom)
+                RadialGradient(colors: [theme.glowA.opacity(0.18), .clear], center: .top, startRadius: 0, endRadius: 420)
+            }
+        )
+        .preferredColorScheme(.dark)
     }
 
-    private func statBox(label: String, value: String, detail: String) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Text(label)
-                .font(.system(size: 10, weight: .bold, design: .monospaced))
-                .foregroundColor(.secondary)
+    private func cardTitle(_ text: String, theme: StageTheme) -> some View {
+        Text(text).stageLabel(theme.ink.opacity(0.80), size: 10)
+    }
+
+    // Timing pocket: where your picks landed against the grid
+
+    private func pocketCard(theme: StageTheme) -> some View {
+        let d = debrief
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .firstTextBaseline) {
+                cardTitle("YOUR POCKET", theme: theme)
+                Spacer()
+                Text("\(d.pickedOnsets) picked notes")
+                    .font(.system(size: 11, weight: .medium, design: .rounded))
+                    .monospacedDigit()
+                    .foregroundStyle(theme.ink.opacity(0.76))
+            }
+            HStack(alignment: .firstTextBaseline, spacing: 10) {
+                Text(d.medianOffsetMs.map { String(format: "%+.0f ms", $0) } ?? "—")
+                    .font(.system(size: 30, weight: .heavy, design: .rounded))
+                    .monospacedDigit()
+                    .foregroundStyle(theme.accent)
+                Text(d.pocketFeel)
+                    .font(.system(size: 14, weight: .semibold, design: .rounded))
+                    .foregroundStyle(theme.ink.opacity(0.9))
+            }
+            PocketHistogram(bins: d.offsetHistogram, median: d.medianOffsetMs, low: d.iqrLowMs, high: d.iqrHighMs, theme: theme)
+                .frame(height: 74)
+            HStack {
+                Label("ahead of the beat", systemImage: "arrow.left")
+                Spacer()
+                Text("on the grid")
+                Spacer()
+                Label("behind the beat", systemImage: "arrow.right").labelStyle(TrailingIconLabelStyle())
+            }
+            .font(.system(size: 10, weight: .semibold, design: .rounded))
+            .foregroundStyle(theme.ink.opacity(0.74))
+        }
+        .padding(14)
+        .stagePanel()
+    }
+
+    private func phrasingCard(theme: StageTheme) -> some View {
+        let d = debrief
+        let total = max(1, d.compingBars + d.leadBars + d.spaceBars)
+        let parts: [(String, Int, Color)] = [
+            ("Comping", d.compingBars, theme.accent),
+            ("Lead", d.leadBars, theme.accent2),
+            ("Space", d.spaceBars, theme.ink.opacity(0.42)),
+        ]
+        return VStack(alignment: .leading, spacing: 10) {
+            cardTitle("HOW YOU PLAYED", theme: theme)
+            GeometryReader { geo in
+                HStack(spacing: 2) {
+                    ForEach(parts, id: \.0) { part in
+                        if part.1 > 0 {
+                            RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                .fill(part.2)
+                                .frame(width: max(4, (geo.size.width - 4) * CGFloat(part.1) / CGFloat(total)))
+                        }
+                    }
+                }
+            }
+            .frame(height: 12)
+            HStack(spacing: 14) {
+                ForEach(parts, id: \.0) { part in
+                    HStack(spacing: 5) {
+                        Circle().fill(part.2).frame(width: 7, height: 7)
+                        Text("\(part.0) \(part.1)")
+                            .font(.system(size: 11.5, weight: .semibold, design: .rounded))
+                            .monospacedDigit()
+                            .foregroundStyle(theme.ink.opacity(0.88))
+                    }
+                }
+            }
+            Text("bars by what the ear heard most")
+                .font(.system(size: 10, weight: .medium, design: .rounded))
+                .foregroundStyle(theme.ink.opacity(0.72))
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .stagePanel()
+    }
+
+    private func momentsCard(theme: StageTheme) -> some View {
+        let d = debrief
+        return VStack(alignment: .leading, spacing: 10) {
+            cardTitle("BAND MOMENTS", theme: theme)
+            HStack(spacing: 16) {
+                moment(value: "\(d.answersCount)", label: d.answersCount == 1 ? "answer" : "answers", symbol: "quote.bubble.fill", theme: theme)
+                moment(value: "\(d.breakdownsCount)", label: d.breakdownsCount == 1 ? "breakdown" : "breakdowns", symbol: "arrow.down.to.line", theme: theme)
+                moment(value: d.sharedEnding ? "Yes" : "No", label: "shared ending", symbol: "flag.checkered", theme: theme)
+            }
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .stagePanel()
+    }
+
+    private func moment(value: String, label: String, symbol: String, theme: StageTheme) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Image(systemName: symbol)
+                .font(.system(size: 12, weight: .bold))
+                .foregroundStyle(theme.accent)
             Text(value)
                 .font(.system(size: 22, weight: .heavy, design: .rounded))
-            Text(detail)
-                .font(.system(size: 11))
-                .foregroundColor(.secondary)
-        }
-        .padding(12)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color.white.opacity(0.05))
-        .clipShape(RoundedRectangle(cornerRadius: 10))
-    }
-
-    // MARK: - Helpers
-
-    private var isCountingInOrCalibrating: Bool {
-        switch vm.phase {
-        case .countingIn, .calibrating: return true
-        default: return false
+                .monospacedDigit()
+                .foregroundStyle(theme.ink)
+            Text(label)
+                .font(.system(size: 10.5, weight: .medium, design: .rounded))
+                .foregroundStyle(theme.ink.opacity(0.76))
         }
     }
+}
 
-    private func styleTitle(_ s: JamStyle) -> String {
-        switch s {
-        case .orchestra: return "Full Symphonic Orchestra"
-        case .funk:      return "Dorian Funk Band"
-        case .blues:     return "12-Bar Blues Shuffle"
-        case .neosoul:   return "Laid-Back Neo-Soul"
+private struct TrailingIconLabelStyle: LabelStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        HStack(spacing: 4) {
+            configuration.title
+            configuration.icon
         }
     }
+}
 
-    private func styleShortName(_ s: JamStyle) -> String {
-        switch s {
-        case .orchestra: return "Orchestra"
-        case .funk:      return "Funk"
-        case .blues:     return "Blues"
-        case .neosoul:   return "Neo-Soul"
-        }
-    }
+/// Distribution of pick timing against the grid (-60 ms ... +60 ms), with median and middle-half band.
+private struct PocketHistogram: View {
+    let bins: [Int]
+    let median: Double?
+    let low: Double?
+    let high: Double?
+    let theme: StageTheme
 
-    private func styleIcon(_ s: JamStyle) -> String {
-        switch s {
-        case .orchestra: return "music.quarternote.3"
-        case .funk:      return "bolt.fill"
-        case .blues:     return "guitars"
-        case .neosoul:   return "moon.stars.fill"
-        }
-    }
+    var body: some View {
+        Canvas { ctx, size in
+            let w = size.width
+            let h = size.height
+            let n = max(1, bins.count)
+            let peak = CGFloat(max(1, bins.max() ?? 1))
+            func x(forMs ms: Double) -> CGFloat { w * CGFloat(min(1.0, max(0.0, (ms + 60.0) / 120.0))) }
 
-    private func tierColor(_ t: Int) -> Color {
-        switch t {
-        case 1: return accentEmerald
-        case 2: return accentAmber
-        default: return accentRose
+            if let lo = low, let hi = high, hi > lo {
+                let band = CGRect(x: x(forMs: lo), y: 0, width: max(2, x(forMs: hi) - x(forMs: lo)), height: h)
+                ctx.fill(Path(roundedRect: band, cornerRadius: 5), with: .color(theme.ink.opacity(0.10)))
+            }
+            let slot = w / CGFloat(n)
+            for i in 0..<n {
+                let v = CGFloat(bins[i]) / peak
+                let barH = max(2, (h - 8) * v)
+                let rect = CGRect(x: CGFloat(i) * slot + slot * 0.16, y: h - barH, width: slot * 0.68, height: barH)
+                ctx.fill(Path(roundedRect: rect, cornerRadius: 2.5), with: .color(theme.accent.opacity(bins[i] == 0 ? 0.14 : 0.35 + 0.6 * Double(v))))
+            }
+            var grid = Path()
+            grid.move(to: CGPoint(x: w / 2, y: 0)); grid.addLine(to: CGPoint(x: w / 2, y: h))
+            ctx.stroke(grid, with: .color(theme.ink.opacity(0.35)), style: StrokeStyle(lineWidth: 1, dash: [3, 3]))
+            if let m = median {
+                let mx = x(forMs: m)
+                var line = Path()
+                line.move(to: CGPoint(x: mx, y: 0)); line.addLine(to: CGPoint(x: mx, y: h))
+                ctx.stroke(line, with: .color(theme.ink), lineWidth: 2)
+                ctx.fill(Path(ellipseIn: CGRect(x: mx - 4, y: -1, width: 8, height: 8)), with: .color(theme.ink))
+            }
         }
-    }
-
-    private func roleBadgeColor(_ r: String) -> Color {
-        switch r {
-        case "LEAD":    return accentRose
-        case "COMPING": return accentEmerald
-        case "SILENT":  return accentCyan
-        default:        return Color.white.opacity(0.7)
-        }
-    }
-
-    private func modeBadgeColor(_ m: String) -> Color {
-        switch m {
-        case "LICK_ANSWER", "RIFF_QUOTE": return accentCyan
-        case "BREAKDOWN":                 return accentAmber
-        case "SLAM_IN", "ENDING":         return accentRose
-        default:                          return accentEmerald
-        }
+        .accessibilityLabel(Text("Histogram of pick timing relative to the beat"))
     }
 }

@@ -30,7 +30,13 @@ swiftc -O \
   "$LIVE_DIR/PolyphonicGuitarTracker.swift" \
   "$LIVE_DIR/LiveBandBrain.swift" \
   "$LIVE_DIR/AudioEngine.swift" \
+  "$LIVE_DIR/gui/StageSignal.swift" \
+  "$LIVE_DIR/gui/StageTheme.swift" \
+  "$LIVE_DIR/gui/ChordShapes.swift" \
   "$LIVE_DIR/gui/RousseauStageView.swift" \
+  "$LIVE_DIR/gui/StageViews.swift" \
+  "$LIVE_DIR/gui/ChartViews.swift" \
+  "$LIVE_DIR/gui/DeckViews.swift" \
   "$LIVE_DIR/gui/JamStudioViewModel.swift" \
   "$LIVE_DIR/gui/JamStudioView.swift" \
   "$LIVE_DIR/gui/LiveJamApp.swift" \
@@ -44,6 +50,18 @@ if [ -f "$LIVE_DIR/models/jit_mpe_s1.bin" ]; then
   cp "$LIVE_DIR/models/jit_mpe_s1.bin" "$RES_DIR/jit_mpe_s1.bin"
 fi
 
+# 2b. Draw the app icon procedurally (sunburst soundhole + beat ring) -> Resources/AppIcon.icns
+#     Non-fatal: if icon tooling is unavailable the app still builds, just with the generic icon.
+ICON_TMP="$(mktemp -d "${TMPDIR:-/tmp}/livejam_icon.XXXXXX")"
+if swiftc -O -framework AppKit "$LIVE_DIR/gui/make_icon.swift" -o "$ICON_TMP/make_icon" \
+   && "$ICON_TMP/make_icon" "$ICON_TMP/AppIcon.iconset" \
+   && iconutil -c icns "$ICON_TMP/AppIcon.iconset" -o "$RES_DIR/AppIcon.icns"; then
+  :
+else
+  echo "Note: app icon generation skipped (swiftc/iconutil step failed)."
+fi
+rm -rf "$ICON_TMP"
+
 # 3. Write Info.plist with Microphone usage description so macOS shows the real native prompt
 cat > "$CONTENTS/Info.plist" << 'EOF'
 <?xml version="1.0" encoding="UTF-8"?>
@@ -54,6 +72,8 @@ cat > "$CONTENTS/Info.plist" << 'EOF'
     <string>en</string>
     <key>CFBundleExecutable</key>
     <string>LiveJam</string>
+    <key>CFBundleIconFile</key>
+    <string>AppIcon</string>
     <key>CFBundleIdentifier</key>
     <string>com.livejam.studio</string>
     <key>CFBundleInfoDictionaryVersion</key>
@@ -65,9 +85,9 @@ cat > "$CONTENTS/Info.plist" << 'EOF'
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>1.4</string>
+    <string>2.0</string>
     <key>CFBundleVersion</key>
-    <string>14</string>
+    <string>20</string>
     <key>LSMinimumSystemVersion</key>
     <string>13.0</string>
     <key>NSHighResolutionCapable</key>

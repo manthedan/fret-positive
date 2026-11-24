@@ -29,13 +29,17 @@ struct JamDebrief: Identifiable {
     let id = UUID()
     let barsPlayed: Int
     let pickedOnsets: Int
+    let style: JamStyle
     let styleName: String
     let keyOrChart: String
     let bpm: Double
+    let durationSec: Double
     let medianOffsetMs: Double?
     let iqrLowMs: Double?
     let iqrHighMs: Double?
     let pocketFeel: String
+    /// Histogram of pick timing vs. the grid: 24 bins of 5 ms spanning -60 ms (ahead) ... +60 ms (behind).
+    let offsetHistogram: [Int]
     let compingBars: Int
     let leadBars: Int
     let spaceBars: Int
@@ -45,18 +49,48 @@ struct JamDebrief: Identifiable {
     let sessionDir: URL?
 }
 
+enum CalibrationStep: Equatable {
+    case warmup, noise, countIn, tap, done
+}
+
 enum StudioPhase: Equatable {
     case idle
     case starting
-    case calibrating(stage: String, beat: Int, total: Int)
+    case calibrating(step: CalibrationStep, beat: Int, total: Int)
     case countingIn(beat: Int, total: Int)
     case jamming
+    /// Solo Glow: mic only, zero backing band — the guitar lights up the Rousseau piano.
     case soloMonitor
 }
 
+/// The stage lens: the same stage frame shows either the soundhole or the Rousseau piano.
 enum StageDisplayMode: String, CaseIterable {
-    case teleprompter = "Chords"
+    case teleprompter = "Stage"
     case rousseau = "Piano Glow"
+}
+
+/// One bar of the chart as the stage shows it (split bars carry two chords).
+struct ChartBar: Identifiable, Equatable {
+    let id: Int
+    let first: String
+    let second: String?
+
+    var label: String { second.map { "\(first) \($0)" } ?? first }
+}
+
+/// The single line of narration under the stage: band reasoning, cue confirmations, band moments.
+struct StageCaption: Equatable, Identifiable {
+    enum Tone: Equatable {
+        case info, cue, moment, success
+    }
+    let id: Int
+    let text: String
+    let symbol: String
+    let tone: Tone
+}
+
+enum BandCue: String {
+    case nod, breakdown, ending, reset
 }
 
 private final class AtomicCancelFlag: @unchecked Sendable {
@@ -95,24 +129,38 @@ private struct SoloLoggedEvent: Codable {
 @MainActor
 final class JamStudioViewModel: ObservableObject {
     // Configuration
-    @Published var style: JamStyle = .orchestra
-    @Published var bpm: Double = 126.0
-    @Published var keyName: String = "D"
-    @Published var chordsText: String = "D | Am | C | G"
-    @Published var recordSession: Bool = true
+    @Published var style: JamStyle = .orchestra {
+        didSet {
+            // Patch subtitles ALWAYS follow the style, whichever path changed it.
+            if oldValue != style { applyStyleLabels(style) }
+            persist()
+        }
+    }
+    @Published var bpm: Double = 126.0 {
+        didSet {
+            if phase == .idle { signal.setIdle(bpm: bpm) }
+            persist()
+        }
+    }
+    @Published var keyName: String = "D" { didSet { rebuildChart(); persist() } }
+    @Published var chordsText: String = "D | Am | C | G" { didSet { rebuildChart(); persist() } }
+    @Published var recordSession: Bool = true { didSet { persist() } }
+    /// Speaker-bleed guard: raises the pick gate and trims the band when the Mac's own speakers are the output.
     @Published var couchMode: Bool = false
-    @Published var stageDisplayMode: StageDisplayMode = .teleprompter
+    @Published var showDiagrams: Bool = true { didSet { persist() } }
+    @Published var stageDisplayMode: StageDisplayMode = .teleprompter { didSet { persist() } }
+    @Published var showShortcuts: Bool = false
+    @Published var isEditingChartText: Bool = false
+
+    /// 120 Hz Rousseau piano state (ribbons, key glow, LED horizon) fed by the hybrid JIT-MPE + SuperFlux tracker.
     let rousseauVis = RousseauVisualizerState()
 
-    // Live Bus Activity LEDs (lights up whenever a bus triggers a note!)
-    @Published var activeBusTracks: Set<String> = []
-
     // Mixer State (0.0 ... 1.5 gain scale)
-    @Published var drumsVolume: Double = 1.0 { didSet { activeEngine?.setBusGainScale(track: "drums", scale: Float(drumsVolume)) } }
-    @Published var bassVolume: Double = 1.0  { didSet { activeEngine?.setBusGainScale(track: "bass", scale: Float(bassVolume)) } }
-    @Published var keysVolume: Double = 1.0  { didSet { activeEngine?.setBusGainScale(track: "keys", scale: Float(keysVolume)) } }
-    @Published var hornsVolume: Double = 1.0 { didSet { activeEngine?.setBusGainScale(track: "horns", scale: Float(hornsVolume)) } }
-    @Published var windsVolume: Double = 1.0 { didSet { activeEngine?.setBusGainScale(track: "winds", scale: Float(windsVolume)) } }
+    @Published var drumsVolume: Double = 1.0 { didSet { activeEngine?.setBusGainScale(track: "drums", scale: Float(drumsVolume)); persist() } }
+    @Published var bassVolume: Double = 1.0  { didSet { activeEngine?.setBusGainScale(track: "bass", scale: Float(bassVolume)); persist() } }
+    @Published var keysVolume: Double = 1.0  { didSet { activeEngine?.setBusGainScale(track: "keys", scale: Float(keysVolume)); persist() } }
+    @Published var hornsVolume: Double = 1.0 { didSet { activeEngine?.setBusGainScale(track: "horns", scale: Float(hornsVolume)); persist() } }
+    @Published var windsVolume: Double = 1.0 { didSet { activeEngine?.setBusGainScale(track: "winds", scale: Float(windsVolume)); persist() } }
 
     @Published var drumsMuted: Bool = false { didSet { activeEngine?.setDrumsMuted(drumsMuted) } }
     @Published var bassMuted: Bool = false  { didSet { activeEngine?.setBassMuted(bassMuted) } }
@@ -120,12 +168,12 @@ final class JamStudioViewModel: ObservableObject {
     @Published var hornsMuted: Bool = false { didSet { activeEngine?.setHornsMuted(hornsMuted) } }
     @Published var windsMuted: Bool = false { didSet { activeEngine?.setWindsMuted(windsMuted) } }
 
-    // Live Instrument Labels
+    // Live Instrument Patch Labels (always synced to `style`; refined with what the engine really loaded)
     @Published var drumSourceLabel: String = "Studio SoCal Kit"
-    @Published var bassSourceLabel: String = "Upright Jazz Bass (Logic EXS)"
-    @Published var keysSourceLabel: String = "String Ensemble (Logic EXS)"
-    @Published var hornsSourceLabel: String = "French Horns Legato (Logic EXS)"
-    @Published var windsSourceLabel: String = "Flute Solo Legato (Logic EXS)"
+    @Published var bassSourceLabel: String = "Upright Jazz Bass"
+    @Published var keysSourceLabel: String = "String Ensemble"
+    @Published var hornsSourceLabel: String = "French Horns Legato"
+    @Published var windsSourceLabel: String = "Flute Solo Legato"
 
     // Hardware & Calibration
     @Published var outputDeviceName: String = "Default Output"
@@ -140,22 +188,28 @@ final class JamStudioViewModel: ObservableObject {
     @Published var hasCalibrated: Bool = false
     @Published var calibrationSummary: String = "Not calibrated (using route default)"
 
-    // Live Stage Telemetry
+    // Live Stage Telemetry (discrete — only published when the value actually changes)
     @Published var phase: StudioPhase = .idle
     @Published var currentBar: Int = 1
     @Published var currentBeat: Int = 0
     @Published var currentChord: String = "D"
     @Published var nextChord: String = "Am"
-    @Published var micLevel: Double = 0.0
-    @Published var micDb: Double = -60.0
     @Published var playerRole: String = "READY"
     @Published var bandMode: String = "STANDBY"
     @Published var bandTier: Int = 1
-    @Published var bandReason: String = "Pick a progression and press Jam to start."
+    @Published var bandReason: String = "Pick a progression and press Space to jam."
+    @Published var caption: StageCaption? = nil
     @Published var cueFeed: [String] = []
+    @Published var cuePulse: [BandCue: Int] = [:]
+    @Published var tapPulse: Int = 0
     @Published var errorBanner: String? = nil
     @Published var isDetectingChords: Bool = false
     @Published var debrief: JamDebrief? = nil
+    @Published private(set) var chartBars: [ChartBar] = []
+    @Published private(set) var isChordTextValid: Bool = true
+
+    /// Continuous realtime telemetry (mic envelope, beat clock, band note-ons) sampled by the render loop.
+    let signal = StageSignal()
 
     // Internal engine ownership
     private var activeEngine: LiveJamEngine?
@@ -165,18 +219,37 @@ final class JamStudioViewModel: ObservableObject {
     private var visualClockTimer: Timer?
     private var jamClockStartHostSec: Double = 0.0
     private var jamAudibleDelaySec: Double = 0.012
-    private var trackLastActiveHost: [String: Double] = [:]
-    private nonisolated let cancelFlag = AtomicCancelFlag()
+    /// One flag per start: a stop only ever cancels the session that was live when it was pressed.
+    private var cancelFlag = AtomicCancelFlag()
     private nonisolated let hudThrottle = HudThrottle()
     private var tapTimes: [Double] = []
     private let workQueue = DispatchQueue(label: "livejam.gui.work", qos: .userInitiated)
+    private var captionCounter = 0
+    private var captionExpiry: Task<Void, Never>?
+    private var isRestoring = false
+    private var lastAutoCouchOutput: String? = nil
+    private let defaults = UserDefaults.standard
 
     init() {
+        restorePreferences()
+        applyStyleLabels(style)
         refreshOutputDevice()
-        syncIdlePreviewChords()
+        rebuildChart()
+        signal.setIdle(bpm: bpm)
     }
 
     var isLiveOrBusy: Bool { phase != .idle }
+
+    var theme: StageTheme { StageTheme.forStyle(style) }
+
+    /// True whenever the stage frame shows the Rousseau piano instead of the soundhole.
+    var showsPianoGlow: Bool {
+        switch phase {
+        case .soloMonitor: return true
+        case .idle, .jamming, .countingIn: return stageDisplayMode == .rousseau
+        case .starting, .calibrating: return false
+        }
+    }
 
     var parsedChart: ChordChart? {
         let trimmed = chordsText.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -184,42 +257,126 @@ final class JamStudioViewModel: ObservableObject {
         return ChordChart.parse(trimmed)
     }
 
-    var isChordTextValid: Bool {
-        let trimmed = chordsText.trimmingCharacters(in: .whitespacesAndNewlines)
-        return trimmed.isEmpty || ChordChart.parse(trimmed) != nil
+    var usesBuiltInChanges: Bool {
+        chordsText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
-    var displayedChartBars: [String] {
-        if let chart = parsedChart {
-            return chart.bars.map { $0.displayLabel }
-        }
-        switch style {
-        case .orchestra:
-            let (root, _, _) = parseKeyName(keyName)
-            let b = LiveBandBrain(bpm: bpm, style: .orchestra, rootMidi: root, keyName: keyName)
-            return (0..<4).map { b.activeChordLabel(barIdx: $0) }
-        case .blues:
-            let (root, _, _) = parseKeyName(keyName)
-            let b = LiveBandBrain(bpm: bpm, style: .blues, rootMidi: root, keyName: keyName)
-            return [0, 4, 8, 11].map { b.activeChordLabel(barIdx: $0) }
-        case .funk, .neosoul:
-            let (root, _, _) = parseKeyName(keyName)
-            let b = LiveBandBrain(bpm: bpm, style: style, rootMidi: root, keyName: keyName)
-            return (0..<2).map { b.activeChordLabel(barIdx: $0) }
-        }
-    }
+    var displayedChartBars: [String] { chartBars.map { $0.label } }
 
     var activeBarIndexInChart: Int {
-        let count = max(1, displayedChartBars.count)
+        let count = max(1, chartBars.count)
         return max(0, (currentBar - 1) % count)
     }
+
+    var activePreset: JamPreset? {
+        let chords = chordsText.trimmingCharacters(in: .whitespacesAndNewlines)
+        return JamPreset.all.first {
+            $0.style == style && Int($0.bpm) == Int(bpm) && $0.chords == chords && ($0.keyName == keyName || !$0.chords.isEmpty)
+        }
+    }
+
+    /// Elapsed jam time. Runs on the audible clock while live, and stays honest when only the bar
+    /// counter is known (design-time previews): bar 5 is never "0:00".
+    func elapsedJamSeconds() -> Double {
+        guard phase == .jamming else { return 0.0 }
+        let f = signal.frame()
+        let fromBars = (Double(max(0, currentBar - 1)) * 4.0 + Double(max(0, currentBeat))) * 60.0 / max(30.0, bpm)
+        return max(f.clock == .live ? f.jamSeconds : 0.0, fromBars)
+    }
+
+    // MARK: - Chart (cached; rebuilt only when style / key / text change)
+
+    private func rebuildChart() {
+        guard !isRestoring else { return }
+        let trimmed = chordsText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            let (root, resolvedKey, _) = parseKeyName(keyName)
+            let oracle = LiveBandBrain(bpm: bpm, style: style, rootMidi: root, keyName: resolvedKey)
+            let cycle: Int
+            switch style {
+            case .orchestra: cycle = 4
+            case .blues:     cycle = 12
+            case .funk, .neosoul: cycle = 2
+            }
+            chartBars = (0..<cycle).map { ChartBar(id: $0, first: oracle.activeChordLabel(barIdx: $0), second: nil) }
+            isChordTextValid = true
+        } else if let chart = ChordChart.parse(trimmed) {
+            chartBars = chart.bars.enumerated().map { idx, bar in
+                ChartBar(id: idx, first: bar.first.displayName, second: bar.second?.displayName)
+            }
+            isChordTextValid = true
+        } else {
+            // Keep showing the last good chart while the text is mid-edit.
+            isChordTextValid = false
+        }
+        if phase == .idle { syncIdlePreviewChords() }
+    }
+
+    func syncIdlePreviewChords() {
+        let cur = chartBars.first?.first ?? keyName
+        let nxt: String
+        if let split = chartBars.first?.second {
+            nxt = split
+        } else {
+            nxt = chartBars.count > 1 ? chartBars[1].first : cur
+        }
+        if currentChord != cur { currentChord = cur }
+        if nextChord != nxt { nextChord = nxt }
+    }
+
+    // MARK: - Interactive chart editing (bar cells)
+
+    private func writeChart(_ labels: [String]) {
+        var text = labels.joined(separator: " | ")
+        // A lone split bar needs a bar line, otherwise "F G" would read as two one-chord bars.
+        if labels.count == 1, text.contains(" ") { text += " |" }
+        chordsText = text
+    }
+
+    func setBar(at index: Int, label: String) {
+        guard phase == .idle else { return }
+        var labels = chartBars.map { $0.label }
+        guard labels.indices.contains(index) else { return }
+        let tokens = label.split(whereSeparator: { $0 == " " || $0 == "," }).map(String.init)
+        guard (1...2).contains(tokens.count), tokens.allSatisfy({ ChordSymbol.parse($0) != nil }) else { return }
+        labels[index] = tokens.joined(separator: " ")
+        writeChart(labels)
+    }
+
+    func insertBar(after index: Int) {
+        guard phase == .idle else { return }
+        var labels = chartBars.map { $0.label }
+        guard !labels.isEmpty, labels.count < 64 else { return }
+        let i = min(max(index, 0), labels.count - 1)
+        labels.insert(chartBars[i].second ?? chartBars[i].first, at: i + 1)
+        writeChart(labels)
+    }
+
+    func removeBar(at index: Int) {
+        guard phase == .idle else { return }
+        var labels = chartBars.map { $0.label }
+        guard labels.count > 1, labels.indices.contains(index) else { return }
+        labels.remove(at: index)
+        writeChart(labels)
+    }
+
+    func resetToBuiltInChanges() {
+        guard phase == .idle else { return }
+        chordsText = ""
+    }
+
+    // MARK: - Devices
 
     func refreshOutputDevice() {
         let info = inspectDefaultOutputDevice()
         outputDeviceName = info.outputName
         isBluetooth = info.isBluetooth
-        // Auto-enable Couch Mode (speaker bleed guard) when playing on built-in MacBook Speakers!
-        couchMode = info.outputName.localizedCaseInsensitiveContains("Speakers")
+        // Auto-enable Couch Mode (speaker bleed guard) when the route becomes the built-in MacBook Speakers.
+        // Only on a route change, so a manual toggle is never clobbered by a refresh.
+        if lastAutoCouchOutput != info.outputName {
+            lastAutoCouchOutput = info.outputName
+            couchMode = info.outputName.localizedCaseInsensitiveContains("Speakers")
+        }
         availableInputDevices = listAudioInputDevices()
         let (resolved, avoided) = resolvePreferredInputDevice(devices: availableInputDevices, requestedID: selectedInputDeviceID)
         resolvedInputName = resolved?.name ?? "Default Mic"
@@ -231,10 +388,59 @@ final class JamStudioViewModel: ObservableObject {
     }
 
     func selectInputDevice(_ id: AudioDeviceID?) {
+        guard phase == .idle else { return }
         selectedInputDeviceID = id
         let (resolved, avoided) = resolvePreferredInputDevice(devices: availableInputDevices, requestedID: id)
         resolvedInputName = resolved?.name ?? "Default Mic"
         avoidedBluetoothMicName = avoided
+    }
+
+    /// "MacBook Pro Microphone" → "MacBook Mic", "Dana’s AirPods Pro" → "AirPods Pro".
+    static func shortDeviceName(_ name: String) -> String {
+        var n = name
+        for apostrophe in ["’s ", "'s "] {
+            if let r = n.range(of: apostrophe) { n = String(n[r.upperBound...]) }
+        }
+        n = n.replacingOccurrences(of: "MacBook Pro", with: "MacBook")
+        n = n.replacingOccurrences(of: "MacBook Air", with: "MacBook")
+        n = n.replacingOccurrences(of: "Microphone", with: "Mic")
+        return n.trimmingCharacters(in: .whitespaces)
+    }
+
+    // MARK: - Style, presets, tempo
+
+    /// Drums, bass, keys, horns, winds — the patch each player uses in this style.
+    static func patchLabels(for s: JamStyle) -> [String] {
+        switch s {
+        case .orchestra: return ["Studio SoCal Kit", "Upright Jazz Bass", "String Ensemble", "French Horns Legato", "Flute Solo Legato"]
+        case .funk:      return ["Studio SoCal Kit", "Electric Bass", "Rhodes EP", "Funk Brass Stabs", "Standby"]
+        case .blues:     return ["Studio SoCal Kit", "Electric Bass", "Rhodes EP", "Blues Brass Stabs", "Standby"]
+        case .neosoul:   return ["Studio SoCal Kit", "Upright Jazz Bass", "Rhodes EP", "Standby", "Standby"]
+        }
+    }
+
+    private func applyStyleLabels(_ s: JamStyle) {
+        let p = JamStudioViewModel.patchLabels(for: s)
+        drumSourceLabel = p[0]
+        bassSourceLabel = p[1]
+        keysSourceLabel = p[2]
+        hornsSourceLabel = p[3]
+        windsSourceLabel = p[4]
+    }
+
+    /// What the engine actually loaded: the style's patch name, unless it had to fall back to Apple GM sounds.
+    private func applyEngineLabels(_ engineLabels: [String], style s: JamStyle) {
+        let defaults = JamStudioViewModel.patchLabels(for: s)
+        func resolve(_ i: Int) -> String {
+            if defaults[i] == "Standby" { return "Standby" }
+            let e = engineLabels[i]
+            return e.contains("GM") ? e : defaults[i]
+        }
+        drumSourceLabel = resolve(0)
+        bassSourceLabel = resolve(1)
+        keysSourceLabel = resolve(2)
+        hornsSourceLabel = resolve(3)
+        windsSourceLabel = resolve(4)
     }
 
     func selectStyle(_ newStyle: JamStyle) {
@@ -245,40 +451,21 @@ final class JamStudioViewModel: ObservableObject {
             bpm = 126
             keyName = "D"
             chordsText = "D | Am | C | G"
-            drumSourceLabel = "Studio SoCal Kit"
-            bassSourceLabel = "Upright Jazz Bass (Logic EXS)"
-            keysSourceLabel = "String Ensemble (Logic EXS)"
-            hornsSourceLabel = "French Horns Legato (Logic EXS)"
-            windsSourceLabel = "Flute Solo Legato (Logic EXS)"
         case .funk:
             bpm = 115
             keyName = "Am"
             chordsText = "Am7 | D7"
-            drumSourceLabel = "Studio SoCal Kit"
-            bassSourceLabel = "Fingerstyle Bass (Logic EXS)"
-            keysSourceLabel = "Rhodes EP"
-            hornsSourceLabel = "Full Brass Staccato (Logic EXS)"
-            windsSourceLabel = "Standby"
         case .blues:
             bpm = 105
             keyName = "E"
             chordsText = ""
-            drumSourceLabel = "Studio SoCal Kit"
-            bassSourceLabel = "Fingerstyle Bass (Logic EXS)"
-            keysSourceLabel = "Rhodes EP"
-            hornsSourceLabel = "Full Brass Staccato (Logic EXS)"
-            windsSourceLabel = "Standby"
         case .neosoul:
             bpm = 92
             keyName = "Em"
             chordsText = "Em9 | A9"
-            drumSourceLabel = "Studio SoCal Kit"
-            bassSourceLabel = "Upright Jazz Bass (Logic EXS)"
-            keysSourceLabel = "Rhodes EP"
-            hornsSourceLabel = "Standby"
-            windsSourceLabel = "Standby"
         }
-        syncIdlePreviewChords()
+        applyStyleLabels(newStyle)
+        rebuildChart()
     }
 
     func applyPreset(_ preset: JamPreset) {
@@ -287,14 +474,14 @@ final class JamStudioViewModel: ObservableObject {
         bpm = preset.bpm
         keyName = preset.keyName
         chordsText = preset.chords
-        syncIdlePreviewChords()
-        pushFeed("Loaded preset: \(preset.name)")
+        applyStyleLabels(preset.style)
+        rebuildChart()
+        say("Loaded \(preset.name)", symbol: "music.note.list", tone: .success)
     }
 
-    func syncIdlePreviewChords() {
-        let bars = displayedChartBars
-        currentChord = bars.first ?? keyName
-        nextChord = bars.count > 1 ? bars[1] : currentChord
+    func nudgeTempo(by delta: Double) {
+        guard phase == .idle else { return }
+        bpm = max(60, min(180, (bpm + delta).rounded()))
     }
 
     func tapTempo() {
@@ -313,6 +500,95 @@ final class JamStudioViewModel: ObservableObject {
                 if phase == .idle { bpm = newBpm }
             }
         }
+        if phase == .idle {
+            signal.kickIdleBeat()
+            tapPulse &+= 1
+        }
+    }
+
+    func toggleMute(player index: Int) {
+        switch index {
+        case 0: drumsMuted.toggle()
+        case 1: bassMuted.toggle()
+        case 2: keysMuted.toggle()
+        case 3: hornsMuted.toggle()
+        case 4: windsMuted.toggle()
+        default: break
+        }
+    }
+
+    func toggleStageLens() {
+        stageDisplayMode = (stageDisplayMode == .rousseau) ? .teleprompter : .rousseau
+    }
+
+    /// Rec is a choice for the next take. During Solo Glow, flipping it starts a fresh take right away
+    /// (the take in progress is saved first), so the toggle always tells the truth.
+    func toggleRecording() {
+        switch phase {
+        case .idle:
+            recordSession.toggle()
+        case .soloMonitor:
+            recordSession.toggle()
+            stopJam(reason: "solo_take_restart")
+            toggleSoloPianoMonitor()
+        default:
+            break
+        }
+    }
+
+    /// Couch Mode is applied when a jam starts, so it can be changed any time the band is not playing.
+    func toggleCouchMode() {
+        guard phase == .idle || phase == .soloMonitor else { return }
+        couchMode.toggle()
+    }
+
+    // MARK: - Captions & feed
+
+    func say(_ text: String, symbol: String = "sparkle", tone: StageCaption.Tone = .info, hold: Double = 4.5) {
+        captionCounter += 1
+        let id = captionCounter
+        caption = StageCaption(id: id, text: text, symbol: symbol, tone: tone)
+        cueFeed.insert(text, at: 0)
+        if cueFeed.count > 6 { cueFeed.removeLast() }
+        captionExpiry?.cancel()
+        captionExpiry = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(hold * 1_000_000_000))
+            guard !Task.isCancelled, let self = self, self.caption?.id == id else { return }
+            self.caption = nil
+        }
+    }
+
+    // MARK: - Preferences (the studio reopens the way you left it)
+
+    private func persist() {
+        guard !isRestoring else { return }
+        defaults.set(style.rawValue, forKey: "lj.style")
+        defaults.set(bpm, forKey: "lj.bpm")
+        defaults.set(keyName, forKey: "lj.key")
+        defaults.set(chordsText, forKey: "lj.chords")
+        defaults.set(recordSession, forKey: "lj.record")
+        defaults.set(showDiagrams, forKey: "lj.diagrams")
+        defaults.set(stageDisplayMode.rawValue, forKey: "lj.lens")
+        defaults.set([drumsVolume, bassVolume, keysVolume, hornsVolume, windsVolume], forKey: "lj.mix")
+    }
+
+    private func restorePreferences() {
+        guard let raw = defaults.string(forKey: "lj.style"), let saved = JamStyle(rawValue: raw) else { return }
+        isRestoring = true
+        style = saved
+        let savedBpm = defaults.double(forKey: "lj.bpm")
+        if savedBpm >= 60, savedBpm <= 180 { bpm = savedBpm }
+        if let k = defaults.string(forKey: "lj.key"), parseKeyName(k).recognized { keyName = k }
+        if let c = defaults.string(forKey: "lj.chords") { chordsText = c }
+        if defaults.object(forKey: "lj.record") != nil { recordSession = defaults.bool(forKey: "lj.record") }
+        if defaults.object(forKey: "lj.diagrams") != nil { showDiagrams = defaults.bool(forKey: "lj.diagrams") }
+        if let lens = defaults.string(forKey: "lj.lens"), let mode = StageDisplayMode(rawValue: lens) { stageDisplayMode = mode }
+        if let mix = defaults.array(forKey: "lj.mix") as? [Double], mix.count == 5 {
+            let clamp: (Double) -> Double = { min(1.4, max(0.0, $0)) }
+            drumsVolume = clamp(mix[0]); bassVolume = clamp(mix[1]); keysVolume = clamp(mix[2])
+            hornsVolume = clamp(mix[3]); windsVolume = clamp(mix[4])
+        }
+        isRestoring = false
     }
 
     // MARK: - On-Device Local Audio File -> Auto Chord Detection
@@ -339,10 +615,10 @@ final class JamStudioViewModel: ObservableObject {
                 let (chart, _, cycleLen) = ChordChart.detect(fromMono: samples, sampleRate: sr, bpm: targetBpm)
                 Task { @MainActor [weak self] in
                     guard let self = self else { return }
+                    self.isEditingChartText = false
                     self.chordsText = chart.summaryString
-                    self.syncIdlePreviewChords()
                     self.isDetectingChords = false
-                    self.pushFeed("Detected \(cycleLen)-bar chart from \(url.lastPathComponent): \(chart.summaryString)")
+                    self.say("Heard a \(cycleLen)-bar progression in \(url.lastPathComponent)", symbol: "waveform.badge.magnifyingglass", tone: .success, hold: 6.0)
                 }
             } catch {
                 Task { @MainActor [weak self] in
@@ -354,6 +630,7 @@ final class JamStudioViewModel: ObservableObject {
     }
 
     func openAudioFilePicker() {
+        guard phase == .idle, !isDetectingChords else { return }
         let panel = NSOpenPanel()
         panel.title = "Choose a Local Audio File for On-Device Chord Detection"
         panel.allowedContentTypes = [.wav, .aiff, .mp3, .mpeg4Audio, .audio]
@@ -368,61 +645,86 @@ final class JamStudioViewModel: ObservableObject {
     func runCalibrationOnly() {
         guard phase == .idle else { return }
         errorBanner = nil
-        setCancelFlag(false)
-        phase = .calibrating(stage: "Starting audio engine...", beat: 0, total: 4)
+        let cancel = AtomicCancelFlag()
+        cancelFlag = cancel
+        isEditingChartText = false
+        phase = .calibrating(step: .warmup, beat: 0, total: 4)
+        signal.freeze()
         let curStyle = style
         let curBpm = bpm
         let reqInputID = selectedInputDeviceID
         let fallbackOffset = inspectDefaultOutputDevice().defaultOffsetSec
 
-        let cancel = cancelFlag
+        let signal = self.signal
         workQueue.async { [weak self] in
             guard let self = self else { return }
             let engine = LiveJamEngine()
             engine.suppressConsoleLogs = true
             engine.onCalibrationStep = { [weak self] stage, beat, total in
+                let step: CalibrationStep
+                switch stage {
+                case "noise":    step = .noise
+                case "count_in": step = .countIn
+                case "tap":      step = .tap
+                default:         step = .done
+                }
+                switch step {
+                case .countIn, .tap: signal.step(index: beat - 1, beatSec: 60.0 / curBpm)
+                default:             signal.freeze()
+                }
                 Task { @MainActor [weak self] in
-                    let label: String
-                    switch stage {
-                    case "noise":    label = "Hold quiet (measuring room floor)..."
-                    case "count_in": label = "Get ready — count-in \(beat) of \(total)"
-                    case "tap":      label = "STRUM MUTED STRINGS / CLAP (\(beat) of \(total))!"
-                    default:         label = "Calibration complete!"
-                    }
-                    self?.phase = .calibrating(stage: label, beat: beat, total: total)
+                    guard let self = self, case .calibrating = self.phase else { return }
+                    self.phase = .calibrating(step: step, beat: beat, total: total)
                 }
             }
             do {
                 _ = try engine.setupAudio(recordDir: nil, style: curStyle, attachMicTap: true, preferredInputDeviceID: reqInputID)
-                Task { @MainActor [weak self] in self?.activeEngine = engine }
+                Task { @MainActor [weak self] in
+                    guard let self = self, !cancel.get() else { return }
+                    self.activeEngine = engine
+                }
                 let (nt, off, matched) = engine.runInteractiveCalibration(bpm: curBpm, routeFallbackOffsetSec: fallbackOffset) {
                     cancel.get()
                 }
                 engine.stop(reason: "calibration_complete")
                 Task { @MainActor [weak self] in
                     guard let self = self else { return }
-                    self.activeEngine = nil
+                    if self.activeEngine === engine { self.activeEngine = nil }
+                    guard !cancel.get() else { return }
                     self.phase = .idle
-                    if !cancel.get() {
-                        self.calibratedNoiseThresh = nt
-                        self.calibratedOffsetSec = off
-                        self.hasCalibrated = (matched >= 2)
-                        self.calibrationSummary = String(format: "%d/4 hits matched • %.0f ms offset • gate %.4f", matched, off * 1000.0, nt)
-                        self.pushFeed("Calibrated (\(matched)/4 hits): \(Int((off * 1000.0).rounded())) ms offset")
+                    self.signal.setIdle(bpm: self.bpm)
+                    self.calibratedNoiseThresh = nt
+                    self.calibratedOffsetSec = off
+                    self.hasCalibrated = (matched >= 2)
+                    self.calibrationSummary = String(format: "%d/4 hits matched • %.0f ms offset • gate %.4f", matched, off * 1000.0, nt)
+                    if matched >= 2 {
+                        self.say("Calibrated — \(matched)/4 hits, \(Int((off * 1000.0).rounded())) ms round trip", symbol: "checkmark.seal.fill", tone: .success)
+                    } else {
+                        self.say("Only heard \(matched)/4 hits — keeping the route default. Try again a little louder.", symbol: "exclamationmark.circle", tone: .info, hold: 6.0)
                     }
                 }
             } catch {
                 engine.stop(reason: "calibration_error")
                 Task { @MainActor [weak self] in
-                    self?.activeEngine = nil
-                    self?.phase = .idle
-                    self?.errorBanner = error.localizedDescription
+                    guard let self = self, !cancel.get() else { return }
+                    self.activeEngine = nil
+                    self.phase = .idle
+                    self.signal.setIdle(bpm: self.bpm)
+                    self.errorBanner = error.localizedDescription
                 }
             }
         }
     }
 
     // MARK: - Start / Stop Live Jam
+
+    private func makeSessionDir(prefix: String) -> URL {
+        let df = DateFormatter()
+        df.dateFormat = "yyyyMMdd_HHmmss"
+        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
+            ?? URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+        return docs.appendingPathComponent("LiveJamSessions").appendingPathComponent("\(prefix)_\(df.string(from: Date()))")
+    }
 
     func startJam() {
         guard phase == .idle else { return }
@@ -432,19 +734,27 @@ final class JamStudioViewModel: ObservableObject {
         }
         errorBanner = nil
         debrief = nil
+        isEditingChartText = false
         cueFeed.removeAll()
-        setCancelFlag(false)
+        caption = nil
+        let cancel = AtomicCancelFlag()
+        cancelFlag = cancel
         phase = .starting
+        signal.freeze()
+        rousseauVis.reset()
         currentBar = 1
         currentBeat = 0
+        syncIdlePreviewChords()
         bandMode = "COUNT-IN"
-        bandReason = "4-beat count-in..."
+        bandTier = 1
+        bandReason = "Four clicks, then you're in."
 
         let curStyle = style
         let curBpm = bpm
         let curKey = keyName
         let customChart = parsedChart
         let useCouchMode = couchMode
+        // Couch Mode: speakers bleed into the mic, so the pick gate rides above the band's own sound.
         let noiseGate = useCouchMode ? max(calibratedNoiseThresh, 0.042) : calibratedNoiseThresh
         let latOffset = calibratedOffsetSec
         let shouldRecord = recordSession
@@ -455,22 +765,14 @@ final class JamStudioViewModel: ObservableObject {
             dMute: drumsMuted, bMute: bassMuted, kMute: keysMuted, hMute: hornsMuted, wMute: windsMuted
         )
 
-        let sessionDir: URL?
-        if shouldRecord {
-            let df = DateFormatter()
-            df.dateFormat = "yyyyMMdd_HHmmss"
-            let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
-                ?? URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
-            sessionDir = docs.appendingPathComponent("LiveJamSessions").appendingPathComponent("jam_\(df.string(from: Date()))")
-        } else {
-            sessionDir = nil
-        }
+        let sessionDir: URL? = shouldRecord ? makeSessionDir(prefix: "jam") : nil
         activeSessionDir = sessionDir
 
-        let cancel = cancelFlag
         let throttle = hudThrottle
+        let signal = self.signal
         workQueue.async { [weak self] in
             guard let self = self else { return }
+            if cancel.get() { return }
             let engine = LiveJamEngine()
             engine.suppressConsoleLogs = true
             engine.couchMode = useCouchMode
@@ -481,6 +783,7 @@ final class JamStudioViewModel: ObservableObject {
                 let brain = LiveBandBrain(bpm: curBpm, style: curStyle, rootMidi: rootMidi, keyName: resolvedKey, chordChart: customChart)
                 engine.ear = ear
                 engine.brain = brain
+                // Hybrid JIT-MPE + SuperFlux polyphonic guitar tracker (drives Piano Glow + pick ripples)
                 engine.polyTracker = PolyphonicGuitarTracker(sampleRate: sr, noiseFloorRMS: noiseGate)
 
                 // Apply initial mixer levels & mutes
@@ -495,43 +798,52 @@ final class JamStudioViewModel: ObservableObject {
                 if mixerSnapshot.hMute { engine.setHornsMuted(true) }
                 if mixerSnapshot.wMute { engine.setWindsMuted(true) }
 
-                let labels = (engine.drumSourceLabel, engine.bassSourceLabel, engine.keysSourceLabel, engine.hornsSourceLabel, engine.windsSourceLabel, engine.inputDeviceLabel, engine.avoidedBluetoothMicName)
+                let engineLabels = [engine.drumSourceLabel, engine.bassSourceLabel, engine.keysSourceLabel, engine.hornsSourceLabel, engine.windsSourceLabel]
+                let inputLabel = engine.inputDeviceLabel
+                let avoidedBT = engine.avoidedBluetoothMicName
 
                 engine.onCountInBeat = { [weak self] beat, total in
+                    signal.step(index: beat - 1, beatSec: 60.0 / curBpm)
                     Task { @MainActor [weak self] in
-                        self?.phase = .countingIn(beat: beat, total: total)
-                        self?.currentBeat = beat - 1
+                        guard let self = self, self.phase != .idle, !cancel.get() else { return }
+                        self.phase = .countingIn(beat: beat, total: total)
+                        self.currentBeat = beat - 1
                     }
                 }
 
+                // 60 FPS visual clock locked to the audible CoreAudio output (Mach host time + output delay).
                 engine.onJamClockStarted = { [weak self, weak brain] startHost, outDelay in
+                    let delay = min(0.35, max(0.0, outDelay))
+                    signal.goLive(jamStartUptime: startHost, beatSec: 60.0 / curBpm, visualLatencySec: delay)
                     Task { @MainActor [weak self] in
-                        guard let self = self else { return }
+                        guard let self = self, !cancel.get() else { return }
                         self.activeBrainForClock = brain
-                        self.startVisualAudioClock(startHostSec: startHost, audibleDelaySec: outDelay)
+                        self.startVisualAudioClock(startHostSec: startHost, audibleDelaySec: delay)
                     }
                 }
 
+                // Guitar tracker -> immediate pick ripples (lock-only) + Rousseau ribbons (main actor).
                 engine.onGuitarVisualEvents = { [weak self] events, jamStartHost in
+                    for ev in events {
+                        if case .onsetPulse(let strength) = ev.kind { signal.pluck(strength: strength) }
+                    }
                     Task { @MainActor [weak self] in
                         guard let self = self, self.phase == .jamming else { return }
                         self.rousseauVis.ingest(events: events, jamStartHostSec: jamStartHost)
                     }
                 }
 
-                engine.onTrackActivity = { [weak self] track in
-                    let now = ProcessInfo.processInfo.systemUptime
-                    Task { @MainActor [weak self] in
-                        guard let self = self, self.phase == .jamming else { return }
-                        self.trackLastActiveHost[track] = now
-                        self.activeBusTracks.insert(track)
-                    }
+                // Band note-ons -> player activity lamps (lock-only, never touches the main thread).
+                // The MIDI pump commits each note ~45 ms before it sounds.
+                engine.onTrackActivity = { track in
+                    signal.noteOn(track: track, velocity: 104, soundUptime: ProcessInfo.processInfo.systemUptime + 0.045)
                 }
 
                 engine.onRouteChanged = { [weak self] in
                     Task { @MainActor [weak self] in
-                        self?.pushFeed("Audio route changed — stopped cleanly")
                         self?.stopJam(reason: "route_changed")
+                        self?.refreshOutputDevice()
+                        self?.say("Audio route changed — stopped cleanly", symbol: "headphones", tone: .info, hold: 6.0)
                     }
                 }
 
@@ -541,39 +853,33 @@ final class JamStudioViewModel: ObservableObject {
                     }
                 }
 
-                // Mic tap updates ONLY mic meter, player role & band arrangement decisions (NEVER chord/beat clock!)
+                // Mic tap updates ONLY the mic meter, player role & band arrangement decisions (NEVER the chord/beat clock!)
                 engine.onHudUpdate = { [weak self] ef, dec in
-                    guard throttle.shouldEmit(minInterval: 0.035) else { return }
+                    // Continuous data goes straight to the render-side signal...
                     let normMic = min(1.0, max(0.0, (ef.rmsDb + 54.0) / 44.0))
-                    let db = ef.rmsDb
+                    let roleCode = ef.role == "lead" ? 2 : (ef.role == "comping" ? 1 : 0)
+                    signal.ingestEar(level: normMic, onset: false, onsetStrength: 0.0, role: roleCode, pitchMidi: ef.f0Midi, pitchConf: ef.f0Conf)
+
+                    // ...discrete state hops to the main actor at a calm rate.
+                    guard throttle.shouldEmit(minInterval: 0.05) else { return }
                     let role = ef.role.uppercased()
                     let modeStr = (dec?.mode ?? "groove").uppercased()
                     let tier = dec?.tier ?? 1
                     let reason = dec?.reason ?? ""
-
                     Task { @MainActor [weak self] in
-                        guard let self = self, self.phase == .jamming else { return }
-                        self.micLevel = normMic
-                        self.micDb = db
-                        self.playerRole = role
-                        self.bandMode = modeStr
-                        self.bandTier = tier
-                        if !reason.isEmpty { self.bandReason = reason }
+                        self?.applyHud(role: role, mode: modeStr, tier: tier, reason: reason)
                     }
                 }
 
                 Task { @MainActor [weak self] in
-                    guard let self = self else { return }
+                    guard let self = self, !cancel.get() else { return }
                     self.activeEngine = engine
-                    self.drumSourceLabel = labels.0
-                    self.bassSourceLabel = labels.1
-                    self.keysSourceLabel = labels.2
-                    self.hornsSourceLabel = labels.3
-                    self.windsSourceLabel = labels.4
-                    self.resolvedInputName = labels.5
-                    self.avoidedBluetoothMicName = labels.6
-                    if let btMic = labels.6 {
-                        self.pushFeed("Mic auto-set to \(labels.5) (kept \(btMic) in hi-fi stereo!)")
+                    self.applyEngineLabels(engineLabels, style: curStyle)
+                    self.resolvedInputName = inputLabel
+                    self.avoidedBluetoothMicName = avoidedBT
+                    if let btMic = avoidedBT {
+                        self.say("Listening on \(JamStudioViewModel.shortDeviceName(inputLabel)) — \(JamStudioViewModel.shortDeviceName(btMic)) stays in hi-fi stereo",
+                                 symbol: "airpodspro", tone: .success)
                     }
                 }
 
@@ -582,31 +888,81 @@ final class JamStudioViewModel: ObservableObject {
                 if cancel.get() {
                     engine.stop(reason: "cancelled_during_countin")
                     Task { @MainActor [weak self] in
-                        self?.activeEngine = nil
-                        self?.phase = .idle
+                        guard let self = self else { return }
+                        if self.activeEngine === engine { self.activeEngine = nil }
                     }
                     return
                 }
 
                 Task { @MainActor [weak self] in
-                    guard let self = self else { return }
+                    guard let self = self, self.activeEngine === engine, !cancel.get() else { return }
                     self.phase = .jamming
                     self.bandMode = "GROOVE"
-                    self.bandReason = "Band locked in — play naturally!"
-                    self.pushFeed("Live jam started (\(curStyle.rawValue.uppercased()) @ \(Int(curBpm)) BPM)")
+                    self.playerRole = "SILENT"
+                    self.bandReason = "Band locked in — play naturally."
+                    self.cueFeed.insert("Live jam started (\(curStyle.rawValue.uppercased()) @ \(Int(curBpm)) BPM)", at: 0)
+                    self.tickVisualAudioClock()
                 }
             } catch {
                 engine.stop(reason: "setup_failed")
                 Task { @MainActor [weak self] in
-                    self?.activeEngine = nil
-                    self?.phase = .idle
-                    self?.errorBanner = error.localizedDescription
+                    guard let self = self, !cancel.get() else { return }
+                    self.activeEngine = nil
+                    self.phase = .idle
+                    self.signal.setIdle(bpm: self.bpm)
+                    self.errorBanner = error.localizedDescription
                 }
             }
         }
     }
 
-    // MARK: - Solo Acoustic Guitar Rousseau Piano Monitor (Mic Only, Zero Backing Band!)
+    /// Discrete HUD state from the ear / brain. Publishes only real changes so SwiftUI stays quiet.
+    private func applyHud(role: String, mode: String, tier: Int, reason: String) {
+        guard phase == .jamming else { return }
+        if playerRole != role { playerRole = role }
+        let previousMode = bandMode
+        let previousTier = bandTier
+        if bandTier != tier { bandTier = tier }
+        if !reason.isEmpty, bandReason != reason { bandReason = reason }
+        guard previousMode != mode || previousTier != tier else { return }
+        if bandMode != mode { bandMode = mode }
+
+        let mood: StageSignal.BandMood
+        switch mode {
+        case "LICK_ANSWER", "RIFF_QUOTE": mood = .answer
+        case "BREAKDOWN":                 mood = .breakdown
+        case "SLAM_IN":                   mood = .slam
+        case "ENDING":                    mood = .ending
+        default:                          mood = .groove
+        }
+        signal.setArrangement(tier: tier, mood: mood)
+
+        guard previousMode != mode else {
+            if tier > previousTier, tier >= 3, mode == "GROOVE" { signal.fire(.lift) }
+            return
+        }
+        switch mode {
+        case "LICK_ANSWER":
+            signal.fire(.answer)
+            say(reason.isEmpty ? "The band answered your lick" : reason, symbol: "quote.bubble.fill", tone: .moment)
+        case "RIFF_QUOTE":
+            signal.fire(.answer)
+            say(reason.isEmpty ? "The drummer quoted your riff" : reason, symbol: "quote.bubble.fill", tone: .moment)
+        case "BREAKDOWN":
+            signal.fire(.breakdown)
+            say("Breakdown — the floor is yours", symbol: "arrow.down.to.line", tone: .moment)
+        case "SLAM_IN":
+            signal.fire(.slam)
+            say("Slam! The whole band is back in", symbol: "bolt.fill", tone: .moment)
+        case "ENDING":
+            signal.fire(.finale)
+            say("Shared ending — land it together", symbol: "flag.checkered", tone: .moment, hold: 8.0)
+        default:
+            break
+        }
+    }
+
+    // MARK: - Solo Glow: Acoustic Guitar -> Rousseau Piano (Mic Only, Zero Backing Band!)
 
     func toggleSoloPianoMonitor() {
         if phase == .soloMonitor {
@@ -615,29 +971,26 @@ final class JamStudioViewModel: ObservableObject {
         }
         guard phase == .idle else { return }
         errorBanner = nil
-        stageDisplayMode = .rousseau
+        isEditingChartText = false
+        caption = nil
         rousseauVis.reset()
+        let cancel = AtomicCancelFlag()
+        cancelFlag = cancel
         phase = .soloMonitor
+        signal.goSolo()
         let reqInputID = selectedInputDeviceID
         let gate = calibratedNoiseThresh
         let shouldRecord = recordSession
         let throttle = hudThrottle
+        let signal = self.signal
         soloRecordedEvents.removeAll(keepingCapacity: true)
 
-        let soloDir: URL?
-        if shouldRecord {
-            let df = DateFormatter()
-            df.dateFormat = "yyyyMMdd_HHmmss"
-            let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
-                ?? URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
-            soloDir = docs.appendingPathComponent("LiveJamSessions").appendingPathComponent("solo_\(df.string(from: Date()))")
-        } else {
-            soloDir = nil
-        }
+        let soloDir: URL? = shouldRecord ? makeSessionDir(prefix: "solo") : nil
         activeSessionDir = soloDir
 
         workQueue.async { [weak self] in
             guard let self = self else { return }
+            if cancel.get() { return }
             let engine = LiveJamEngine()
             engine.suppressConsoleLogs = true
             do {
@@ -647,20 +1000,21 @@ final class JamStudioViewModel: ObservableObject {
                     engine.ear = LiveMusicalEar(bpm: 120.0, style: .orchestra, sampleRate: sr, silenceThresh: soloGate, latencyOffsetSec: 0.0)
                     engine.polyTracker = PolyphonicGuitarTracker(sampleRate: sr, noiseFloorRMS: soloGate)
                     engine.onHudUpdate = { [weak self] ef, _ in
-                        guard throttle.shouldEmit(minInterval: 0.03) else { return }
                         let normMic = min(1.0, max(0.0, (ef.rmsDb + 54.0) / 44.0))
-                        let db = ef.rmsDb
+                        signal.ingestEar(level: normMic, onset: false, onsetStrength: 0.0, role: 0, pitchMidi: nil, pitchConf: 0.0)
+                        guard throttle.shouldEmit(minInterval: 0.1) else { return }
                         let role = ef.role.uppercased()
                         Task { @MainActor [weak self] in
                             guard let self = self, self.phase == .soloMonitor else { return }
-                            self.micLevel = normMic
-                            self.micDb = db
-                            self.playerRole = role
+                            if self.playerRole != role { self.playerRole = role }
                         }
                     }
                     engine.onGuitarVisualEvents = { [weak self] events, jamStartHost in
+                        for ev in events {
+                            if case .onsetPulse(let strength) = ev.kind { signal.pluck(strength: strength) }
+                        }
                         Task { @MainActor [weak self] in
-                            guard let self = self, self.phase == .soloMonitor else { return }
+                            guard let self = self, self.phase == .soloMonitor, !cancel.get() else { return }
                             self.rousseauVis.ingest(events: events, jamStartHostSec: jamStartHost)
                             if shouldRecord {
                                 for ev in events {
@@ -678,68 +1032,81 @@ final class JamStudioViewModel: ObservableObject {
                             }
                         }
                     }
+                    engine.onRouteChanged = { [weak self] in
+                        Task { @MainActor [weak self] in
+                            guard let self = self, self.phase == .soloMonitor, !cancel.get() else { return }
+                            self.stopJam(reason: "route_changed")
+                            self.refreshOutputDevice()
+                            self.say("Audio route changed — Solo Glow stopped cleanly", symbol: "headphones", tone: .info, hold: 6.0)
+                        }
+                    }
                 }
                 let inLabel = engine.inputDeviceLabel
+                let avoidedBT = engine.avoidedBluetoothMicName
                 Task { @MainActor [weak self] in
-                    guard let self = self else { return }
+                    guard let self = self, self.phase == .soloMonitor, !cancel.get() else {
+                        // Stopped before the mic finished opening: never leave an orphaned engine running.
+                        DispatchQueue.global(qos: .userInitiated).async { engine.stop(reason: "solo_cancelled_before_start") }
+                        return
+                    }
                     self.activeEngine = engine
                     self.resolvedInputName = inLabel
-                    self.rousseauVis.detectedSubLabel = "Solo Mic: \(inLabel)\(soloDir != nil ? " • REC" : "") — pluck or strum!"
+                    self.avoidedBluetoothMicName = avoidedBT
                     self.startSoloDecayTimer()
-                    self.pushFeed("Solo Piano Glow listening on \(inLabel)\(soloDir != nil ? " (recording WAV)" : "")")
                 }
             } catch {
                 engine.stop(reason: "solo_monitor_failed")
                 Task { @MainActor [weak self] in
-                    self?.activeEngine = nil
-                    self?.phase = .idle
-                    self?.errorBanner = error.localizedDescription
+                    guard let self = self, !cancel.get() else { return }
+                    self.activeEngine = nil
+                    self.phase = .idle
+                    self.signal.setIdle(bpm: self.bpm)
+                    self.errorBanner = error.localizedDescription
                 }
             }
         }
     }
 
-    func currentAudibleJamSec() -> Double {
-        guard phase == .jamming else { return 0.0 }
-        return max(0.0, ProcessInfo.processInfo.systemUptime - jamClockStartHostSec - jamAudibleDelaySec)
-    }
-
     private func startSoloDecayTimer() {
         stopVisualAudioClock()
-        visualClockTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 30.0, repeats: true) { [weak self] _ in
+        let timer = Timer(timeInterval: 1.0 / 30.0, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self = self else { return }
                 self.rousseauVis.prune(now: ProcessInfo.processInfo.systemUptime)
             }
         }
+        RunLoop.main.add(timer, forMode: .common)
+        visualClockTimer = timer
     }
 
     func stopJam(reason: String = "user_quit") {
-        setCancelFlag(true)
+        cancelFlag.set(true)
         stopVisualAudioClock()
         activeBrainForClock = nil
-        activeBusTracks.removeAll()
-        trackLastActiveHost.removeAll()
-        rousseauVis.reset()
-        guard let engine = activeEngine else {
-            phase = .idle
-            return
-        }
-        activeEngine = nil
         let wasJamming = (phase == .jamming)
         let wasSolo = (phase == .soloMonitor)
+        let engine = activeEngine
+        activeEngine = nil
         let savedDir = activeSessionDir
         let savedSoloEvents = soloRecordedEvents
         soloRecordedEvents.removeAll(keepingCapacity: true)
+        rousseauVis.reset()
         phase = .idle
-        micLevel = 0.0
+        signal.setIdle(bpm: bpm)
         playerRole = "READY"
         bandMode = "STANDBY"
+        bandTier = 1
+        bandReason = "Pick a progression and press Space to jam."
+        currentBar = 1
+        currentBeat = 0
+        syncIdlePreviewChords()
+        guard let engine = engine else { return }
 
         workQueue.async { [weak self] in
             let stats = engine.midiStatsSnapshot()
             engine.stop(reason: reason)
-            if wasSolo, let dir = savedDir {
+            if wasSolo {
+                guard let dir = savedDir else { return }
                 let enc = JSONEncoder()
                 enc.outputFormatting = [.prettyPrinted]
                 if let data = try? enc.encode(savedSoloEvents) {
@@ -747,7 +1114,7 @@ final class JamStudioViewModel: ObservableObject {
                 }
                 let noteCount = savedSoloEvents.filter { $0.kind == "noteOn" }.count
                 Task { @MainActor [weak self] in
-                    self?.pushFeed("Saved Solo Glow -> \(dir.lastPathComponent) (\(noteCount) notes)")
+                    self?.say("Saved Solo Glow take — \(noteCount) notes → \(dir.lastPathComponent)", symbol: "checkmark.circle.fill", tone: .success, hold: 6.0)
                 }
                 return
             }
@@ -760,6 +1127,7 @@ final class JamStudioViewModel: ObservableObject {
             var p25: Double? = nil
             var p75: Double? = nil
             var feel = "Not enough hits to measure pocket"
+            var histogram = [Int](repeating: 0, count: 24)
             if !onsets.isEmpty {
                 let sorted = onsets.map { $0.offsetMs }.sorted()
                 med = sorted[sorted.count / 2]
@@ -767,6 +1135,10 @@ final class JamStudioViewModel: ObservableObject {
                 p75 = sorted[(sorted.count * 3) / 4]
                 if let m = med {
                     feel = m > 8 ? "Laid-back behind the beat" : (m < -8 ? "Pushing ahead of the beat" : "Dead-center in the pocket")
+                }
+                for off in sorted {
+                    let bin = Int(floor((off + 60.0) / 5.0))
+                    histogram[min(23, max(0, bin))] += 1
                 }
             }
 
@@ -803,13 +1175,16 @@ final class JamStudioViewModel: ObservableObject {
             let summary = JamDebrief(
                 barsPlayed: bars.count,
                 pickedOnsets: onsets.count,
+                style: brain.style,
                 styleName: brain.style.rawValue.capitalized,
                 keyOrChart: brain.chordChart?.summaryString ?? brain.keyName,
                 bpm: brain.bpm,
+                durationSec: Double(bars.count) * brain.barSec,
                 medianOffsetMs: med,
                 iqrLowMs: p25,
                 iqrHighMs: p75,
                 pocketFeel: feel,
+                offsetHistogram: histogram,
                 compingBars: bars.filter { $0.dominantRole == "comping" }.count,
                 leadBars: bars.filter { $0.dominantRole == "lead" }.count,
                 spaceBars: bars.filter { $0.dominantRole == "silent" }.count,
@@ -828,51 +1203,63 @@ final class JamStudioViewModel: ObservableObject {
 
     // MARK: - Live Band Cues
 
+    private func pulse(_ cue: BandCue) {
+        cuePulse[cue, default: 0] += 1
+    }
+
     func cueNodAnswer() {
         guard phase == .jamming, let eng = activeEngine else { return }
+        pulse(.nod)
+        signal.fire(.nod)
         let now = eng.currentJamTimeSec()
         eng.sessionQueue.async { [weak self, weak eng] in
             guard let msg = eng?.brain?.requestNodAnswer(nowJamSec: now) else { return }
-            Task { @MainActor [weak self] in self?.pushFeed("NOD: \(msg)") }
+            Task { @MainActor [weak self] in self?.say("Nod — \(msg)", symbol: "hand.wave.fill", tone: .cue) }
         }
     }
 
     func cueBreakdown() {
         guard phase == .jamming, let eng = activeEngine else { return }
+        pulse(.breakdown)
         let now = eng.currentJamTimeSec()
         eng.sessionQueue.async { [weak self, weak eng] in
             guard let msg = eng?.brain?.requestBreakdown(nowJamSec: now) else { return }
-            Task { @MainActor [weak self] in self?.pushFeed("BREAKDOWN: \(msg)") }
+            Task { @MainActor [weak self] in self?.say("Breakdown — \(msg)", symbol: "arrow.down.to.line", tone: .cue) }
         }
     }
 
     func cueSharedEnding() {
         guard phase == .jamming, let eng = activeEngine else { return }
+        pulse(.ending)
         let now = eng.currentJamTimeSec()
         eng.sessionQueue.async { [weak self, weak eng] in
             guard let msg = eng?.brain?.requestEnding(nowJamSec: now) else { return }
-            Task { @MainActor [weak self] in self?.pushFeed("FINALE: \(msg)") }
+            Task { @MainActor [weak self] in self?.say("Finale — \(msg)", symbol: "flag.checkered", tone: .cue, hold: 6.0) }
         }
     }
 
     func cueResetRiff() {
         guard phase == .jamming, let eng = activeEngine else { return }
+        pulse(.reset)
         eng.sessionQueue.async { [weak self, weak eng] in
             eng?.brain?.resetRiffMemory()
-            Task { @MainActor [weak self] in self?.pushFeed("Riff & lick memory cleared") }
+            Task { @MainActor [weak self] in self?.say("Riff & lick memory cleared", symbol: "arrow.counterclockwise", tone: .cue) }
         }
     }
+
+    // MARK: - 60 FPS Audible Clock (bar · beat · chord flip exactly when the sound reaches your ears)
 
     private func startVisualAudioClock(startHostSec: Double, audibleDelaySec: Double) {
         stopVisualAudioClock()
         jamClockStartHostSec = startHostSec
         jamAudibleDelaySec = audibleDelaySec
-        // 60 FPS high-precision visual sync locked directly to the audible CoreAudio output clock!
-        visualClockTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in
+        let timer = Timer(timeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
                 self?.tickVisualAudioClock()
             }
         }
+        RunLoop.main.add(timer, forMode: .common)
+        visualClockTimer = timer
         tickVisualAudioClock()
     }
 
@@ -890,31 +1277,19 @@ final class JamStudioViewModel: ObservableObject {
         let newBar = barIdx + 1
         let newBeat = min(3, max(0, Int(floor(beatInBar))))
         let newCurChord = brain.activeChordLabel(barIdx: barIdx, beatInBar: beatInBar)
-        let newNxtChord = brain.nextBarChordLabel(barIdx: barIdx)
+        var newNxtChord = brain.nextBarChordLabel(barIdx: barIdx)
+        // First half of a split bar: the next change is the chord on beat 3, not the next bar.
+        if !usesBuiltInChanges, !chartBars.isEmpty, newBeat < 2,
+           let second = chartBars[barIdx % chartBars.count].second {
+            newNxtChord = second
+        }
 
         if currentBar != newBar { currentBar = newBar }
         if currentBeat != newBeat { currentBeat = newBeat }
         if currentChord != newCurChord { currentChord = newCurChord }
         if nextChord != newNxtChord { nextChord = newNxtChord }
 
-        // Prune expired Rousseau visualizer ribbons/particles & expire bus activity LEDs
+        // Prune expired Rousseau ribbons / sparks (the Canvas itself samples state at 120 Hz).
         rousseauVis.prune(now: now)
-        if !activeBusTracks.isEmpty {
-            let expired = activeBusTracks.filter { (now - (trackLastActiveHost[$0] ?? 0)) > 0.22 }
-            for t in expired { activeBusTracks.remove(t) }
-        }
-    }
-
-    private func pushFeed(_ text: String) {
-        cueFeed.insert(text, at: 0)
-        if cueFeed.count > 6 { cueFeed.removeLast() }
-    }
-
-    private func setCancelFlag(_ value: Bool) {
-        cancelFlag.set(value)
-    }
-
-    private func isCancelRequested() -> Bool {
-        return cancelFlag.get()
     }
 }
