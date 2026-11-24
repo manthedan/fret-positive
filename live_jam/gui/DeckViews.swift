@@ -70,7 +70,7 @@ struct InstrumentGlyph: View {
     }
 }
 
-// MARK: - Band Row (five quiet player strips + a fixed transport well)
+// MARK: - Band Row (only the players this style puts on stage + a fixed transport well)
 
 struct BandPlayer: Identifiable {
     let id: Int
@@ -81,8 +81,6 @@ struct BandPlayer: Identifiable {
     let hotkey: String
     let volume: Binding<Double>
     let muted: Binding<Bool>
-
-    var sittingOut: Bool { source == "Standby" || source == "Off" }
 }
 
 struct BandRow: View {
@@ -91,10 +89,12 @@ struct BandRow: View {
 
     static let height: CGFloat = 58
 
+    /// Orchestra 5 · Funk 4 · Blues 4 · Neo-Soul 3. A player that sits a style out is not drawn at all,
+    /// so the faders that matter get the whole row.
     private var players: [BandPlayer] {
         let t = vm.theme
         let orch = vm.style == .orchestra
-        return [
+        let all = [
             BandPlayer(id: 0, name: orch ? "Percussion" : "Drums", source: vm.drumSourceLabel, glyph: .drums, color: t.players[0],
                        hotkey: "1", volume: $vm.drumsVolume, muted: $vm.drumsMuted),
             BandPlayer(id: 1, name: orch ? "Contrabass" : "Bass", source: vm.bassSourceLabel, glyph: .bass, color: t.players[1],
@@ -106,6 +106,8 @@ struct BandRow: View {
             BandPlayer(id: 4, name: "Flute", source: vm.windsSourceLabel, glyph: .flute, color: t.players[4],
                        hotkey: "5", volume: $vm.windsVolume, muted: $vm.windsMuted),
         ]
+        let active = Set(vm.activePlayerIndices)
+        return all.filter { active.contains($0.id) }
     }
 
     var body: some View {
@@ -117,10 +119,12 @@ struct BandRow: View {
                 .frame(width: compact ? 124 : 150)
         }
         .frame(height: BandRow.height)
+        .animation(.easeOut(duration: 0.2), value: vm.activePlayerIndices)
     }
 }
 
-/// One player: icon button (mute) · name + patch · fader · tabular % readout.
+/// One player: icon button (mute) · name + patch · fader · level read-out · hotkey keycap.
+/// A muted player recedes (≈ 0.48) instead of shouting, so the ones still playing stand out.
 private struct PlayerStrip: View {
     let player: BandPlayer
     let theme: StageTheme
@@ -128,25 +132,25 @@ private struct PlayerStrip: View {
     var compact: Bool = false
     var live: Bool = false
 
+    private static let mutedOpacity = 0.48
+
     var body: some View {
         let muted = player.muted.wrappedValue
-        let out = player.sittingOut
-        let quiet = muted || out
+        let recede = muted ? PlayerStrip.mutedOpacity : 1.0
         HStack(spacing: compact ? 7 : 9) {
-            Button { if !out { player.muted.wrappedValue.toggle() } } label: {
-                PlayerLamp(index: player.id, glyph: player.glyph, color: player.color, muted: muted, sittingOut: out,
-                           hotkey: player.hotkey, signal: signal, live: live)
+            Button { player.muted.wrappedValue.toggle() } label: {
+                PlayerLamp(index: player.id, glyph: player.glyph, color: player.color, muted: muted, signal: signal, live: live)
                     .frame(width: 40, height: 40)
+                    .opacity(recede)
             }
-            .buttonStyle(StagePressStyle(scale: out ? 1.0 : 0.92))
-            .help(out ? "\(player.name) sits this style out"
-                      : (muted ? "Unmute \(player.name) (\(player.hotkey))" : "Mute \(player.name) (\(player.hotkey))"))
+            .buttonStyle(StagePressStyle(scale: 0.92))
+            .help(muted ? "Unmute \(player.name) (\(player.hotkey))" : "Mute \(player.name) (\(player.hotkey))")
 
             VStack(alignment: .leading, spacing: 2) {
-                HStack(alignment: .firstTextBaseline, spacing: 4) {
+                HStack(alignment: .center, spacing: 5) {
                     Text(player.name)
                         .font(.system(size: 12.5, weight: .bold, design: .rounded))
-                        .foregroundStyle(theme.ink.opacity(quiet ? 0.70 : 0.96))
+                        .foregroundStyle(theme.ink.opacity(muted ? 0.62 : 0.96))
                         .lineLimit(1)
                         .minimumScaleFactor(0.8)
                         .layoutPriority(1)
@@ -155,62 +159,60 @@ private struct PlayerStrip: View {
                         Text("MUTED")
                             .font(.system(size: 8.5, weight: .heavy, design: .rounded))
                             .kerning(0.7)
-                            .foregroundStyle(Color.black.opacity(0.88))
+                            .foregroundStyle(theme.ink.opacity(0.55))
                             .padding(.horizontal, 5)
                             .padding(.vertical, 1.5)
-                            .background(Capsule().fill(theme.ink.opacity(0.86)))
+                            .background(Capsule().fill(Color.white.opacity(0.10)))
                             .fixedSize()
-                    } else if !out {
+                    } else {
                         Text("\(Int((player.volume.wrappedValue * 100).rounded()))%")
                             .font(.system(size: 11, weight: .semibold, design: .rounded))
                             .monospacedDigit()
                             .foregroundStyle(theme.ink.opacity(0.80))
                             .fixedSize()
                     }
+                    // The mute hotkey sits in the strip's top-right corner, clear of the icon ring.
+                    Keycap(label: player.hotkey, ink: theme.ink, size: 8.5)
+                        .opacity(muted ? 0.70 : 1.0)
                 }
-                Text(out ? "Sits this style out" : player.source.replacingOccurrences(of: " (Logic EXS)", with: ""))
+                .frame(height: 17)
+                Text(player.source.replacingOccurrences(of: " (Logic EXS)", with: ""))
                     .font(.system(size: 10.5, weight: .medium, design: .rounded))
-                    .foregroundStyle(theme.ink.opacity(0.70))
+                    .foregroundStyle(theme.ink.opacity(muted ? 0.50 : 0.70))
                     .lineLimit(1)
                     .minimumScaleFactor(0.85)
                     .truncationMode(.tail)
-                if out {
-                    Color.clear.frame(height: 12)
-                } else {
-                    StageSlider(value: player.volume, range: 0.0...1.4, resetValue: 1.0, tint: player.color, dimmed: muted, notch: 1.0, height: 12)
-                        .help("Drag to set level · double-click for 100%")
-                }
+                StageSlider(value: player.volume, range: 0.0...1.4, resetValue: 1.0, tint: player.color, dimmed: muted, notch: 1.0, height: 12)
+                    .opacity(recede)
+                    .help("Drag to set level · double-click for 100%")
             }
         }
         .padding(.leading, 7)
-        .padding(.trailing, compact ? 9 : 11)
+        .padding(.trailing, compact ? 8 : 9)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .stagePanel(tint: quiet ? .white : player.color, strength: quiet ? 0.4 : 1.0)
+        .stagePanel(tint: muted ? .white : player.color, strength: muted ? 0.3 : 1.0)
         .animation(.easeOut(duration: 0.15), value: muted)
         .accessibilityElement(children: .contain)
-        .accessibilityLabel(Text("\(player.name)\(out ? ", sitting out" : (muted ? ", muted" : ""))"))
+        .accessibilityLabel(Text("\(player.name)\(muted ? ", muted" : "")"))
     }
 }
 
 /// The player's icon button. A soft ring flashes with every note the engine sends to CoreAudio;
-/// muted players get an unmistakable slash + dimmed glyph.
+/// muted players get a quiet slash through a dimmed glyph.
 private struct PlayerLamp: View {
     let index: Int
     let glyph: InstrumentKind
     let color: Color
     let muted: Bool
-    let sittingOut: Bool
-    let hotkey: String
     let signal: StageSignal
     var live: Bool = false
 
     var body: some View {
-        let quiet = muted || sittingOut
         ZStack {
             // Only animates while notes can actually arrive.
-            TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: !live || quiet)) { _ in
+            TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: !live || muted)) { _ in
                 Canvas { ctx, size in
-                    let pulse = quiet ? 0.0 : signal.frame().pulses[index]
+                    let pulse = muted ? 0.0 : signal.frame().pulses[index]
                     let c = CGPoint(x: size.width / 2, y: size.height / 2)
                     let half = min(size.width, size.height) / 2
                     let r = half * 0.80
@@ -221,32 +223,17 @@ private struct PlayerLamp: View {
                         light.fill(Path(ellipseIn: CGRect(x: c.x - half, y: c.y - half, width: half * 2, height: half * 2)), with: .radialGradient(
                             Gradient(colors: [color.opacity(0.40 * pulse), color.opacity(0.0)]), center: c, startRadius: r * 0.6, endRadius: half))
                     }
-                    ctx.fill(disc, with: .color(quiet ? Color.white.opacity(0.04) : color.opacity(0.13 + 0.34 * pulse)))
-                    if sittingOut {
-                        ctx.stroke(disc, with: .color(Color.white.opacity(0.30)), style: StrokeStyle(lineWidth: 1, dash: [3, 3]))
-                    } else {
-                        ctx.stroke(disc, with: .color(muted ? Color.white.opacity(0.30) : color.opacity(0.55 + 0.45 * pulse)), lineWidth: 1.3)
-                    }
+                    ctx.fill(disc, with: .color(muted ? Color.white.opacity(0.05) : color.opacity(0.13 + 0.34 * pulse)))
+                    ctx.stroke(disc, with: .color(muted ? Color.white.opacity(0.34) : color.opacity(0.55 + 0.45 * pulse)), lineWidth: 1.3)
                 }
             }
-            InstrumentGlyph(kind: glyph, color: quiet ? Color.white.opacity(0.48) : Color.white.opacity(0.96))
+            InstrumentGlyph(kind: glyph, color: Color.white.opacity(muted ? 0.70 : 0.96))
                 .frame(width: 18, height: 18)
             if muted {
                 Capsule()
-                    .fill(Color.white.opacity(0.92))
-                    .frame(width: 30, height: 2)
+                    .fill(Color.white.opacity(0.80))
+                    .frame(width: 30, height: 1.6)
                     .rotationEffect(.degrees(-45))
-                    .shadow(color: .black.opacity(0.7), radius: 1)
-            }
-            if !sittingOut {
-                Text(hotkey)
-                    .font(.system(size: 8.5, weight: .heavy, design: .rounded))
-                    .monospacedDigit()
-                    .foregroundStyle(Color.white.opacity(0.92))
-                    .frame(width: 13, height: 13)
-                    .background(Circle().fill(Color.black.opacity(0.78)))
-                    .overlay(Circle().strokeBorder(Color.white.opacity(0.28), lineWidth: 0.8))
-                    .offset(x: 14, y: 14)
             }
         }
         .contentShape(Circle())
@@ -266,22 +253,26 @@ struct TransportButton: View {
             if busy { vm.stopJam() } else { vm.startJam() }
         } label: {
             HStack(spacing: 9) {
-                Image(systemName: busy ? "stop.fill" : "play.fill")
-                    .font(.system(size: 14, weight: .bold))
+                if busy {
+                    StopSquare(size: 13)
+                } else {
+                    Image(systemName: "play.fill")
+                        .font(.system(size: 14, weight: .bold))
+                }
                 Text(busy ? stopTitle : "Jam")
                     .font(.system(size: 19, weight: .heavy, design: .rounded))
                 Keycap(label: busy ? "esc" : "space", ink: busy ? theme.ink : .black, size: 9.5, onLight: !busy)
             }
             .foregroundStyle(busy ? theme.ink : Color.black.opacity(0.88))
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background(
-                RoundedRectangle(cornerRadius: StageTheme.radius, style: .continuous)
-                    .fill(busy ? AnyShapeStyle(Color.black.opacity(0.34)) : AnyShapeStyle(theme.accent))
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: StageTheme.radius, style: .continuous)
-                    .strokeBorder(busy ? theme.ink.opacity(0.42) : Color.white.opacity(0.35), lineWidth: 1)
-            )
+            .background {
+                if busy {
+                    StopSurface()
+                } else {
+                    RoundedRectangle(cornerRadius: StageTheme.radius, style: .continuous).fill(theme.accent)
+                    RoundedRectangle(cornerRadius: StageTheme.radius, style: .continuous).strokeBorder(Color.white.opacity(0.35), lineWidth: 1)
+                }
+            }
             .contentShape(RoundedRectangle(cornerRadius: StageTheme.radius, style: .continuous))
         }
         .buttonStyle(StagePressStyle())
@@ -299,6 +290,29 @@ struct TransportButton: View {
     }
 }
 
+/// Stop is its own quiet colour: a dark surface with a breath of rose and a soft rose hairline — clearly
+/// not a mixer strip, never a neon alarm.
+struct StopSurface: View {
+    var body: some View {
+        ZStack {
+            RoundedRectangle(cornerRadius: StageTheme.radius, style: .continuous).fill(Color.black.opacity(0.34))
+            RoundedRectangle(cornerRadius: StageTheme.radius, style: .continuous).fill(StageTheme.stopRose.opacity(0.14))
+            RoundedRectangle(cornerRadius: StageTheme.radius, style: .continuous).strokeBorder(StageTheme.stopRose.opacity(0.46), lineWidth: 1)
+        }
+    }
+}
+
+struct StopSquare: View {
+    var size: CGFloat = 13
+
+    var body: some View {
+        RoundedRectangle(cornerRadius: size * 0.22, style: .continuous)
+            .fill(StageTheme.stopRose)
+            .frame(width: size, height: size)
+            .accessibilityHidden(true)
+    }
+}
+
 // MARK: - Deck slot: setup tiles (idle) ⇄ cue pads (live) ⇄ a calm legend while the band warms up
 
 enum DeckMetrics {
@@ -313,10 +327,13 @@ struct CuePadRow: View {
         HStack(spacing: 8) {
             CuePad(title: "Nod", detail: "Ask the band to answer you", confirm: "Nod sent — listen for the answer", symbol: "hand.wave.fill", keycap: "space",
                    theme: t, pulse: vm.cuePulse[.nod] ?? 0, action: vm.cueNodAnswer)
+            // Breakdown and Shared Ending latch: while the band is in that mode the pad stays lit.
             CuePad(title: "Breakdown", detail: "Drop to a hush next bar", confirm: "Breakdown cued", symbol: "arrow.down.to.line", keycap: "B",
-                   theme: t, pulse: vm.cuePulse[.breakdown] ?? 0, action: vm.cueBreakdown)
+                   theme: t, pulse: vm.cuePulse[.breakdown] ?? 0,
+                   latchedDetail: vm.bandMode == "BREAKDOWN" ? "On — the band is hushed" : nil, action: vm.cueBreakdown)
             CuePad(title: "Shared Ending", detail: "Land the last chord together", confirm: "Ending cued — land it", symbol: "flag.checkered", keycap: "E",
-                   theme: t, pulse: vm.cuePulse[.ending] ?? 0, action: vm.cueSharedEnding)
+                   theme: t, pulse: vm.cuePulse[.ending] ?? 0,
+                   latchedDetail: vm.bandMode == "ENDING" ? "On — landing the last chord" : nil, action: vm.cueSharedEnding)
             CuePad(title: "Reset Riff", detail: "Forget the riff I taught you", confirm: "Riff memory cleared", symbol: "arrow.counterclockwise", keycap: "R",
                    theme: t, pulse: vm.cuePulse[.reset] ?? 0, action: vm.cueResetRiff)
         }
@@ -332,6 +349,8 @@ private struct CuePad: View {
     let keycap: String
     let theme: StageTheme
     let pulse: Int
+    /// Non-nil while this cue is the band's current mode (Breakdown / Shared Ending): the pad stays lit.
+    var latchedDetail: String? = nil
     let action: () -> Void
 
     @State private var flash: Double = 0
@@ -339,6 +358,7 @@ private struct CuePad: View {
     @State private var confirmToken = 0
 
     var body: some View {
+        let latched = latchedDetail != nil
         Button(action: action) {
             HStack(spacing: 10) {
                 Image(systemName: confirmed ? "checkmark.circle.fill" : symbol)
@@ -346,13 +366,20 @@ private struct CuePad: View {
                     .foregroundStyle(confirmed ? StageTheme.emerald : theme.accent)
                     .frame(width: 24)
                 VStack(alignment: .leading, spacing: 1) {
-                    Text(title)
-                        .font(.system(size: 13.5, weight: .bold, design: .rounded))
-                        .foregroundStyle(theme.ink)
-                        .lineLimit(1)
-                    Text(confirmed ? confirm : detail)
-                        .font(.system(size: 10.5, weight: confirmed ? .semibold : .medium, design: .rounded))
-                        .foregroundStyle(confirmed ? StageTheme.emerald : theme.ink.opacity(0.72))
+                    HStack(spacing: 6) {
+                        Text(title)
+                            .font(.system(size: 13.5, weight: .bold, design: .rounded))
+                            .foregroundStyle(theme.ink)
+                            .lineLimit(1)
+                        if latched {
+                            Circle().fill(theme.accent)
+                                .frame(width: 6, height: 6)
+                                .transition(.scale.combined(with: .opacity))
+                        }
+                    }
+                    Text(confirmed ? confirm : (latchedDetail ?? detail))
+                        .font(.system(size: 10.5, weight: confirmed || latched ? .semibold : .medium, design: .rounded))
+                        .foregroundStyle(confirmed ? StageTheme.emerald : (latched ? theme.accent : theme.ink.opacity(0.72)))
                         .lineLimit(1)
                         .minimumScaleFactor(0.8)
                 }
@@ -361,7 +388,7 @@ private struct CuePad: View {
             }
             .padding(.horizontal, 12)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .stagePanel()
+            .stagePanel(tint: latched ? theme.accent : .white, strength: latched ? 3.0 : 1.0)
             .overlay(
                 RoundedRectangle(cornerRadius: StageTheme.radius, style: .continuous)
                     .fill(theme.accent.opacity(0.22 * flash))
@@ -369,9 +396,10 @@ private struct CuePad: View {
             )
             .overlay(
                 RoundedRectangle(cornerRadius: StageTheme.radius, style: .continuous)
-                    .strokeBorder(confirmed ? StageTheme.emerald.opacity(0.70) : theme.accent.opacity(0.9 * flash), lineWidth: 1.5)
+                    .strokeBorder(confirmed ? StageTheme.emerald.opacity(0.70) : theme.accent.opacity(max(latched ? 0.72 : 0.0, 0.9 * flash)), lineWidth: 1.5)
                     .allowsHitTesting(false)
             )
+            .animation(.easeOut(duration: 0.2), value: latched)
             .contentShape(RoundedRectangle(cornerRadius: StageTheme.radius, style: .continuous))
         }
         .buttonStyle(StagePressStyle())
@@ -389,7 +417,8 @@ private struct CuePad: View {
                 }
             }
         }
-        .accessibilityLabel(Text("\(title). \(detail)"))
+        .accessibilityLabel(Text("\(title). \(latchedDetail ?? detail)"))
+        .accessibilityAddTraits(latched ? .isSelected : [])
     }
 }
 
@@ -450,7 +479,7 @@ struct SetupRow: View {
             tempoTile(theme: theme)
                 .frame(width: compact ? 310 : 340)
             keyTile(theme: theme)
-                .frame(width: 112)
+                .frame(width: 130)
             detectTile(theme: theme)
         }
         .frame(height: DeckMetrics.rowHeight)
@@ -458,6 +487,8 @@ struct SetupRow: View {
 
     private func tileLabel(_ text: String, theme: StageTheme) -> some View {
         Text(text).stageLabel(theme.ink.opacity(0.76), size: 9.5)
+            .lineLimit(1)
+            .fixedSize()
     }
 
     // Songbook
@@ -565,15 +596,18 @@ struct SetupRow: View {
     private func keyTile(theme: StageTheme) -> some View {
         let fromChart = !vm.usesBuiltInChanges
         let shown = fromChart ? (vm.chartBars.first?.first ?? vm.keyName) : vm.keyName
-        return Button { if !fromChart { showKeys.toggle() } } label: {
+        // Both forms are pickers: KEY chooses the key of the built-in changes, HOME CHORD moves a typed
+        // chart to a new home (every chord follows). Same chevron, same click.
+        let canPick = !fromChart || vm.homeChordRootPC != nil
+        return Button { if canPick { showKeys.toggle() } } label: {
             HStack(spacing: 6) {
                 VStack(alignment: .leading, spacing: 0) {
                     tileLabel(fromChart ? "HOME CHORD" : "KEY", theme: theme)
-                    ChordGlyph(label: shown, size: 20, design: .rounded, weight: .heavy, color: theme.ink.opacity(fromChart ? 0.86 : 1.0))
+                    ChordGlyph(label: shown, size: 20, design: .rounded, weight: .heavy, color: theme.ink)
                         .frame(height: 25, alignment: .leading)
                 }
                 Spacer(minLength: 0)
-                if !fromChart {
+                if canPick {
                     Image(systemName: "chevron.up.chevron.down")
                         .font(.system(size: 10, weight: .bold))
                         .foregroundStyle(theme.ink.opacity(0.70))
@@ -584,12 +618,12 @@ struct SetupRow: View {
             .stagePanel()
             .contentShape(RoundedRectangle(cornerRadius: StageTheme.radius, style: .continuous))
         }
-        .buttonStyle(StagePressStyle(scale: fromChart ? 1.0 : 0.965))
-        .hoverGlow(enabled: !fromChart)
+        .buttonStyle(StagePressStyle(scale: canPick ? 0.965 : 1.0))
+        .hoverGlow(enabled: canPick)
         .popover(isPresented: $showKeys, arrowEdge: .top) {
             KeyPicker(vm: vm, close: { showKeys = false })
         }
-        .help(fromChart ? "Your chart sets the home chord (its first bar)" : "Key for the built-in \(theme.shortName.lowercased()) changes")
+        .help(fromChart ? "Move the whole chart to a new home chord" : "Key for the built-in \(theme.shortName.lowercased()) changes")
     }
 
     // Learn Song (on-device chord detection from audio)
@@ -631,6 +665,8 @@ struct SetupRow: View {
 }
 
 // MARK: - Solo Footer (the whole dock collapses to this one serene bar during Solo Glow)
+//
+// The one mic meter on screen lives here. No Couch toggle: there is no band output to guard.
 
 struct SoloFooter: View {
     @ObservedObject var vm: JamStudioViewModel
@@ -640,43 +676,40 @@ struct SoloFooter: View {
     var body: some View {
         let theme = vm.theme
         HStack(spacing: 14) {
-            HStack(spacing: 9) {
+            HStack(spacing: 10) {
                 Image(systemName: "mic.fill")
                     .font(.system(size: 13, weight: .bold))
                     .foregroundStyle(StageTheme.emerald)
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("MIC  ·  \(JamStudioViewModel.shortDeviceName(vm.resolvedInputName))")
-                        .stageLabel(theme.ink.opacity(0.84), size: 10)
-                        .lineLimit(1)
-                    MicLevelBar(signal: vm.signal, width: 190, height: 6)
-                }
+                Text(JamStudioViewModel.shortDeviceName(vm.resolvedInputName))
+                    .font(.system(size: 12.5, weight: .semibold, design: .rounded))
+                    .foregroundStyle(theme.ink.opacity(0.94))
+                    .lineLimit(1)
+                    .fixedSize()
+                MicLevelBar(signal: vm.signal, width: 170, height: 6)
             }
             Rectangle().fill(StageTheme.hairline).frame(width: 1, height: 26)
             Text(vm.recordSession
-                 ? "Recording a dry WAV + solo_events.json to Documents/LiveJamSessions"
+                 ? "Recording dry acoustic take · LiveJamSessions"
                  : "Not recording — just you and the keys")
                 .font(.system(size: 12, weight: .medium, design: .rounded))
                 .foregroundStyle(theme.ink.opacity(0.78))
                 .lineLimit(1)
                 .truncationMode(.tail)
             Spacer(minLength: 8)
-            TogglePill(title: "Rec", symbolOn: "record.circle.fill", symbolOff: "record.circle", isOn: vm.recordSession,
-                       tint: StageTheme.recordRed, ink: theme.ink, height: 30) { vm.toggleRecording() }
-                .help(vm.recordSession ? "Stop recording (saves this take and keeps listening)" : "Start recording a new take (dry WAV + solo_events.json)")
-            TogglePill(title: "Couch", symbolOn: "sofa.fill", symbolOff: "sofa", isOn: vm.couchMode,
-                       tint: theme.accent, ink: theme.ink, height: 30) { vm.toggleCouchMode() }
-                .help("Couch Mode: speaker-bleed guard used when the band plays through the Mac's speakers — applies to your next jam")
+            RecPill(isOn: vm.recordSession, live: vm.isRecordingLive, ink: theme.ink, height: 30) { vm.toggleRecording() }
+                .help(vm.recordSession
+                      ? "Stop recording (saves this take to Documents/LiveJamSessions and keeps listening)"
+                      : "Start recording a new dry take")
             Button { vm.stopJam(reason: "solo_monitor_stop") } label: {
                 HStack(spacing: 8) {
-                    Image(systemName: "stop.fill").font(.system(size: 12, weight: .bold))
+                    StopSquare(size: 11)
                     Text("Stop Solo").font(.system(size: 14.5, weight: .heavy, design: .rounded))
                     Keycap(label: "esc", ink: theme.ink, size: 9.5)
                 }
                 .foregroundStyle(theme.ink)
                 .padding(.horizontal, 16)
                 .frame(height: 38)
-                .background(RoundedRectangle(cornerRadius: StageTheme.radius, style: .continuous).fill(Color.black.opacity(0.34)))
-                .overlay(RoundedRectangle(cornerRadius: StageTheme.radius, style: .continuous).strokeBorder(theme.ink.opacity(0.42), lineWidth: 1))
+                .background(StopSurface())
                 .contentShape(RoundedRectangle(cornerRadius: StageTheme.radius, style: .continuous))
             }
             .buttonStyle(StagePressStyle())
@@ -763,13 +796,43 @@ struct KeyPicker: View {
     var body: some View {
         let theme = vm.theme
         VStack(alignment: .leading, spacing: 8) {
-            Text("KEY").stageLabel(theme.ink.opacity(0.80), size: 10)
-            row(KeyPicker.majors, theme: theme)
-            row(KeyPicker.minors, theme: theme)
+            if vm.usesBuiltInChanges {
+                Text("KEY").stageLabel(theme.ink.opacity(0.80), size: 10)
+                row(KeyPicker.majors, theme: theme)
+                row(KeyPicker.minors, theme: theme)
+            } else {
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Text("HOME CHORD").stageLabel(theme.ink.opacity(0.80), size: 10)
+                    Text("moves every chord in the chart")
+                        .font(.system(size: 10.5, weight: .medium, design: .rounded))
+                        .foregroundStyle(theme.ink.opacity(0.66))
+                }
+                transposeRow(theme: theme)
+            }
         }
         .padding(14)
         .background(theme.baseTop)
         .preferredColorScheme(.dark)
+    }
+
+    private func transposeRow(theme: StageTheme) -> some View {
+        HStack(spacing: 5) {
+            ForEach(0..<12, id: \.self) { pc in
+                let selected = vm.homeChordRootPC == pc
+                Button {
+                    vm.transposeChart(toHomeRootPC: pc)
+                    close()
+                } label: {
+                    Text(ChordParts.prettyNote(vm.homeRootName(pc)))
+                        .font(.system(size: 12, weight: .bold, design: .rounded))
+                        .foregroundStyle(selected ? Color.black.opacity(0.88) : theme.ink.opacity(0.92))
+                        .frame(width: 40, height: 30)
+                        .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(selected ? theme.accent : Color.white.opacity(0.07)))
+                        .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                }
+                .buttonStyle(StagePressStyle())
+            }
+        }
     }
 
     private func row(_ keys: [String], theme: StageTheme) -> some View {

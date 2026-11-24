@@ -177,7 +177,10 @@ final class JamStudioViewModel: ObservableObject {
 
     // Hardware & Calibration
     @Published var outputDeviceName: String = "Default Output"
-    @Published var isBluetooth: Bool = false
+    @Published var isBluetooth: Bool = false {
+        // An uncalibrated route always carries ITS OWN estimate (Bluetooth ≈ 145 ms, never the wired 15 ms).
+        didSet { if oldValue != isBluetooth, !hasCalibrated { calibratedOffsetSec = routeDefaultOffsetSec } }
+    }
     @Published var availableInputDevices: [AudioInputDeviceInfo] = []
     /// `nil` = Smart Auto (automatically uses Mac Built-In Mic or USB Interface when AirPods are active!)
     @Published var selectedInputDeviceID: AudioDeviceID? = nil
@@ -185,7 +188,11 @@ final class JamStudioViewModel: ObservableObject {
     @Published var avoidedBluetoothMicName: String? = nil
     @Published var calibratedNoiseThresh: Double = 0.008
     @Published var calibratedOffsetSec: Double = 0.015
-    @Published var hasCalibrated: Bool = false
+    @Published var hasCalibrated: Bool = false {
+        didSet { if oldValue, !hasCalibrated { calibratedOffsetSec = routeDefaultOffsetSec } }
+    }
+    /// The output a calibration was measured on: a measurement never follows you to a different route.
+    private var calibratedForOutput: String? = nil
     @Published var calibrationSummary: String = "Not calibrated (using route default)"
 
     // Live Stage Telemetry (discrete — only published when the value actually changes)
@@ -240,6 +247,35 @@ final class JamStudioViewModel: ObservableObject {
 
     var isLiveOrBusy: Bool { phase != .idle }
 
+    /// Audio is being written to disk right now (the only state that earns a live red dot).
+    var isRecordingLive: Bool { recordSession && (phase == .jamming || phase == .soloMonitor) }
+
+    // MARK: - Latency read-out (one number, one sentence, everywhere)
+
+    /// Round-trip estimate for the current output before any calibration.
+    var routeDefaultOffsetSec: Double { isBluetooth ? 0.145 : 0.015 }
+
+    var latencyMs: Int {
+        Int(((hasCalibrated ? calibratedOffsetSec : routeDefaultOffsetSec) * 1000.0).rounded())
+    }
+
+    /// Capsule read-out: `24 ms` once measured, `~145 ms` while it is still the route estimate.
+    var latencyShortLabel: String { "\(hasCalibrated ? "" : "~")\(latencyMs) ms" }
+
+    /// Popover read-out: `Calibrated · 24 ms` or `Estimated ~145 ms (Bluetooth)`.
+    var latencyLabel: String {
+        if hasCalibrated { return "Calibrated · \(latencyMs) ms" }
+        let route: String
+        if isBluetooth {
+            route = "Bluetooth"
+        } else if outputDeviceName.localizedCaseInsensitiveContains("Speakers") {
+            route = "speakers"
+        } else {
+            route = "wired"
+        }
+        return "Estimated ~\(latencyMs) ms (\(route))"
+    }
+
     var theme: StageTheme { StageTheme.forStyle(style) }
 
     /// True whenever the stage frame shows the Rousseau piano instead of the soundhole.
@@ -290,15 +326,7 @@ final class JamStudioViewModel: ObservableObject {
         guard !isRestoring else { return }
         let trimmed = chordsText.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.isEmpty {
-            let (root, resolvedKey, _) = parseKeyName(keyName)
-            let oracle = LiveBandBrain(bpm: bpm, style: style, rootMidi: root, keyName: resolvedKey)
-            let cycle: Int
-            switch style {
-            case .orchestra: cycle = 4
-            case .blues:     cycle = 12
-            case .funk, .neosoul: cycle = 2
-            }
-            chartBars = (0..<cycle).map { ChartBar(id: $0, first: oracle.activeChordLabel(barIdx: $0), second: nil) }
+            chartBars = builtInChartBars()
             isChordTextValid = true
         } else if let chart = ChordChart.parse(trimmed) {
             chartBars = chart.bars.enumerated().map { idx, bar in
@@ -310,6 +338,61 @@ final class JamStudioViewModel: ObservableObject {
             isChordTextValid = false
         }
         if phase == .idle { syncIdlePreviewChords() }
+    }
+
+    /// The changes the band plays when no chart is typed (one cycle, in the chosen key).
+    private func builtInChartBars() -> [ChartBar] {
+        let (root, resolvedKey, _) = parseKeyName(keyName)
+        let oracle = LiveBandBrain(bpm: bpm, style: style, rootMidi: root, keyName: resolvedKey)
+        let cycle: Int
+        switch style {
+        case .orchestra: cycle = 4
+        case .blues:     cycle = 12
+        case .funk, .neosoul: cycle = 2
+        }
+        return (0..<cycle).map { ChartBar(id: $0, first: oracle.activeChordLabel(barIdx: $0), second: nil) }
+    }
+
+    /// True when the lane already shows the style's own changes — whether the text field is empty or the
+    /// same chords happen to be typed out — so "↺ Built-in" would change nothing and stays hidden.
+    var chartMatchesBuiltIn: Bool {
+        if usesBuiltInChanges { return true }
+        guard isChordTextValid else { return false }
+        let builtIn = builtInChartBars()
+        guard builtIn.count == chartBars.count else { return false }
+        return zip(builtIn, chartBars).allSatisfy { $0.first == $1.first && $1.second == nil }
+    }
+
+    /// Current / next chord for a position in the chart, honouring split bars: beats 1–2 sound the first
+    /// chord (next = the second), beats 3–4 sound the second (next = the following bar).
+    func chartChords(barIdx: Int, beat: Int) -> (current: String, next: String)? {
+        guard !chartBars.isEmpty else { return nil }
+        let n = chartBars.count
+        let bar = chartBars[((barIdx % n) + n) % n]
+        let following = chartBars[((barIdx + 1) % n + n) % n].first
+        if let second = bar.second {
+            return beat >= 2 ? (second, following) : (bar.first, second)
+        }
+        return (bar.first, following)
+    }
+
+    /// The chord that is about to change is flagged one beat ahead: beat 4 of a bar, or beat 2 of a split bar.
+    var isAnticipatingChange: Bool {
+        guard phase == .jamming, nextChord != currentChord else { return false }
+        if currentBeat == 3 { return true }
+        let split = chartBars.indices.contains(activeBarIndexInChart) && chartBars[activeBarIndexInChart].second != nil
+        return split && currentBeat == 1
+    }
+
+    /// Design-time / test helper: place the stage at a bar and beat with the chords the chart dictates,
+    /// so the hero chord, NEXT and the lit half of a split bar can never disagree.
+    func previewJamPosition(bar: Int, beat: Int) {
+        currentBar = max(1, bar)
+        currentBeat = min(3, max(0, beat))
+        if let c = chartChords(barIdx: currentBar - 1, beat: currentBeat) {
+            currentChord = c.current
+            nextChord = c.next
+        }
     }
 
     func syncIdlePreviewChords() {
@@ -365,6 +448,60 @@ final class JamStudioViewModel: ObservableObject {
         chordsText = ""
     }
 
+    /// Pitch class of the chart's home chord (its first bar), if it parses.
+    var homeChordRootPC: Int? {
+        chartBars.first.flatMap { ChordSymbol.parse($0.first)?.rootPC }
+    }
+
+    /// Note names for a chart whose home chord sits on `rootPC`: sharp keys spell with sharps, flat keys
+    /// with flats (so E major gets B/D♯ and G♯m7♭5, never B/E♭ and A♭m7♭5).
+    private func spelling(forHomeRootPC rootPC: Int) -> [String] {
+        let sharps = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"]
+        let flats = ["C", "Db", "D", "Eb", "E", "F", "Gb", "G", "Ab", "A", "Bb", "B"]
+        let home = chartBars.first.flatMap { ChordSymbol.parse($0.first) }
+        let minorQualities: [ChordQuality] = [.minor, .minor7, .dim, .halfDim]
+        let minorish = home.map { minorQualities.contains($0.quality) } ?? false
+        let keyPC = ((minorish ? rootPC + 3 : rootPC) % 12 + 12) % 12      // relative major
+        return [0, 7, 2, 9, 4, 11, 6].contains(keyPC) ? sharps : flats
+    }
+
+    /// How the home-chord picker names a root (the same spelling the transposed chart will use).
+    func homeRootName(_ rootPC: Int) -> String {
+        spelling(forHomeRootPC: rootPC)[((rootPC % 12) + 12) % 12]
+    }
+
+    /// Moves the whole typed chart so its home chord lands on `rootPC` (qualities and slash basses follow).
+    func transposeChart(toHomeRootPC rootPC: Int) {
+        guard phase == .idle, !usesBuiltInChanges, let home = homeChordRootPC else { return }
+        let shift = ((rootPC - home) % 12 + 12) % 12
+        guard shift != 0 else { return }
+        let names = spelling(forHomeRootPC: rootPC)
+        func moved(_ note: Substring) -> String? {
+            guard let (pc, used) = ChordSymbol.parseNotePC(String(note)) else { return nil }
+            return names[(pc + shift) % 12] + note.dropFirst(used)
+        }
+        func movedChord(_ token: String) -> String {
+            guard token != "%", ChordSymbol.parse(token) != nil else { return token }
+            let parts = token.split(separator: "/", maxSplits: 1, omittingEmptySubsequences: false)
+            guard let main = moved(parts[0]) else { return token }
+            if parts.count == 2, let bass = moved(parts[1]) { return main + "/" + bass }
+            return main
+        }
+        var out = ""
+        var token = ""
+        for ch in chordsText {
+            if ch == "|" || ch == "," || ch.isWhitespace {
+                out += movedChord(token) + String(ch)
+                token = ""
+            } else {
+                token.append(ch)
+            }
+        }
+        out += movedChord(token)
+        guard ChordChart.parse(out) != nil else { return }
+        chordsText = out
+    }
+
     // MARK: - Devices
 
     func refreshOutputDevice() {
@@ -381,6 +518,10 @@ final class JamStudioViewModel: ObservableObject {
         let (resolved, avoided) = resolvePreferredInputDevice(devices: availableInputDevices, requestedID: selectedInputDeviceID)
         resolvedInputName = resolved?.name ?? "Default Mic"
         avoidedBluetoothMicName = avoided
+        // A calibration belongs to the output it was measured on (speakers ≠ AirPods by ~130 ms).
+        if hasCalibrated, let measuredOn = calibratedForOutput, measuredOn != info.outputName {
+            hasCalibrated = false
+        }
         if !hasCalibrated {
             calibratedOffsetSec = info.defaultOffsetSec
             calibrationSummary = String(format: "Route default (%.0f ms%@)", info.defaultOffsetSec * 1000.0, info.isBluetooth ? " BT" : "")
@@ -506,7 +647,15 @@ final class JamStudioViewModel: ObservableObject {
         }
     }
 
+    /// Mixer buses that play in this style, left to right (Orchestra 5 · Funk/Blues 4 · Neo-Soul 3).
+    /// Players that sit a style out are simply not on stage: no strip, no hotkey.
+    var activePlayerIndices: [Int] {
+        let labels = [drumSourceLabel, bassSourceLabel, keysSourceLabel, hornsSourceLabel, windsSourceLabel]
+        return labels.indices.filter { labels[$0] != "Standby" && labels[$0] != "Off" }
+    }
+
     func toggleMute(player index: Int) {
+        guard activePlayerIndices.contains(index) else { return }
         switch index {
         case 0: drumsMuted.toggle()
         case 1: bassMuted.toggle()
@@ -696,6 +845,7 @@ final class JamStudioViewModel: ObservableObject {
                     self.calibratedNoiseThresh = nt
                     self.calibratedOffsetSec = off
                     self.hasCalibrated = (matched >= 2)
+                    self.calibratedForOutput = matched >= 2 ? self.outputDeviceName : nil
                     self.calibrationSummary = String(format: "%d/4 hits matched • %.0f ms offset • gate %.4f", matched, off * 1000.0, nt)
                     if matched >= 2 {
                         self.say("Calibrated — \(matched)/4 hits, \(Int((off * 1000.0).rounded())) ms round trip", symbol: "checkmark.seal.fill", tone: .success)

@@ -2,7 +2,7 @@ import SwiftUI
 
 // MARK: - Chord Typography
 //
-// Chords are typeset the way a good lead sheet does it: a big root letter, a raised accidental,
+// Chords are typeset the way a good lead sheet does it: a big root letter, a snug superscript accidental,
 // a smaller quality suffix and a quieter slash bass — so "F♯m7/A" reads at a glance from across the room.
 
 struct ChordParts: Equatable {
@@ -78,12 +78,18 @@ struct ChordGlyph: View {
         let p = ChordParts(label)
         // Small glyphs (chart pills) need proportionally larger suffixes to stay readable.
         let small = size < 30
+        let hasAcc = !p.accidental.isEmpty
         let suffixDesign: Font.Design = (p.suffix.contains("♭") || p.suffix.contains("♯")) ? .rounded : design
+        // Lead-sheet engraving: the accidental hugs the root at 0.62× and rides a moderate ~0.22× above the
+        // baseline — its top lands on the cap height instead of floating over it — then the quality tucks
+        // straight in behind it.
         let rootText = Text(p.root)
             .font(.system(size: size, weight: weight, design: design))
+            .kerning(hasAcc ? -size * 0.012 : 0)
         let accText = Text(p.accidental)
-            .font(.system(size: size * (small ? 0.60 : 0.50), weight: .bold, design: .rounded))
-            .baselineOffset(size * (small ? 0.30 : 0.36))
+            .font(.system(size: size * 0.62, weight: .bold, design: .rounded))
+            .baselineOffset(size * (small ? 0.20 : 0.215))
+            .kerning(p.suffix.isEmpty && p.bass.isEmpty ? 0 : -size * (small ? 0.03 : 0.045))
         let suffixText = Text(p.suffix)
             .font(.system(size: size * (small ? 0.62 : 0.42), weight: .semibold, design: suffixDesign))
             .foregroundStyle(color.opacity(0.90))
