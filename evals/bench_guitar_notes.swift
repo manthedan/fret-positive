@@ -126,8 +126,17 @@ func degradeRoomMic(_ x: [Float], sr: Double = 48000.0, rt60: Double = 0.45, drr
     return z
 }
 
-func evaluateCase(name: String, mono: [Float], gtNotes: [GTNote], sr: Double = 48000.0) {
-    let tracker = PolyphonicGuitarTracker(sampleRate: sr, noiseFloorRMS: 0.008)
+struct CaseScore {
+    let name: String
+    let f1: Double
+    let tp: Int
+    let fp: Int
+    let fn: Int
+}
+
+@discardableResult
+func evaluateCase(name: String, mono: [Float], gtNotes: [GTNote], sr: Double = 48000.0, noiseFloorRMS: Double = 0.008) -> CaseScore {
+    let tracker = PolyphonicGuitarTracker(sampleRate: sr, noiseFloorRMS: noiseFloorRMS)
     let hopN = tracker.hopSize
     var chunk = [Float](repeating: 0, count: hopN)
     var preds: [(commitSec: Double, onsetSec: Double, midi: Int)] = []
@@ -199,6 +208,41 @@ func evaluateCase(name: String, mono: [Float], gtNotes: [GTNote], sr: Double = 4
         print("    GT:   \(gtStr)")
         print("    PRED: \(prStr)")
     }
+    return CaseScore(name: name, f1: s50.f1, tp: s50.tp, fp: s50.fp, fn: s50.fn)
+}
+
+/// Decodes any AVAudioFile-readable recording (WAV, M4A/AAC, ...) to mono Float32 at its native sample rate.
+func loadMonoRecording(_ path: String) throws -> (mono: [Float], sampleRate: Double) {
+    let f = try AVAudioFile(forReading: URL(fileURLWithPath: path))
+    let fmt = f.processingFormat
+    let frames = AVAudioFrameCount(f.length)
+    guard frames > 0, let buf = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: frames) else {
+        throw NSError(domain: "bench", code: 1, userInfo: [NSLocalizedDescriptionKey: "empty recording: \(path)"])
+    }
+    try f.read(into: buf)
+    let n = Int(buf.frameLength)
+    let chCount = Int(fmt.channelCount)
+    guard let ch = buf.floatChannelData, chCount > 0 else {
+        throw NSError(domain: "bench", code: 2, userInfo: [NSLocalizedDescriptionKey: "non-float recording: \(path)"])
+    }
+    var mono = [Float](repeating: 0, count: n)
+    let inv = 1.0 / Float(chCount)
+    for c in 0..<chCount {
+        for i in 0..<n { mono[i] += ch[c][i] * inv }
+    }
+    return (mono, fmt.sampleRate)
+}
+
+/// Reads a Council R2 reference label file: `# header` then `timeSec<TAB>midi` per line.
+func loadReferenceTSV(_ path: String) throws -> [GTNote] {
+    let text = try String(contentsOfFile: path, encoding: .utf8)
+    var out: [GTNote] = []
+    for line in text.split(separator: "\n") where !line.hasPrefix("#") {
+        let cols = line.split(whereSeparator: { $0 == "\t" || $0 == " " })
+        guard cols.count >= 2, let t = Double(cols[0]), let m = Int(cols[1]) else { continue }
+        out.append(GTNote(timeSec: t, durSec: 0.0, midi: m, vel: 0))
+    }
+    return out
 }
 
 let case1GT: [GTNote] = [
@@ -277,17 +321,35 @@ enum BenchMain {
     static func main() {
         print("=== Council v2 Polyphonic Guitar Tracker — Strict ±50ms Benchmark ===")
         do {
-            evaluateCase(name: "1. Single-Note Acoustic Melody + Repeats", mono: try renderAcousticGuitarFixture(notes: case1GT, durationSec: 5.8), gtNotes: case1GT)
-            evaluateCase(name: "2. Gymnopédie Overlapping Fingerpicking", mono: try renderAcousticGuitarFixture(notes: case2GT, durationSec: 7.2), gtNotes: case2GT)
-            evaluateCase(name: "3. Simultaneous Acoustic Triads (D-Am-C-G)", mono: try renderAcousticGuitarFixture(notes: case3GT, durationSec: 6.0), gtNotes: case3GT)
+            var scores: [CaseScore] = []
+            scores.append(evaluateCase(name: "1. Single-Note Acoustic Melody + Repeats", mono: try renderAcousticGuitarFixture(notes: case1GT, durationSec: 5.8), gtNotes: case1GT))
+            scores.append(evaluateCase(name: "2. Gymnopédie Overlapping Fingerpicking", mono: try renderAcousticGuitarFixture(notes: case2GT, durationSec: 7.2), gtNotes: case2GT))
+            scores.append(evaluateCase(name: "3. Simultaneous Acoustic Triads (D-Am-C-G)", mono: try renderAcousticGuitarFixture(notes: case3GT, durationSec: 6.0), gtNotes: case3GT))
 
             let dwdGT = makeDeathWithDignityStyleGT()
             let dwdMono = try renderAcousticGuitarFixture(notes: dwdGT, durationSec: 5.4)
-            evaluateCase(name: "4. Death with Dignity Fast 16th (134ms, 32 plucks — Clean)", mono: dwdMono, gtNotes: dwdGT)
-            evaluateCase(name: "5. Death with Dignity (Room Reverb + 130Hz Laptop Mic + 28dB SNR)", mono: degradeRoomMic(dwdMono), gtNotes: dwdGT)
+            scores.append(evaluateCase(name: "4. Death with Dignity Fast 16th (134ms, 32 plucks — Clean)", mono: dwdMono, gtNotes: dwdGT))
+            scores.append(evaluateCase(name: "5. Death with Dignity (Room Reverb + 130Hz Laptop Mic + 28dB SNR)", mono: degradeRoomMic(dwdMono), gtNotes: dwdGT))
 
             let astraGT = makeAstraMilestone134msRepeatGT()
-            evaluateCase(name: "6. Astra Milestone: 134ms Same-String Repeats over 4 Drones", mono: try renderAcousticGuitarFixture(notes: astraGT, durationSec: 2.8), gtNotes: astraGT)
+            scores.append(evaluateCase(name: "6. Astra Milestone: 134ms Same-String Repeats over 4 Drones", mono: try renderAcousticGuitarFixture(notes: astraGT, durationSec: 2.8), gtNotes: astraGT))
+
+            // Real acoustic guitar recordings scored against the Council R2 reference labels (whole file, ±50 ms).
+            let realCases: [(name: String, audio: String, reference: String)] = [
+                ("7. Real Guitar A — Solo (solo_mic_dry.wav)", "fixtures/real_guitar/solo_mic_dry.wav", "research/council_r2_astra/A.reference.tsv"),
+                ("8. Real Guitar B — Memo (new_recording.m4a)", "fixtures/real_guitar/new_recording.m4a", "research/council_r2_astra/B.reference.tsv"),
+            ]
+            for rc in realCases {
+                let (mono, sr) = try loadMonoRecording(rc.audio)
+                scores.append(evaluateCase(name: rc.name, mono: mono, gtNotes: try loadReferenceTSV(rc.reference), sr: sr))
+            }
+
+            print("\n=== 8-Benchmark Guitar Accuracy (strict ±50 ms, exact pitch) ===")
+            for sc in scores {
+                print(String(format: "  F1=%6.2f%%  TP=%2d FP=%2d FN=%2d  %@", sc.f1 * 100, sc.tp, sc.fp, sc.fn, sc.name))
+            }
+            let mean = scores.reduce(0.0) { $0 + $1.f1 } / Double(max(1, scores.count))
+            print(String(format: "  8-BENCHMARK MEAN F1 = %.2f%%", mean * 100))
 
             // Real studio dry acoustic guitar recording sanity check
             for relPath in ["fixtures/acoustic_bench/acoustic_contrails_bm_110.wav", "fixtures/acoustic_bench/acoustic_chill_bm_100.wav"] {

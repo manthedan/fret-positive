@@ -41,9 +41,12 @@ final class PolyphonicGuitarTracker {
 
     // Causal audio history buffer (stores last ~0.45s of HPF-cleaned mono audio)
     private var history: [Float]
+    private var historyHead = 0
     private let historyCap: Int
     private var totalSamplesFed: Int64 = 0
+    /// The hop being assembled: exactly `hopSize` slots, filled up to `accumFill`.
     private var sampleAccum: [Float] = []
+    private var accumFill = 0
 
     // 62 Hz 2nd-order Butterworth HPF (preserves low E2=82.4Hz while removing sub-60Hz rumble)
     private let hpfB0: Float, hpfB1: Float, hpfB2: Float, hpfA1: Float, hpfA2: Float
@@ -97,6 +100,9 @@ final class PolyphonicGuitarTracker {
         var stageIdx: Int            // 0 -> 1024, 1 -> 2048, 2 -> 3072
     }
     private var pendingOnsets: [PendingOnset] = []
+    private let stages: [(win: Int, minMidi: Int, needRatio: Double, postShift: Int64)]
+    private var remainingPeaks: [(freq: Double, amp: Double)] = []
+    private var matches: [(midi: Int, score: Double, ratio: Double)] = []
 
     // Active ringing voices (for clean sustain length & noteOff emission + live chord label!)
     private struct ActiveVoice {
@@ -120,7 +126,15 @@ final class PolyphonicGuitarTracker {
     // Fused with 5.33 ms SuperFlux onset timing (±1.7 ms backdating, true velocity, instant ~15 ms LED pulse, & re-pluck assist!)
     private let jitCore: JITMPECore?
     var isHybridNeuralActive: Bool { jitCore != nil }
-    private var rawAccumForNeural: [Float] = []
+    // Non-overlapping frames: the ring itself is the contiguous inference scratch.
+    private var neuralFrame: [Float]
+    private var neuralWrite = 0
+    private var curOnsetD40 = [Float](repeating: 0, count: 45)
+    private var curPresD40 = [Float](repeating: -6, count: 45)
+    private var rawCands: [(midi: Int, prob: Float, calPres: Float)] = []
+    private var accepted: [(midi: Int, prob: Float, onsetSec: Double, velocity: Double)] = []
+    private var eventScratch: [GuitarVisualEvent] = []
+    private var hasNewEvents = false
     private var neuralFrameCount: Int64 = 0
     private var prev2OnsetD40 = [Float](repeating: 0, count: 45) // t - 4
     private var prev1OnsetD40 = [Float](repeating: 0, count: 45) // t - 3 (candidate peak evaluated once t - 2 arrives!)
@@ -138,10 +152,18 @@ final class PolyphonicGuitarTracker {
         self.sampleRate = sampleRate
         self.noiseFloorRMS = noiseFloorRMS
         self.jitCore = enableNeuralHybrid ? JITMPECore(sampleRate: sampleRate) : nil
-        if let jc = self.jitCore {
-            self.rawAccumForNeural.reserveCapacity(jc.hopSize * 2)
-        }
+        self.neuralFrame = Array(repeating: 0, count: jitCore?.hopSize ?? 0)
+        rawCands.reserveCapacity(45)
+        accepted.reserveCapacity(45)
+        activeVoices.reserveCapacity(45)
+        recentPlucks.reserveCapacity(8)
+        eventScratch.reserveCapacity(16)
         let scale = sampleRate > 64000.0 ? 2 : 1
+        self.stages = [
+            (1024 * scale, 57, 1.50,  Int64(192 * scale)), // Stage 0: +4ms shift, 21.3ms win -> ~25ms commit
+            (2048 * scale, 40, 1.25,  Int64(864 * scale)), // Stage 1: +18ms shift (past body thump!), 42.7ms win -> ~60ms commit
+            (3072 * scale, 40, 0.00,  Int64(960 * scale)), // Stage 2: +20ms shift, 64.0ms win -> ~84ms tie-breaker
+        ]
         self.hopSize = 256 * scale
         self.onsetWin = 1024 * scale
         self.onsetHalfN = self.onsetWin / 2
@@ -156,9 +178,15 @@ final class PolyphonicGuitarTracker {
         self.idLoBin = max(2, Int(floor(70.0 / self.idBinHz)))
         self.idHiBin = min(self.idHalfN - 2, Int(ceil(5200.0 / self.idBinHz)))
 
+        if jitCore == nil {
+            // A local maximum needs a bin on each side.
+            remainingPeaks.reserveCapacity(max(0, (idHiBin - idLoBin + 1) / 2))
+            matches.reserveCapacity(4)
+            pendingOnsets.reserveCapacity(4)
+        }
         self.historyCap = 24576 * scale
-        self.history = [Float](repeating: 0, count: self.historyCap)
-        self.sampleAccum.reserveCapacity(self.hopSize * 4)
+        self.history = [Float](repeating: 0, count: 2 * self.historyCap)
+        self.sampleAccum = [Float](repeating: 0, count: self.hopSize)
 
         let fc = 62.0
         let omega = 2.0 * Double.pi * fc / sampleRate
@@ -182,7 +210,11 @@ final class PolyphonicGuitarTracker {
         let onsetBinHz = sampleRate / Double(self.onsetWin)
         self.onsetBandLo = max(1, Int(floor(70.0 / onsetBinHz)))
         self.onsetBandHi = min(self.onsetHalfN - 1, Int(ceil(6000.0 / onsetBinHz)))
-        self.logSpecRing = Array(repeating: [Float](repeating: 0, count: self.onsetHalfN + 1), count: self.superFluxMu + 2)
+        // Give each frame its own storage before the first audio callback.
+        let spectrumBins = self.onsetHalfN + 1
+        self.logSpecRing = (0..<(self.superFluxMu + 2)).map { _ in
+            [Float](repeating: 0, count: spectrumBins)
+        }
         self.minIOISamples = Int64((0.055 * sampleRate).rounded())
 
         func makeHann(_ n: Int) -> [Float] {
@@ -210,8 +242,9 @@ final class PolyphonicGuitarTracker {
 
     func reset() {
         for i in 0..<history.count { history[i] = 0 }
+        historyHead = 0
         totalSamplesFed = 0
-        sampleAccum.removeAll(keepingCapacity: true)
+        accumFill = 0
         hpfZ1 = 0; hpfZ2 = 0
         logSpecIdx = 0; logSpecFrames = 0
         odfWriteIdx = 0; odfCount = 0
@@ -220,7 +253,7 @@ final class PolyphonicGuitarTracker {
         activeVoices.removeAll(keepingCapacity: true)
         lastChordLabel = nil
         jitCore?.reset()
-        rawAccumForNeural.removeAll(keepingCapacity: true)
+        neuralWrite = 0
         neuralFrameCount = 0
         for i in 0..<45 { prev2OnsetD40[i] = 0; prev1OnsetD40[i] = 0; prev1PresD40[i] = -6.0; lastTriggerSecByMidi[i] = -10.0 }
         recentPlucks.removeAll(keepingCapacity: true)
@@ -230,31 +263,63 @@ final class PolyphonicGuitarTracker {
     /// and receive exact timestamped `GuitarVisualEvent`s!
     func processSamples(_ samples: UnsafeBufferPointer<Float>) -> [GuitarVisualEvent] {
         guard samples.count > 0 else { return [] }
-        var events: [GuitarVisualEvent] = []
-        let neuralHop = jitCore?.hopSize ?? 0
-        for i in 0..<samples.count {
-            let x = samples[i]
-            let y = hpfB0 * x + hpfZ1
-            hpfZ1 = hpfB1 * x - hpfA1 * y + hpfZ2
-            hpfZ2 = hpfB2 * x - hpfA2 * y
-            sampleAccum.append(y)
-            if sampleAccum.count >= hopSize {
-                stepOneHop(&events)
-                sampleAccum.removeAll(keepingCapacity: true)
+        hasNewEvents = false
+        let jc = jitCore
+        let neuralLen = neuralFrame.count
+        let source = samples.baseAddress!
+        var consumed = 0
+        while consumed < samples.count {
+            // Run to whichever boundary comes first: end of this chunk, the analysis hop, or the neural frame.
+            // Inside a run there is nothing to decide per sample.
+            var run = min(samples.count - consumed, hopSize - accumFill)
+            if jc != nil { run = min(run, neuralLen - neuralWrite) }
+            let src = source + consumed
+            sampleAccum.withUnsafeMutableBufferPointer { accum in
+                let dst = accum.baseAddress! + accumFill
+                var z1 = hpfZ1
+                var z2 = hpfZ2
+                for k in 0..<run {
+                    let x = src[k]
+                    let y = hpfB0 * x + z1
+                    z1 = hpfB1 * x - hpfA1 * y + z2
+                    z2 = hpfB2 * x - hpfA2 * y
+                    dst[k] = y
+                }
+                hpfZ1 = z1
+                hpfZ2 = z2
             }
-            if let jc = jitCore {
-                rawAccumForNeural.append(x)
-                if rawAccumForNeural.count >= neuralHop {
-                    rawAccumForNeural.withUnsafeBufferPointer { bp in
+            accumFill += run
+            // A hop that completes on the same sample as a neural frame steps first, as before.
+            if accumFill == hopSize {
+                stepOneHop()
+                accumFill = 0
+            }
+            if let jc {
+                neuralFrame.withUnsafeMutableBufferPointer { frame in
+                    (frame.baseAddress! + neuralWrite).update(from: src, count: run)
+                }
+                neuralWrite += run
+                if neuralWrite == neuralLen {
+                    neuralFrame.withUnsafeBufferPointer { bp in
                         jc.stepAudioFrame(bp)
                     }
                     neuralFrameCount += 1
-                    stepHybridNeuralFrame(jc, &events)
-                    rawAccumForNeural.removeAll(keepingCapacity: true)
+                    stepHybridNeuralFrame(jc)
+                    neuralWrite = 0
                 }
             }
+            consumed += run
         }
-        return events
+        return hasNewEvents ? eventScratch : []
+    }
+
+    private func emit(_ event: GuitarVisualEvent) {
+        // The UI may still own the previous batch. A quiet hop never needs to detach it.
+        if !hasNewEvents {
+            eventScratch.removeAll(keepingCapacity: true)
+            hasNewEvents = true
+        }
+        eventScratch.append(event)
     }
 
     /// Hybrid SuperFlux + JIT-MPE S-s1 fusion step (runs every 20 ms, ~0.85 ms on M5 Max):
@@ -262,7 +327,7 @@ final class PolyphonicGuitarTracker {
     ///   - Snaps neural note-ons to SuperFlux's exact ±1.7 ms physical pluck time + true acoustic velocity!
     ///   - DSP-assisted re-pluck booster catches rapid 134 ms same-string repeats over ringing drones!
     ///   - Calibrated neural presence (d=20ms) drives rock-solid sustain & instant palm-mute noteOff!
-    private func stepHybridNeuralFrame(_ jc: JITMPECore, _ events: inout [GuitarVisualEvent]) {
+    private func stepHybridNeuralFrame(_ jc: JITMPECore) {
         let frameDur = Double(jc.hopSize) / sampleRate
         let curTimeSec = Double(neuralFrameCount) * frameDur
         // prev1OnsetD40 holds the d=40ms estimate for frame (neuralFrameCount - 3) -> exact onset time is (neuralFrameCount - 3) * frameDur!
@@ -272,10 +337,8 @@ final class PolyphonicGuitarTracker {
         recentPlucks.removeAll { (curTimeSec - $0.onsetSec) > 0.24 }
 
         // Gather true local-maximum neural onset peaks across guitar range E2..C6 (MIDI 40..84)
-        var rawCands: [(midi: Int, prob: Float, calPres: Float)] = []
+        rawCands.removeAll(keepingCapacity: true)
         var bestProb: Float = 0
-        var curOnsetD40 = [Float](repeating: 0, count: 45)
-        var curPresD40 = [Float](repeating: -6.0, count: 45)
 
         for idx in 0..<45 {
             let midi = Self.minMidi + idx
@@ -297,7 +360,7 @@ final class PolyphonicGuitarTracker {
         }
 
         // Cross-pitch filtering within same 20ms frame:
-        var accepted: [(midi: Int, prob: Float, onsetSec: Double, velocity: Double)] = []
+        accepted.removeAll(keepingCapacity: true)
         if !rawCands.isEmpty {
             // Match & consume ALL nearby SuperFlux plucks within ±55 ms so re-pluck booster won't double-fire!
             var matchedPluckIdx: Int? = nil
@@ -323,12 +386,11 @@ final class PolyphonicGuitarTracker {
             }
 
             let relCutoff = max(0.42, bestProb * 0.52)
-            let filtered = rawCands.filter { $0.prob >= relCutoff }
-            for c in filtered {
+            for c in rawCands where c.prob >= relCutoff {
                 // Reject weak same-frame +12 / +19 harmonic bleed from a stronger lower fundamental in the same frame
-                let isHarmonicBleed = filtered.contains { low in
+                let isHarmonicBleed = rawCands.contains { low in
                     let diff = c.midi - low.midi
-                    return (diff == 12 || diff == 19) && low.prob >= 0.55 && c.prob < max(0.72, low.prob * 0.86)
+                    return low.prob >= relCutoff && (diff == 12 || diff == 19) && low.prob >= 0.55 && c.prob < max(0.72, low.prob * 0.86)
                 }
                 if isHarmonicBleed { continue }
                 let vel = min(1.0, max(0.28, pluckStrength * 0.68 + Double(c.prob) * 0.32))
@@ -373,7 +435,7 @@ final class PolyphonicGuitarTracker {
             lastTriggerSecByMidi[idx] = item.onsetSec
             if let existingIdx = activeVoices.firstIndex(where: { $0.midi == item.midi }) {
                 let old = activeVoices.remove(at: existingIdx)
-                events.append(GuitarVisualEvent(commitTimeSec: item.onsetSec, kind: .noteOff(voiceID: old.voiceID, midi: old.midi)))
+                emit(GuitarVisualEvent(commitTimeSec: item.onsetSec, kind: .noteOff(voiceID: old.voiceID, midi: old.midi)))
             }
             let vid = nextVoiceID; nextVoiceID += 1
             activeVoices.append(ActiveVoice(
@@ -386,7 +448,7 @@ final class PolyphonicGuitarTracker {
                 lowFrames: 0,
                 ageHops: 0
             ))
-            events.append(GuitarVisualEvent(
+            emit(GuitarVisualEvent(
                 commitTimeSec: curTimeSec,
                 kind: .noteOn(voiceID: vid, midi: item.midi, onsetTimeSec: item.onsetSec, velocity: item.velocity, confidence: Double(item.prob))
             ))
@@ -403,7 +465,7 @@ final class PolyphonicGuitarTracker {
                 activeVoices[vi].lowFrames += 1
                 if activeVoices[vi].lowFrames >= 2 || tooOld {
                     let closed = activeVoices.remove(at: vi)
-                    events.append(GuitarVisualEvent(commitTimeSec: curTimeSec, kind: .noteOff(voiceID: closed.voiceID, midi: closed.midi)))
+                    emit(GuitarVisualEvent(commitTimeSec: curTimeSec, kind: .noteOff(voiceID: closed.voiceID, midi: closed.midi)))
                     continue
                 }
             } else {
@@ -413,27 +475,28 @@ final class PolyphonicGuitarTracker {
         }
 
         // Shift 3-frame rolling neural onset & presence buffers
-        prev2OnsetD40 = prev1OnsetD40
-        prev1OnsetD40 = curOnsetD40
-        prev1PresD40 = curPresD40
+        swap(&prev2OnsetD40, &prev1OnsetD40)
+        swap(&prev1OnsetD40, &curOnsetD40)
+        swap(&prev1PresD40, &curPresD40)
 
         // Emit clean polyphonic chord label updates
         let newChord = inferChordFromActiveVoices()
         if newChord != lastChordLabel {
             lastChordLabel = newChord
-            events.append(GuitarVisualEvent(commitTimeSec: curTimeSec, kind: .chordUpdate(label: newChord)))
+            emit(GuitarVisualEvent(commitTimeSec: curTimeSec, kind: .chordUpdate(label: newChord)))
         }
     }
 
-    private func stepOneHop(_ events: inout [GuitarVisualEvent]) {
+    private func stepOneHop() {
         let h = hopSize
-        // Shift history buffer & append latest hop
+        // The capacity is a multiple of the hop. Mirroring gives both FFTs contiguous windows.
         history.withUnsafeMutableBufferPointer { hp in
-            _ = memmove(hp.baseAddress!, hp.baseAddress! + h, (historyCap - h) * MemoryLayout<Float>.size)
             sampleAccum.withUnsafeBufferPointer { sp in
-                _ = memcpy(hp.baseAddress! + (historyCap - h), sp.baseAddress!, h * MemoryLayout<Float>.size)
+                (hp.baseAddress! + historyHead).update(from: sp.baseAddress!, count: h)
+                (hp.baseAddress! + historyCap + historyHead).update(from: sp.baseAddress!, count: h)
             }
         }
+        historyHead = (historyHead + h) % historyCap
         totalSamplesFed += Int64(h)
         let curTimeSec = Double(totalSamplesFed) / sampleRate
 
@@ -444,16 +507,17 @@ final class PolyphonicGuitarTracker {
 
         // 1) Short-Window SuperFlux Onset Detector (21.3ms window, 5.33ms hop!)
         if totalSamplesFed >= Int64(onsetWin) {
-            let startIdx = historyCap - onsetWin
+            let startIdx = historyHead + historyCap - onsetWin
             history.withUnsafeBufferPointer { hp in
                 vDSP_vmul(hp.baseAddress! + startIdx, 1, onsetHann, 1, &onsetWinBuf, 1, vDSP_Length(onsetWin))
             }
             onsetReal.withUnsafeMutableBufferPointer { rp in
                 onsetImag.withUnsafeMutableBufferPointer { ip in
                     var split = DSPSplitComplex(realp: rp.baseAddress!, imagp: ip.baseAddress!)
-                    onsetWinBuf.withUnsafeBytes { rawBuf in
-                        let cPtr = rawBuf.bindMemory(to: DSPComplex.self)
-                        vDSP_ctoz(cPtr.baseAddress!, 2, &split, 1, vDSP_Length(onsetHalfN))
+                    onsetWinBuf.withUnsafeBufferPointer { buf in
+                        buf.baseAddress!.withMemoryRebound(to: DSPComplex.self, capacity: onsetHalfN) { ptr in
+                            vDSP_ctoz(ptr, 2, &split, 1, vDSP_Length(onsetHalfN))
+                        }
                     }
                     vDSP_fft_zrip(onsetFFT, &split, 1, onsetLog2n, FFTDirection(FFT_FORWARD))
                     // Match numpy rfft magnitude scaling: /(NO/4) -> vDSP zrip has 2x factor, so *(0.5 / (NO/4)) = 2.0/NO
@@ -542,7 +606,7 @@ final class PolyphonicGuitarTracker {
                                 ))
                             }
                             // Immediate ~15ms LED horizon pulse (zero wrong-key flash!)
-                            events.append(GuitarVisualEvent(
+                            emit(GuitarVisualEvent(
                                 commitTimeSec: curTimeSec,
                                 kind: .onsetPulse(strength: strength)
                             ))
@@ -554,7 +618,7 @@ final class PolyphonicGuitarTracker {
                             // before a louder real pluck should not steal the onset timestamp or velocity.
                             lastOnsetSample = candEndSample
                             recentPlucks[lastIdx] = RecentPluck(onsetSec: Double(t0Sample) / sampleRate, strength: strength, odfVal: valC, matched: false)
-                            events.append(GuitarVisualEvent(
+                            emit(GuitarVisualEvent(
                                 commitTimeSec: curTimeSec,
                                 kind: .onsetPulse(strength: strength)
                             ))
@@ -572,11 +636,6 @@ final class PolyphonicGuitarTracker {
         //    - Stage 1 (43ms @ +18ms): acoustic body resonance T(1,1) decays 4x -> dead-on 220Hz A3 / 293Hz D4 / 370Hz F#4!
         //    - Stage 2 (64ms @ +20ms): full-ring tie-breaker for quiet bass & simultaneous chord strums!
         let scale = sampleRate > 64000.0 ? 2 : 1
-        let stages: [(win: Int, minMidi: Int, needRatio: Double, postShift: Int64)] = [
-            (1024 * scale, 57, 1.50,  Int64(192 * scale)), // Stage 0: +4ms shift, 21.3ms win -> ~25ms commit
-            (2048 * scale, 40, 1.25,  Int64(864 * scale)), // Stage 1: +18ms shift (past body thump!), 42.7ms win -> ~60ms commit
-            (3072 * scale, 40, 0.00,  Int64(960 * scale)), // Stage 2: +20ms shift, 64.0ms win -> ~84ms tie-breaker
-        ]
         let guardSamples = Int64(256 * scale)
 
         var idx = 0
@@ -615,10 +674,14 @@ final class PolyphonicGuitarTracker {
             // real acoustic guitar plucks & chord strums sit around ~7.0-35.0!
             let tonality = Double(maxDiff) / max(meanDiff, 1e-9)
 
-            let peaks = (tonality >= 5.0) ? extractParabolicPeaks(maxAmp: maxDiff, relThresh: 0.055) : []
+            remainingPeaks.removeAll(keepingCapacity: true)
+            if tonality >= 5.0 { collectParabolicPeaks(maxAmp: maxDiff, relThresh: 0.055) }
             // Guard Stage 0 (trebles >= A3 only): NEVER commit early if significant differential energy exists below 212 Hz!
-            let hasBassEnergy = (po.stageIdx == 0) && peaks.contains { $0.freq < 212.0 && $0.amp >= Double(maxDiff) * 0.14 }
-            let matches = (hasBassEnergy || peaks.isEmpty) ? [] : identifyFromDiffPeaks(peaks: peaks, winLen: st.win, loMidi: st.minMidi, maxNotes: 4, tonality: tonality)
+            let hasBassEnergy = (po.stageIdx == 0) && remainingPeaks.contains { $0.freq < 212.0 && $0.amp >= Double(maxDiff) * 0.14 }
+            matches.removeAll(keepingCapacity: true)
+            if !hasBassEnergy && !remainingPeaks.isEmpty {
+                identifyFromDiffPeaks(winLen: st.win, loMidi: st.minMidi, maxNotes: 4, tonality: tonality)
+            }
             let stage0Clean = (po.stageIdx != 0) || (matches.count == 1 && matches[0].score >= 0.42 && matches[0].ratio >= st.needRatio)
             let ratioOK = !matches.isEmpty && stage0Clean && matches.allSatisfy { $0.ratio >= st.needRatio || matches.count >= 2 }
 
@@ -629,7 +692,7 @@ final class PolyphonicGuitarTracker {
                     // Close any previously active voice on the SAME pitch at exact onset boundary (clean 134ms re-pluck!)
                     if let existingIdx = activeVoices.firstIndex(where: { $0.midi == m.midi }) {
                         let old = activeVoices.remove(at: existingIdx)
-                        events.append(GuitarVisualEvent(commitTimeSec: onsetSec, kind: .noteOff(voiceID: old.voiceID, midi: old.midi)))
+                        emit(GuitarVisualEvent(commitTimeSec: onsetSec, kind: .noteOff(voiceID: old.voiceID, midi: old.midi)))
                     }
                     let vid = nextVoiceID; nextVoiceID += 1
                     let f0 = midiFreqs[m.midi - Self.minMidi]
@@ -647,7 +710,7 @@ final class PolyphonicGuitarTracker {
                         ageHops: 0
                     ))
                     let vel = min(1.0, max(0.28, po.strength * 0.72 + m.score * 0.28))
-                    events.append(GuitarVisualEvent(
+                    emit(GuitarVisualEvent(
                         commitTimeSec: curTimeSec,
                         kind: .noteOn(voiceID: vid, midi: m.midi, onsetTimeSec: onsetSec, velocity: vel, confidence: m.score)
                     ))
@@ -677,7 +740,7 @@ final class PolyphonicGuitarTracker {
                 activeVoices[i].lowFrames += 1
                 if activeVoices[i].lowFrames >= 5 || tooOld {
                     let closed = activeVoices.remove(at: i)
-                    events.append(GuitarVisualEvent(commitTimeSec: curTimeSec, kind: .noteOff(voiceID: closed.voiceID, midi: closed.midi)))
+                    emit(GuitarVisualEvent(commitTimeSec: curTimeSec, kind: .noteOff(voiceID: closed.voiceID, midi: closed.midi)))
                     continue
                 }
             } else {
@@ -690,7 +753,7 @@ final class PolyphonicGuitarTracker {
         let newChord = inferChordFromActiveVoices()
         if newChord != lastChordLabel {
             lastChordLabel = newChord
-            events.append(GuitarVisualEvent(commitTimeSec: curTimeSec, kind: .chordUpdate(label: newChord)))
+            emit(GuitarVisualEvent(commitTimeSec: curTimeSec, kind: .chordUpdate(label: newChord)))
         }
     }
 
@@ -705,7 +768,7 @@ final class PolyphonicGuitarTracker {
                 let hVal = hann[j]
                 hannSum += hVal
                 if s >= histStartSample && s < totalSamplesFed {
-                    let hIdx = Int(s - histStartSample)
+                    let hIdx = historyHead + Int(s - histStartSample)
                     bp[j] = history[hIdx] * hVal
                 }
             }
@@ -729,11 +792,9 @@ final class PolyphonicGuitarTracker {
         }
     }
 
-    private func extractParabolicPeaks(maxAmp: Float, relThresh: Float) -> [(freq: Double, amp: Double)] {
-        guard maxAmp > 1e-7 else { return [] }
+    private func collectParabolicPeaks(maxAmp: Float, relThresh: Float) {
+        guard maxAmp > 1e-7 else { return }
         let thr = maxAmp * relThresh
-        var peaks: [(Double, Double)] = []
-        peaks.reserveCapacity(48)
         for k in (idLoBin + 1)..<(idHiBin - 1) {
             let y1 = diffAmp[k]
             if y1 > thr && y1 > diffAmp[k - 1] && y1 >= diffAmp[k + 1] {
@@ -742,10 +803,9 @@ final class PolyphonicGuitarTracker {
                 let den = y0 - 2.0 * y1 + y2
                 let off = abs(den) > 1e-12 ? Double(0.5 * (y0 - y2) / den) : 0.0
                 let freq = (Double(k) + max(-0.5, min(0.5, off))) * idBinHz
-                peaks.append((freq, Double(y1)))
+                remainingPeaks.append((freq, Double(y1)))
             }
         }
-        return peaks
     }
 
     /// Differential-power Gaussian harmonic-comb matcher tuned for REAL acoustic guitar on laptop mics:
@@ -753,21 +813,19 @@ final class PolyphonicGuitarTracker {
     ///   - Handles simultaneous 3-4 string acoustic strums (where each string explains 15-30% of total peak energy!)
     ///   - Preserves odd-harmonic octave accuracy on fast overlapping arpeggios!
     private func identifyFromDiffPeaks(
-        peaks: [(freq: Double, amp: Double)],
         winLen: Int,
         loMidi: Int,
         maxNotes: Int,
         tonality: Double
-    ) -> [(midi: Int, score: Double, ratio: Double)] {
-        var remaining = peaks
-        var results: [(midi: Int, score: Double, ratio: Double)] = []
+    ) {
+        let initialPeakCount = remainingPeaks.count
         var tot0: Double = 0
         let centFactor = pow(2.0, 34.0 / 1200.0) - 1.0
         let winScale = 2048.0 / Double(winLen)
 
         for iter in 0..<maxNotes {
-            guard !remaining.isEmpty else { break }
-            let tot = remaining.reduce(0.0) { $0 + $1.amp }
+            guard !remainingPeaks.isEmpty else { break }
+            let tot = remainingPeaks.reduce(0.0) { $0 + $1.amp }
             if iter == 0 { tot0 = tot }
             // Single-string fingerpicks explain ~68-92% on iter 0 (remaining < 36% -> stops cleanly at 1 note).
             // Multi-string acoustic strums leave >= 36% residual energy -> extracts up to 4 chord tones!
@@ -776,7 +834,7 @@ final class PolyphonicGuitarTracker {
 
             // Precompute peak energy above the wooden acoustic body-resonance band (~205 Hz: A0 ~98Hz & T(1,1) ~182Hz)
             // so treble/mid plucks aren't crushed when the guitar's wooden soundbox thumps at 98Hz + 182Hz!
-            let totAboveBody = remaining.reduce(0.0) { $0 + ($1.freq >= 205.0 ? $1.amp : 0.0) }
+            let totAboveBody = remainingPeaks.reduce(0.0) { $0 + ($1.freq >= 205.0 ? $1.amp : 0.0) }
             let totBody = tot - totAboveBody
 
             let lo = max(Self.minMidi, loMidi)
@@ -794,10 +852,10 @@ final class PolyphonicGuitarTracker {
                 let H = min(12, Int(4800.0 / f0))
                 guard H >= 2 else { continue }
 
-                var found = [Double](repeating: 0.0, count: H)
+                var found = SIMD16<Double>.zero
                 var expl = 0.0
                 var explAboveBody = 0.0
-                for (fp, a) in remaining {
+                for (fp, a) in remainingPeaks {
                     let h = Int((fp / f0).rounded())
                     if h < 1 || h > H { continue }
                     let sig = max(Double(h) * f0 * centFactor, 3.8 * winScale)
@@ -811,7 +869,7 @@ final class PolyphonicGuitarTracker {
                 }
 
                 var ref = 1e-12
-                for v in found where v > ref { ref = v }
+                for h in 0..<H { ref = max(ref, found[h]) }
                 let Hp = min(H, 10)
                 var hitCount = 0
                 var hitCount6 = 0
@@ -836,8 +894,8 @@ final class PolyphonicGuitarTracker {
                     effTot = tot
                 }
                 let explRatio = (f0 >= 205.0 ? explAboveBody : expl) / max(effTot, 1e-12)
-                let maxAboveBodyAmp = remaining.reduce(0.0) { $1.freq >= 205.0 ? max($0, $1.amp) : $0 }
-                let maxRemAmp = remaining.reduce(0.0) { max($0, $1.amp) }
+                let maxAboveBodyAmp = remainingPeaks.reduce(0.0) { $1.freq >= 205.0 ? max($0, $1.amp) : $0 }
+                let maxRemAmp = remainingPeaks.reduce(0.0) { max($0, $1.amp) }
                 let localMaxAmp = (f0 >= 205.0 && maxAboveBodyAmp > 0) ? maxAboveBodyAmp : maxRemAmp
 
                 // Warm fingerstyle acoustic notes (e.g. thumb/finger-plucked D4, A3) often have just 2 strong partials
@@ -893,14 +951,14 @@ final class PolyphonicGuitarTracker {
                 // Pure warm-fundamental fallback for fingerstyle re-plucks where upper harmonics were already ringing
                 // and canceled in the differential spectrum, leaving ONE razor-sharp tonal peak >= 205Hz!
                 if iter == 0 && tonality >= 14.0 && totAboveBody > 0 {
-                    let upperPeaks = remaining.filter { $0.freq >= 205.0 && $0.freq <= 680.0 }
+                    let upperPeaks = remainingPeaks.lazy.filter { $0.freq >= 205.0 && $0.freq <= 680.0 }
                     if let dom = upperPeaks.max(by: { $0.amp < $1.amp }),
                        dom.amp >= 0.72 * totAboveBody {
                         let mF = 69.0 + 12.0 * log2(dom.freq / 440.0)
                         let m = Int(mF.rounded())
                         let centsOff = abs(mF - Double(m)) * 100.0
                         if m >= max(Self.minMidi, loMidi) && m <= 76 && centsOff <= 32.0 {
-                            results.append((m, 0.35, 1.5))
+                            matches.append((m, 0.35, 1.5))
                         }
                     }
                 }
@@ -910,43 +968,52 @@ final class PolyphonicGuitarTracker {
             //   (a) clean single/fingerpicked note (score >= 0.22 on iter 0, >= 0.25 on extra strum voices), OR
             //   (b) rich harmonic member of a genuinely tonal multi-string acoustic chord strum (tonality >= 7.0, <= E5)!
             let cleanSingle = (bestScore >= (iter == 0 ? 0.22 : 0.25))
-            let strumMember = (tonality >= 7.0 && bestMidi <= 76 && peaks.count >= 12 && bestHits >= 4 && bestPres >= 0.65 && bestExplRatio >= 0.18)
+            let strumMember = (tonality >= 7.0 && bestMidi <= 76 && initialPeakCount >= 12 && bestHits >= 4 && bestPres >= 0.65 && bestExplRatio >= 0.18)
             guard cleanSingle || strumMember else { break }
 
             let ratio = bestScore / (secondScore + 1e-9)
             if iter > 0 && ratio < 1.08 && !strumMember { break }
             // Avoid duplicates or exact octave ghosts on same strum
-            if results.contains(where: { $0.midi == bestMidi || abs($0.midi - bestMidi) == 12 }) { break }
+            if matches.contains(where: { $0.midi == bestMidi || abs($0.midi - bestMidi) == 12 }) { break }
 
-            results.append((bestMidi, min(1.0, bestScore * 1.25), ratio))
+            matches.append((bestMidi, min(1.0, bestScore * 1.25), ratio))
 
             // Remove harmonics explained by this winning pitch
             let f0 = midiFreqs[bestMidi - Self.minMidi]
             let tolFloor = 6.2 * winScale
-            remaining = remaining.filter { (fp, _) in
+            remainingPeaks.removeAll { (fp, _) in
                 let h = max(1, Int((fp / f0).rounded()))
-                return abs(fp - Double(h) * f0) > max(0.03 * fp, tolFloor)
+                return abs(fp - Double(h) * f0) <= max(0.03 * fp, tolFloor)
             }
         }
-        return results
     }
 
+    private static let majorNames = ["C", "C#", "D", "Eb", "E", "F", "F#", "G", "Ab", "A", "Bb", "B"]
+    private static let minorNames = majorNames.map { $0 + "m" }
+
     private func inferChordFromActiveVoices() -> String? {
-        let pcs = Set(activeVoices.map { $0.midi % 12 })
-        guard pcs.count >= 2 else { return nil }
-        let lowestPC = activeVoices.min(by: { $0.midi < $1.midi }).map { $0.midi % 12 }
-        let names = ["C", "C#", "D", "Eb", "E", "F", "F#", "G", "Ab", "A", "Bb", "B"]
+        var pitches = 0
+        var lowest = Int.max
+        for voice in activeVoices {
+            pitches |= 1 << (voice.midi % 12)
+            lowest = min(lowest, voice.midi)
+        }
+        guard pitches.nonzeroBitCount >= 2 else { return nil }
         var bestScore = -99.0
-        var bestName: String? = nil
+        var bestName: String?
         for r in 0..<12 {
-            let majTones = [r, (r + 4) % 12, (r + 7) % 12]
-            let minTones = [r, (r + 3) % 12, (r + 7) % 12]
-            let majHit = Double(majTones.filter { pcs.contains($0) }.count) + (lowestPC == r ? 0.8 : 0.0)
-                - Double(pcs.filter { !majTones.contains($0) && $0 != (r + 2) % 12 && $0 != (r + 11) % 12 && $0 != (r + 10) % 12 }.count) * 0.6
-            if majHit > bestScore { bestScore = majHit; bestName = names[r] }
-            let minHit = Double(minTones.filter { pcs.contains($0) }.count) + (lowestPC == r ? 0.8 : 0.0)
-                - Double(pcs.filter { !minTones.contains($0) && $0 != (r + 2) % 12 && $0 != (r + 10) % 12 }.count) * 0.6
-            if minHit > bestScore { bestScore = minHit; bestName = names[r] + "m" }
+            let rootAndFifth = (1 << r) | (1 << ((r + 7) % 12))
+            let extensions = (1 << ((r + 2) % 12)) | (1 << ((r + 10) % 12))
+            for third in [4, 3] {
+                let tones = rootAndFifth | (1 << ((r + third) % 12))
+                let allowed = tones | extensions | (third == 4 ? 1 << ((r + 11) % 12) : 0)
+                let score = Double((pitches & tones).nonzeroBitCount) + (lowest % 12 == r ? 0.8 : 0)
+                    - Double((pitches & ~allowed).nonzeroBitCount) * 0.6
+                if score > bestScore {
+                    bestScore = score
+                    bestName = third == 4 ? Self.majorNames[r] : Self.minorNames[r]
+                }
+            }
         }
         return bestScore >= 2.2 ? bestName : nil
     }

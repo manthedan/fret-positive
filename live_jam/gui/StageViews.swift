@@ -188,7 +188,8 @@ struct SoundholeView: View {
         }
 
         // Rosette: three rings that stand still in silence and resonate like strings when you play
-        let pluck = f.ripples.map { $0.strength * exp(-$0.age / 0.22) }.max() ?? 0
+        var pluck = 0.0
+        for rp in f.ripples { pluck = max(pluck, rp.strength * exp(-rp.age / 0.22)) }
         let waves: [Double] = [6, 8, 12]
         for k in 0..<3 {
             let baseR = R * (0.905 + 0.048 * CGFloat(k))

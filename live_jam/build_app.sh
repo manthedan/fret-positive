@@ -13,7 +13,7 @@ rm -rf "$APP_DIR" "$ROOT_DIR/LiveJam.app"
 mkdir -p "$MACOS_DIR" "$RES_DIR"
 
 # 1. Compile native macOS SwiftUI app sharing the EXACT same core audio/DSP/FSM files!
-swiftc -O \
+swiftc -target "$(uname -m)-apple-macosx15.0" -O -DACCELERATE_NEW_LAPACK -Xcc -DACCELERATE_NEW_LAPACK \
   -parse-as-library \
   -framework SwiftUI \
   -framework AppKit \
@@ -90,7 +90,7 @@ cat > "$CONTENTS/Info.plist" << 'EOF'
     <key>CFBundleVersion</key>
     <string>20</string>
     <key>LSMinimumSystemVersion</key>
-    <string>13.0</string>
+    <string>15.0</string>
     <key>NSHighResolutionCapable</key>
     <true/>
     <key>NSMicrophoneUsageDescription</key>

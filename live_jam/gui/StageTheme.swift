@@ -29,6 +29,21 @@ struct RGB: Equatable {
     }
 
     static let white = RGB(1, 1, 1)
+
+    /// One allocation instead of the two `color.opacity(_:)` makes.
+    func color(opacity: Double) -> Color { Color(.sRGB, red: r, green: g, blue: b, opacity: opacity) }
+}
+
+/// Solid sRGB shadings built without boxing a `Color`: the 120 Hz canvases fill thousands of shapes a second
+/// with a colour that differs only in opacity, and `Color(...).opacity(...)` costs two heap allocations each.
+extension GraphicsContext.Shading {
+    static func rgb(_ c: RGB, _ opacity: Double = 1) -> GraphicsContext.Shading {
+        .color(.sRGB, red: c.r, green: c.g, blue: c.b, opacity: opacity)
+    }
+
+    static func white(_ opacity: Double) -> GraphicsContext.Shading { .color(.sRGB, white: 1, opacity: opacity) }
+
+    static func black(_ opacity: Double) -> GraphicsContext.Shading { .color(.sRGB, white: 0, opacity: opacity) }
 }
 
 struct StageTheme: Equatable {
