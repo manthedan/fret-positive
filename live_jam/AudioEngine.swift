@@ -624,13 +624,15 @@ final class LiveJamEngine: @unchecked Sendable {
     }
 
     /// Starts ONLY the dedicated microphone capture engine (zero backing audio!) for instant Solo Rousseau Piano visualization!
-    /// Call `onSampleRateResolved` to wire `ear`, `polyTracker`, and callbacks BEFORE analysis is enabled (zero startup race!).
+    /// Pass `recordDir` to save `mic_dry.wav` during Solo Glow for real-guitar analysis & debugging.
+    /// Call `configureBeforeStart` to wire `ear`, `polyTracker`, and callbacks BEFORE analysis is enabled (zero startup race!).
     func startMicOnlyMonitor(
+        recordDir: URL? = nil,
         preferredInputDeviceID: AudioDeviceID? = nil,
         configureBeforeStart: ((Double) -> Void)? = nil
     ) throws -> Double {
         isMicOnlyMonitor = true
-        let sr = try setupAndStartInputEngine(recordDir: nil, preferredInputDeviceID: preferredInputDeviceID)
+        let sr = try setupAndStartInputEngine(recordDir: recordDir, preferredInputDeviceID: preferredInputDeviceID)
         let now = ProcessInfo.processInfo.systemUptime
         sessionQueue.sync {
             configureBeforeStart?(sr)
