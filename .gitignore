@@ -8,6 +8,7 @@ LiveJam.app/
 live_jam/live_jam
 jam_bench/render_chicago_guitar
 jam_bench/midi_render
+evals/bench_guitar_notes
 fixtures/_decoded/
 fixtures/drop_the_funk*.wav
 fixtures/funk_*.wav

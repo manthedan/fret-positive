@@ -26,6 +26,7 @@ swiftc -O \
   "$LIVE_DIR/ChordChart.swift" \
   "$LIVE_DIR/StudioDrumRack.swift" \
   "$LIVE_DIR/LiveMusicalEar.swift" \
+  "$LIVE_DIR/PolyphonicGuitarTracker.swift" \
   "$LIVE_DIR/LiveBandBrain.swift" \
   "$LIVE_DIR/AudioEngine.swift" \
   "$LIVE_DIR/gui/RousseauStageView.swift" \

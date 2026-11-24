@@ -348,9 +348,9 @@ final class LiveJamEngine: @unchecked Sendable {
     // Connected modules (owned by sessionQueue)
     var ear: LiveMusicalEar!
     var brain: LiveBandBrain!
+    var polyTracker: PolyphonicGuitarTracker?
     var onHudUpdate: ((EarFrame, BandDecision?) -> Void)?
-    var onGuitarVisualUpdate: ((Int?, Double, String?, [Int], Bool, Double) -> Void)?
-    var onScheduledBandNotes: (([ScheduledMIDIEvent]) -> Void)?
+    var onPolyGuitarUpdate: (([TrackedGuitarNote], String?, Double) -> Void)?
     var onJamClockStarted: ((Double, Double) -> Void)?
     var onTrackActivity: ((String) -> Void)?
     var onRouteChanged: (() -> Void)?
@@ -977,7 +977,6 @@ final class LiveJamEngine: @unchecked Sendable {
             _ = sessionFSM.send(.beginJamCountIn, atSec: 0)
             brain.onEmitEvents = { [weak self] events in
                 self?.enqueueEvents(events)
-                self?.onScheduledBandNotes?(events)
             }
             brain.onCancelBarSlice = { [weak self] barIdx, fromSlot in self?.cancelBarSlice(barIdx: barIdx, fromSlot: fromSlot) }
             brain.onCancelEventsAfterTime = { [weak self] cutoff in self?.cancelEventsAfterTime(cutoff) }
@@ -1239,6 +1238,9 @@ final class LiveJamEngine: @unchecked Sendable {
         let nowJam = ProcessInfo.processInfo.systemUptime - jamStart
 
         var latestFrame: EarFrame? = nil
+        var polyFreshAttacks: [Int: TrackedGuitarNote] = [:]
+        var latestPolyFrame: PolyphonicTrackerFrame? = nil
+
         while (hopAccumulator.count - hopReadOffset) >= hopN {
             let hopStart = nextHopStartSec ?? bufStartSec
             let hopEndAbs = hopStart + Double(hopN) / sr
@@ -1261,16 +1263,34 @@ final class LiveJamEngine: @unchecked Sendable {
                         _ = sessionFSM.send(.scheduleEnding(stopAtJamSec: stopAt), atSec: nowJam)
                     }
                 }
+                if let pt = polyTracker {
+                    let pf = pt.processHop(slice, timeSec: hopEndJam)
+                    latestPolyFrame = pf
+                    // Accumulate EVERY fresh pluck across all hops in this tap chunk so ZERO attacks are ever dropped!
+                    for n in pf.activeNotes where n.isFreshAttack {
+                        polyFreshAttacks[n.midi] = n
+                    }
+                }
                 latestFrame = ef
             }
         }
         // Emit the NEWEST frame in this buffer (never the 100ms-stale first hop!)
         if let ef = latestFrame {
             onHudUpdate?(ef, isMicOnlyMonitor ? nil : brain?.decisions.last)
-            if let visCb = onGuitarVisualUpdate {
-                let liveChord = ef.isSilent ? nil : ear.currentLiveChord()
-                visCb(ef.f0Midi, ef.f0Conf, liveChord?.name, liveChord?.midiNotes ?? [], ef.onset, ef.fastEnergy)
+        }
+        if let polyCb = onPolyGuitarUpdate, let pf = latestPolyFrame {
+            // Merge any fresh attacks that occurred mid-buffer onto the latest active note set!
+            var merged: [TrackedGuitarNote] = []
+            var seen = Set<Int>()
+            for n in pf.activeNotes {
+                let wasFresh = n.isFreshAttack || (polyFreshAttacks[n.midi] != nil)
+                merged.append(TrackedGuitarNote(midi: n.midi, velocity: max(n.velocity, polyFreshAttacks[n.midi]?.velocity ?? 0), isFreshAttack: wasFresh, confidence: n.confidence))
+                seen.insert(n.midi)
             }
+            for (m, freshNote) in polyFreshAttacks where !seen.contains(m) {
+                merged.append(freshNote)
+            }
+            polyCb(merged, pf.chordLabel, pf.rms)
         }
         // Periodically compact read cursor to avoid unbounded growth
         if hopReadOffset >= hopN * 8 {
