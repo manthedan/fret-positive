@@ -1,4 +1,5 @@
 import SwiftUI
+import AppKit
 
 // MARK: - Rousseau-Grade Guitar → Piano Glow
 //
@@ -28,7 +29,10 @@ struct GlowParticle {
 @MainActor
 final class RousseauVisualizerState: ObservableObject {
     // Sampled by the Canvas every frame (deliberately NOT @Published).
-    var ribbons: [RisingGuitarRibbon] = []
+    var ribbons: [RisingGuitarRibbon] = [] { didSet { ribbonsVersion &+= 1 } }
+    /// Bumped by every change to `ribbons` (`ingest`, `prune`, `reset`, design-time seeding): a per-frame
+    /// consumer compares one integer instead of diffing the array.
+    private(set) var ribbonsVersion: UInt64 = 0
     var particles: [GlowParticle] = []
     /// Per-key envelope state, evaluated continuously from elapsed time (zero 10 Hz pulsing).
     var keyState: [Int: (onsetHost: Double, releaseHost: Double?, velocity: Double)] = [:]
@@ -176,10 +180,12 @@ final class RousseauVisualizerState: ObservableObject {
 
     func prune(now: Double) {
         settleChordTrail(now: now)
-        ribbons.removeAll { r in
+        func expired(_ r: RisingGuitarRibbon) -> Bool {
             if let rel = r.releaseHostSec { return (now - rel) > 3.2 }
             return (now - r.onsetHostSec) > 9.0
         }
+        // Only touch the array (and bump `ribbonsVersion`) when a ribbon actually left.
+        if ribbons.contains(where: expired) { ribbons.removeAll(where: expired) }
         particles.removeAll { (now - $0.bornAt) > $0.lifetime }
         for (m, ks) in keyState {
             if let rel = ks.releaseHost, (now - rel) > 0.65 {
@@ -258,10 +264,10 @@ final class RousseauVisualizerState: ObservableObject {
     static let blackKeys: [Int] = (visMinMidi...visMaxMidi).filter { isBlackKey($0) }
     private static let whiteIndex: [Int: Int] = Dictionary(uniqueKeysWithValues: whiteKeys.enumerated().map { ($1, $0) })
 
-    /// Key centre as a fraction of the keyboard width. Black keys sit slightly off the seam, like a real piano.
-    static func keyCenterNorm(midi: Int) -> Double {
+    /// Key centre as a fraction of the keyboard width, for every drawn key (`visMinMidi...visMaxMidi`).
+    /// Black keys sit slightly off the seam, like a real piano.
+    static let keyCenterNormLUT: [Double] = (visMinMidi...visMaxMidi).map { m in
         let total = Double(whiteKeys.count)
-        let m = max(visMinMidi, min(visMaxMidi, midi))
         if let idx = whiteIndex[m] {
             return (Double(idx) + 0.5) / total
         }
@@ -276,9 +282,207 @@ final class RousseauVisualizerState: ObservableObject {
         }
         return (Double(leftIdx) + 1.0 + nudge) / total
     }
+
+    /// Key centre as a fraction of the keyboard width (pitches off the keyboard clamp to its end keys).
+    static func keyCenterNorm(midi: Int) -> Double {
+        keyCenterNormLUT[max(visMinMidi, min(visMaxMidi, midi)) - visMinMidi]
+    }
 }
 
 // MARK: - 120 Hz Canvas (obsidian stage · rising ribbons · LED horizon · 3D keys)
+
+/// One bitmap per static layer. Rasterize at device resolution and keep the original
+/// point coordinates so strokes and text align with the live Canvas, including at 2×.
+///
+/// Owned by a lens's cache object (never a process-wide static), so the pixels are released when the lens
+/// goes away, and stored in the destination's own colour space so the per-frame blit needs no conversion.
+@MainActor
+final class StageBitmap {
+    private struct Key: Equatable {
+        let size: CGSize
+        let bounds: CGRect
+        let scale: CGFloat
+        let style: JamStyle
+        let layout: CGFloat
+        let scheme: ColorScheme
+    }
+
+    static let sRGB = CGColorSpace(name: CGColorSpace.sRGB)!
+
+    /// The colour space of the display the app is on (Display P3 on every current Mac panel); sRGB when
+    /// there is no screen or its profile cannot back a bitmap.
+    static var displayColorSpace: CGColorSpace {
+        if let space = NSScreen.main?.colorSpace?.cgColorSpace, space.model == .rgb, space.supportsOutput { return space }
+        return sRGB
+    }
+
+    let colorSpace: CGColorSpace
+    private var key: Key?
+    private var image: Image?
+
+    /// `colorSpace: nil` stores the pixels in the display's own colour space.
+    init(colorSpace: CGColorSpace? = nil) {
+        self.colorSpace = colorSpace ?? Self.displayColorSpace
+    }
+
+    private func makeContext(_ pixelBounds: CGRect) -> CGContext? {
+        func context(_ space: CGColorSpace) -> CGContext? {
+            CGContext(data: nil, width: Int(pixelBounds.width), height: Int(pixelBounds.height), bitsPerComponent: 8,
+                      bytesPerRow: 0, space: space, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+        }
+        return context(colorSpace) ?? context(Self.sRGB)
+    }
+
+    /// `paint` is only evaluated when the bitmap is stale, so a frame that reuses it never builds the closure
+    /// (a closure over a whole scene is a heap box every time it is formed).
+    func draw(in ctx: inout GraphicsContext, size: CGSize, bounds: CGRect, style: JamStyle, layout: CGFloat,
+              paint makePaint: @autoclosure () -> @MainActor (inout GraphicsContext) -> Void) {
+        let environment = ctx.environment
+        let scale = max(1, environment.displayScale)
+        let pixelBounds = bounds.applying(CGAffineTransform(scaleX: scale, y: scale)).integral
+        let rect = pixelBounds.applying(CGAffineTransform(scaleX: 1 / scale, y: 1 / scale))
+        let next = Key(size: size, bounds: rect, scale: scale, style: style, layout: layout, scheme: environment.colorScheme)
+        if key != next {
+            let paint = makePaint()
+            let layer = Canvas { context, _ in
+                context.translateBy(x: -rect.minX, y: -rect.minY)
+                paint(&context)
+            }
+            .frame(width: rect.width, height: rect.height)
+            .environment(\.self, environment)
+            let renderer = ImageRenderer(content: layer)
+            renderer.scale = scale
+            renderer.proposedSize = ProposedViewSize(rect.size)
+            guard let bitmap = makeContext(pixelBounds) else {
+                paint(&ctx)
+                return
+            }
+            renderer.render(rasterizationScale: scale) { _, render in
+                bitmap.scaleBy(x: scale, y: scale)
+                render(bitmap)
+            }
+            guard let pixels = bitmap.makeImage() else {
+                paint(&ctx)
+                return
+            }
+            image = Image(decorative: pixels, scale: scale).interpolation(.none)
+            key = next
+        }
+        if let image { ctx.draw(image, in: rect) }
+    }
+}
+
+/// Resolved `Text` labels for a 120 Hz canvas. Drawing a fresh `Text` costs ~120 heap allocations and ~30 µs
+/// every frame; a label resolved once and redrawn costs a tenth of that. Entries live until the layout
+/// metric, venue, display scale or colour scheme changes.
+@MainActor
+struct StageLabelCache {
+    private struct Stamp: Equatable {
+        let size: CGSize
+        let layout: CGFloat
+        let style: JamStyle
+        let scale: CGFloat
+        let scheme: ColorScheme
+    }
+
+    private var stamp: Stamp?
+    private var entries: [Int: GraphicsContext.ResolvedText] = [:]
+
+    /// Once per frame, before any `resolved` lookup.
+    mutating func prepare(size: CGSize, layout: CGFloat, style: JamStyle, in ctx: GraphicsContext) {
+        let environment = ctx.environment
+        let next = Stamp(size: size, layout: layout, style: style, scale: environment.displayScale, scheme: environment.colorScheme)
+        if stamp != next {
+            stamp = next
+            entries.removeAll(keepingCapacity: true)
+        }
+    }
+
+    mutating func resolved(_ id: Int, in ctx: GraphicsContext, _ make: () -> Text) -> GraphicsContext.ResolvedText {
+        if let hit = entries[id] { return hit }
+        let text = ctx.resolve(make())
+        entries[id] = text
+        return text
+    }
+}
+
+/// Everything the Piano lens keeps between frames: the three static bitmaps, the venue's precomputed paints,
+/// the resolved octave labels and the ribbon-column scratch. View-owned (`@StateObject`), so switching lens
+/// or closing the window frees it.
+@MainActor
+final class RousseauCanvasCache: ObservableObject {
+    fileprivate let backdrop: StageBitmap
+    fileprivate let ivoryKeys: StageBitmap
+    fileprivate let ebonyKeys: StageBitmap
+    fileprivate var paints: RousseauCanvas.Paints? { didSet { haloMemo = Array(repeating: [], count: RousseauCanvas.Paints.noteCount) } }
+    fileprivate var columns: [RousseauCanvas.Column] = []
+    /// A ringing ribbon keeps its pitch and velocity. As it rises only the middle stop moves.
+    private struct RibbonPaint {
+        let rgb: RGB
+        let velocity: Double
+        var gradient: Gradient
+    }
+    private var ribbonPaints: [RibbonPaint] = []
+
+    fileprivate func trimRibbonPaints() {
+        if ribbonPaints.count > columns.count { ribbonPaints.removeLast(ribbonPaints.count - columns.count) }
+    }
+
+    fileprivate func ribbonGradient(_ column: RousseauCanvas.Column, at index: Int) -> Gradient {
+        let middle = min(0.5, 30 / Double(column.rect.height))
+        if index < ribbonPaints.count, ribbonPaints[index].rgb == column.rgb, ribbonPaints[index].velocity == column.vel {
+            if ribbonPaints[index].gradient.stops[1].location != middle {
+                ribbonPaints[index].gradient.stops[1].location = middle
+            }
+        } else {
+            let gradient = Gradient(stops: [
+                .init(color: column.rgb.mix(.white, 0.46).color(opacity: 0.98), location: 0),
+                .init(color: column.rgb.mix(.white, 0.10).color(opacity: 0.92 * column.vel + 0.05), location: middle),
+                .init(color: column.rgb.color(opacity: 0.88 * column.vel + 0.04), location: 1)
+            ])
+            let paint = RibbonPaint(rgb: column.rgb, velocity: column.vel, gradient: gradient)
+            if index == ribbonPaints.count { ribbonPaints.append(paint) } else { ribbonPaints[index] = paint }
+        }
+        return ribbonPaints[index].gradient
+    }
+
+    fileprivate var labels = StageLabelCache()
+
+    private struct Halo {
+        var intensity: Int
+        var gradient: Gradient
+    }
+    private static let haloLevels = 32
+    private static let haloAlphaScale = 384.0 // finer than one 8-bit channel step at the gradient stop
+    private var haloMemo: [[Halo?]] = Array(repeating: [], count: RousseauCanvas.Paints.noteCount)
+
+    /// Each note has 32 brightness slots across 0...0.42. Keep the stop alpha precise for overlapping
+    /// additive halos. A second slot within the same row handles collisions between nearby intensities.
+    fileprivate func halo(note: Int, rgb: RGB, alpha: Double) -> Gradient {
+        let band = min(Self.haloLevels - 1, max(0, Int(alpha * Double(Self.haloLevels) / 0.42)))
+        let intensity = Int((alpha * Self.haloAlphaScale).rounded())
+        let alternate = intensity % Self.haloLevels
+        if haloMemo[note].isEmpty { haloMemo[note] = Array(repeating: nil, count: Self.haloLevels) }
+        if let hit = haloMemo[note][band], hit.intensity == intensity { return hit.gradient }
+        if let hit = haloMemo[note][alternate], hit.intensity == intensity { return hit.gradient }
+        let slot = haloMemo[note][band] == nil ? band : alternate
+        let color = rgb.color(opacity: Double(intensity) / Self.haloAlphaScale)
+        if haloMemo[note][slot] == nil {
+            haloMemo[note][slot] = Halo(intensity: intensity, gradient: Gradient(colors: [color, rgb.color(opacity: 0)]))
+        } else {
+            haloMemo[note][slot]?.gradient.stops[0].color = color
+            haloMemo[note][slot]?.intensity = intensity
+        }
+        return haloMemo[note][slot]!.gradient
+    }
+
+    /// `colorSpace: nil` (the app) stores the bitmaps in the display's own colour space.
+    init(colorSpace: CGColorSpace? = nil) {
+        backdrop = StageBitmap(colorSpace: colorSpace)
+        ivoryKeys = StageBitmap(colorSpace: colorSpace)
+        ebonyKeys = StageBitmap(colorSpace: colorSpace)
+    }
+}
 
 struct RousseauCanvas: View {
     let vis: RousseauVisualizerState
@@ -287,11 +491,13 @@ struct RousseauCanvas: View {
     /// and the top scrim also shelters the `HEARD …` pill under the header.
     var solo: Bool = false
 
+    @StateObject private var cache = RousseauCanvasCache()
+
     var body: some View {
         TimelineView(.animation(minimumInterval: 1.0 / 120.0, paused: vis.previewHostTime != nil)) { timeline in
             Canvas { ctx, size in
                 let _ = timeline.date
-                RousseauCanvas.draw(&ctx, size: size, vis: vis, theme: theme, now: vis.hostTime, solo: solo)
+                RousseauCanvas.draw(&ctx, size: size, vis: vis, theme: theme, now: vis.hostTime, solo: solo, cache: cache)
             }
         }
         .accessibilityHidden(true)
@@ -299,13 +505,97 @@ struct RousseauCanvas: View {
 
     static let obsidian = Color(red: 0.031, green: 0.035, blue: 0.055)   // #08090E
 
+    // Venue-independent paints, built once (a `Gradient` made inside the draw path costs 2–6 heap
+    // allocations each time; these are drawn up to 36 times a frame).
+    private static let ivory = Gradient(stops: [
+        .init(color: Color(red: 0.730, green: 0.722, blue: 0.700), location: 0.0),
+        .init(color: Color(red: 0.900, green: 0.894, blue: 0.872), location: 0.07),
+        .init(color: Color(red: 0.956, green: 0.951, blue: 0.931), location: 0.24),
+        .init(color: Color(red: 0.990, green: 0.986, blue: 0.970), location: 0.72),
+        .init(color: Color(red: 0.966, green: 0.960, blue: 0.940), location: 1.0),
+    ])
+    private static let lipShade = Gradient(stops: [
+        .init(color: Color(red: 0.16, green: 0.13, blue: 0.10).opacity(0.13), location: 0.0),
+        .init(color: Color(red: 0.16, green: 0.13, blue: 0.10).opacity(0.28), location: 0.55),
+        .init(color: Color(red: 0.10, green: 0.08, blue: 0.07).opacity(0.52), location: 1.0),
+    ])
+    private static let bevelShade = Gradient(colors: [Color.black.opacity(0.20), Color.black.opacity(0.11)])
+    private static let railShade = Gradient(colors: [Color(white: 0.085), Color(white: 0.015)])
+    private static let fallboardShadow = Gradient(stops: [
+        .init(color: Color.black.opacity(0.66), location: 0.0),
+        .init(color: Color.black.opacity(0.30), location: 0.22),
+        .init(color: Color.black.opacity(0.10), location: 0.60),
+        .init(color: Color.black.opacity(0.0), location: 1.0),
+    ])
+    /// White-hot filament down a ribbon; drawn through a context whose opacity carries the pluck velocity.
+    private static let filament = Gradient(colors: [Color.white.opacity(0.46), Color.white.opacity(0.20)])
+    private static let ebonyBody = Gradient(colors: [Color(red: 0.115, green: 0.115, blue: 0.130), Color(red: 0.022, green: 0.022, blue: 0.028)])
+    private static let ebonyFace = Gradient(colors: [Color(red: 0.250, green: 0.250, blue: 0.275), Color(red: 0.085, green: 0.085, blue: 0.098)])
+    private static let ebonyGloss = Gradient(colors: [Color.white.opacity(0.26), Color.white.opacity(0.0)])
+    private static let bed = Color(white: 0.030)
+    // Dark graphite on ivory: ≈ 8:1 (the old 0.46 was barely 3.4:1).
+    private static let labelInk = Color(red: 0.10, green: 0.10, blue: 0.13).opacity(0.80)
+
+    /// The paints that depend only on the venue and the canvas layout, rebuilt when either changes.
+    fileprivate struct Paints {
+        let style: JamStyle
+        let size: CGSize
+        let solo: Bool
+        /// Note colour per MIDI pitch 40...84 (`StageTheme.ribbon` is flat outside that range).
+        let rgb: [RGB]
+        let mask: Gradient
+        let scrim: Gradient
+        let bloom: Gradient
+        let accentClear: Color
+
+        static let noteCount = 45
+        @inline(__always) func index(_ midi: Int) -> Int { min(Self.noteCount - 1, max(0, midi - 40)) }
+
+        init(theme: StageTheme, size: CGSize, solo: Bool, stageH: CGFloat, headerFloor: CGFloat, fadeLen: CGFloat,
+             scrimSolid: CGFloat, scrimH: CGFloat) {
+            style = theme.style
+            self.size = size
+            self.solo = solo
+            rgb = (40...84).map { theme.ribbon(midi: $0) }
+            mask = Gradient(stops: [
+                .init(color: Color.white.opacity(0.0), location: 0.0),
+                .init(color: Color.white.opacity(0.0), location: Double(headerFloor / stageH)),
+                .init(color: Color.white.opacity(0.30), location: Double((headerFloor + fadeLen * 0.42) / stageH)),
+                .init(color: Color.white, location: Double((headerFloor + fadeLen) / stageH)),
+                .init(color: Color.white, location: 1.0),
+            ])
+            scrim = Gradient(stops: [
+                .init(color: obsidian.opacity(0.98), location: 0.0),
+                .init(color: obsidian.opacity(0.95), location: Double(scrimSolid / scrimH)),
+                .init(color: obsidian.opacity(0.0), location: 1.0),
+            ])
+            bloom = Gradient(stops: [
+                .init(color: theme.glowA.opacity(0.115), location: 0.0),
+                .init(color: theme.glowA.opacity(0.075), location: 0.42),
+                .init(color: theme.glowA.opacity(0.022), location: 0.74),
+                .init(color: theme.glowA.opacity(0.0), location: 1.0),
+            ])
+            accentClear = theme.accent.opacity(0.0)
+        }
+    }
+
+    fileprivate struct Column {
+        let rect: CGRect
+        let cx: CGFloat
+        let rad: CGFloat
+        let rgb: RGB
+        let vel: Double
+        let held: Bool
+    }
+
     private static func roundedBottom(_ rect: CGRect, _ radius: CGFloat) -> Path {
         Path(roundedRect: rect,
              cornerRadii: RectangleCornerRadii(topLeading: 0, bottomLeading: radius, bottomTrailing: radius, topTrailing: 0),
              style: .continuous)
     }
 
-    static func draw(_ ctx: inout GraphicsContext, size: CGSize, vis: RousseauVisualizerState, theme: StageTheme, now: Double, solo: Bool = false) {
+    static func draw(_ ctx: inout GraphicsContext, size: CGSize, vis: RousseauVisualizerState, theme: StageTheme, now: Double,
+                     solo: Bool = false, cache: RousseauCanvasCache) {
         let W = size.width
         let H = size.height
         guard W > 40, H > 80 else { return }
@@ -324,167 +614,164 @@ struct RousseauCanvas: View {
 
         func keyX(_ midi: Int) -> CGFloat { CGFloat(RousseauVisualizerState.keyCenterNorm(midi: midi)) * W }
 
+        // Ribbons and sparks are fully lit near the keys and dissolve to nothing by `headerFloor` — the bottom
+        // of the chord header (and of the `HEARD … Jam These →` pill in Solo Glow).
+        let headerFloor = min(stageH * 0.46, GlowStageHeader.height + 2 + (solo ? SoloChordTrail.shelter : 0))
+        let fadeLen = min(110, (stageH - headerFloor) * 0.40)
+        let scrimSolid = min(stageH * 0.42, GlowStageHeader.height - 5 + (solo ? SoloChordTrail.shelter : 0))
+        let scrimH = min(stageH * 0.58, scrimSolid + 84)
+
+        let paints: Paints
+        if let cached = cache.paints, cached.style == theme.style, cached.size == size, cached.solo == solo {
+            paints = cached
+        } else {
+            paints = Paints(theme: theme, size: size, solo: solo, stageH: stageH, headerFloor: headerFloor, fadeLen: fadeLen,
+                            scrimSolid: scrimSolid, scrimH: scrimH)
+            cache.paints = paints
+        }
+        let labelSize = min(11.5, whiteW * 0.33)
+        cache.labels.prepare(size: size, layout: labelSize, style: theme.style, in: ctx)
+
         var light = ctx
         light.blendMode = .plusLighter
 
-        // 1) Deep obsidian canvas
-        ctx.fill(Path(CGRect(x: 0, y: 0, width: W, height: stageH)), with: .linearGradient(
-            Gradient(colors: [obsidian, Color(red: 0.040, green: 0.044, blue: 0.068)]),
-            startPoint: .zero, endPoint: CGPoint(x: 0, y: stageH)))
-        // A breath of the venue's own ambient colour over the obsidian, strongest at the top and along the
-        // sides, so the stage reads as a darker pool of the same room rather than a pasted black box.
-        ctx.fill(Path(CGRect(x: 0, y: 0, width: W, height: stageH)), with: .linearGradient(
-            Gradient(stops: [
-                .init(color: theme.baseTop.opacity(0.62), location: 0.0),
-                .init(color: theme.baseTop.opacity(0.26), location: 0.55),
-                .init(color: theme.baseTop.opacity(0.10), location: 1.0),
-            ]),
-            startPoint: .zero, endPoint: CGPoint(x: 0, y: stageH)))
+        cache.backdrop.draw(in: &ctx, size: size, bounds: CGRect(x: 0, y: 0, width: W, height: stageH),
+                            style: theme.style, layout: stageH, paint: { ctx in
+            // 1) Deep obsidian canvas
+            ctx.fill(Path(CGRect(x: 0, y: 0, width: W, height: stageH)), with: .linearGradient(
+                Gradient(colors: [obsidian, Color(red: 0.040, green: 0.044, blue: 0.068)]),
+                startPoint: .zero, endPoint: CGPoint(x: 0, y: stageH)))
+            // A breath of the venue's own ambient colour over the obsidian, strongest at the top and along the
+            // sides, so the stage reads as a darker pool of the same room rather than a pasted black box.
+            ctx.fill(Path(CGRect(x: 0, y: 0, width: W, height: stageH)), with: .linearGradient(
+                Gradient(stops: [
+                    .init(color: theme.baseTop.opacity(0.62), location: 0.0),
+                    .init(color: theme.baseTop.opacity(0.26), location: 0.55),
+                    .init(color: theme.baseTop.opacity(0.10), location: 1.0),
+                ]),
+                startPoint: .zero, endPoint: CGPoint(x: 0, y: stageH)))
 
-        // Octave lanes (a C line per octave, a fainter F line) so the eye can follow a ribbon to its key
-        for (idx, m) in whites.enumerated() {
-            let pc = m % 12
-            guard pc == 0 || pc == 5, idx > 0 else { continue }
-            var p = Path()
-            let x = CGFloat(idx) * whiteW
-            p.move(to: CGPoint(x: x, y: 0))
-            p.addLine(to: CGPoint(x: x, y: stageH))
-            ctx.stroke(p, with: .color(Color.white.opacity(pc == 0 ? 0.050 : 0.024)), lineWidth: 1)
-        }
+            // Octave lanes (a C line per octave, a fainter F line) so the eye can follow a ribbon to its key
+            for (idx, m) in whites.enumerated() {
+                let pc = m % 12
+                guard pc == 0 || pc == 5, idx > 0 else { continue }
+                var p = Path()
+                let x = CGFloat(idx) * whiteW
+                p.move(to: CGPoint(x: x, y: 0))
+                p.addLine(to: CGPoint(x: x, y: stageH))
+                ctx.stroke(p, with: .color(Color.white.opacity(pc == 0 ? 0.050 : 0.024)), lineWidth: 1)
+            }
 
-        // 2) Luminous rising ribbons + 3) velocity sparks, drawn in one layer behind an alpha mask: they
-        //    are fully lit near the keys and dissolve to nothing by `headerFloor` — the bottom of the chord
-        //    header (and of the `HEARD … Jam These →` pill in Solo Glow). A long sustain can therefore
-        //    never rise behind the type, whatever the scrim above it is doing.
-        let headerFloor = min(stageH * 0.46, GlowStageHeader.height + 2 + (solo ? SoloChordTrail.shelter : 0))
-        let fadeLen = min(110, (stageH - headerFloor) * 0.40)
+        })
+
+        // 2) Luminous rising ribbons + 3) velocity sparks, drawn in one layer behind an alpha mask, so a long
+        //    sustain can never rise behind the type, whatever the scrim above it is doing.
         let risePerSec = Double(stageH) / 2.7
-        ctx.drawLayer { layer in
-            layer.clipToLayer { mask in
-                mask.fill(Path(CGRect(x: 0, y: 0, width: W, height: stageH + railH)), with: .linearGradient(
-                    Gradient(stops: [
-                        .init(color: Color.white.opacity(0.0), location: 0.0),
-                        .init(color: Color.white.opacity(0.0), location: Double(headerFloor / stageH)),
-                        .init(color: Color.white.opacity(0.30), location: Double((headerFloor + fadeLen * 0.42) / stageH)),
-                        .init(color: Color.white, location: Double((headerFloor + fadeLen) / stageH)),
-                        .init(color: Color.white, location: 1.0),
-                    ]),
-                    startPoint: .zero, endPoint: CGPoint(x: 0, y: stageH)))
-            }
-
-            struct Column {
-                let rect: CGRect
-                let cx: CGFloat
-                let rad: CGFloat
-                let rgb: RGB
-                let vel: Double
-                let held: Bool
-            }
-            let columns: [Column] = vis.ribbons.compactMap { r in
-                let ageStart = max(0.0, now - r.onsetHostSec)
-                let ageEnd = r.releaseHostSec.map { max(0.0, now - $0) } ?? 0.0
-                let yBottom = stageH - CGFloat(ageEnd * risePerSec)
-                guard yBottom > headerFloor - 8 else { return nil }
-                let h = max(7, CGFloat((ageStart - ageEnd) * risePerSec))
-                let w = RousseauVisualizerState.isBlackKey(r.midi) ? blackW * 0.84 : whiteW * 0.60
-                let cx = keyX(r.midi)
-                return Column(rect: CGRect(x: cx - w / 2, y: yBottom - h, width: w, height: h), cx: cx,
-                              rad: min(w / 2, 6.5), rgb: theme.ribbon(midi: r.midi),
-                              vel: 0.60 + 0.40 * min(1.0, max(0.0, r.velocity)), held: r.releaseHostSec == nil)
-            }
-
-            // Bloom: two soft-focus additive passes, so each column sits in continuous light — no stepped
-            // halo, no ring around it.
-            layer.drawLayer { g in
-                g.addFilter(.blur(radius: 9))
-                g.blendMode = .plusLighter
-                for c in columns {
-                    g.fill(Path(roundedRect: c.rect.insetBy(dx: -4.5, dy: -3), cornerRadius: c.rad + 4.5), with: .color(c.rgb.color.opacity(0.42 * c.vel)))
+        cache.columns.removeAll(keepingCapacity: true)
+        for r in vis.ribbons {
+            let ageStart = max(0.0, now - r.onsetHostSec)
+            let ageEnd = r.releaseHostSec.map { max(0.0, now - $0) } ?? 0.0
+            let yBottom = stageH - CGFloat(ageEnd * risePerSec)
+            guard yBottom > headerFloor - 8 else { continue }
+            let h = max(7, CGFloat((ageStart - ageEnd) * risePerSec))
+            let w = RousseauVisualizerState.isBlackKey(r.midi) ? blackW * 0.84 : whiteW * 0.60
+            let cx = keyX(r.midi)
+            let note = paints.index(r.midi)
+            cache.columns.append(Column(rect: CGRect(x: cx - w / 2, y: yBottom - h, width: w, height: h), cx: cx,
+                                        rad: min(w / 2, 6.5), rgb: paints.rgb[note],
+                                        vel: 0.60 + 0.40 * min(1.0, max(0.0, r.velocity)), held: r.releaseHostSec == nil))
+        }
+        cache.trimRibbonPaints()
+        let columns = cache.columns
+        let particles = vis.particles
+        if !columns.isEmpty || !particles.isEmpty {
+            ctx.drawLayer { layer in
+                layer.clipToLayer { mask in
+                    mask.fill(Path(CGRect(x: 0, y: 0, width: W, height: stageH + railH)), with: .linearGradient(
+                        paints.mask, startPoint: .zero, endPoint: CGPoint(x: 0, y: stageH)))
                 }
-            }
-            layer.drawLayer { g in
-                g.addFilter(.blur(radius: 2.8))
-                g.blendMode = .plusLighter
-                for c in columns {
-                    g.fill(Path(roundedRect: c.rect.insetBy(dx: -1.2, dy: -1), cornerRadius: c.rad + 1.2), with: .color(c.rgb.color.opacity(0.36 * c.vel)))
+
+                if !columns.isEmpty {
+                    // Bloom: two soft-focus additive passes, so each column sits in continuous light — no stepped
+                    // halo, no ring around it.
+                    layer.drawLayer { g in
+                        g.addFilter(.blur(radius: 9))
+                        g.blendMode = .plusLighter
+                        for c in columns {
+                            g.fill(Path(roundedRect: c.rect.insetBy(dx: -4.5, dy: -3), cornerRadius: c.rad + 4.5), with: .rgb(c.rgb, 0.42 * c.vel))
+                        }
+                    }
+                    layer.drawLayer { g in
+                        g.addFilter(.blur(radius: 2.8))
+                        g.blendMode = .plusLighter
+                        for c in columns {
+                            g.fill(Path(roundedRect: c.rect.insetBy(dx: -1.2, dy: -1), cornerRadius: c.rad + 1.2), with: .rgb(c.rgb, 0.36 * c.vel))
+                        }
+                    }
+                    // The column itself: a hair of focus blur melts its edge into the bloom, and it keeps its
+                    // own colour all the way down (no darkened foot), so a sustained note is one seamless beam.
+                    layer.drawLayer { g in
+                        g.addFilter(.blur(radius: 0.7))
+                        for (index, c) in columns.enumerated() {
+                            let rect = c.rect
+                            let body = c.held
+                                ? Path(roundedRect: rect, cornerRadii: RectangleCornerRadii(topLeading: c.rad, bottomLeading: 1.5, bottomTrailing: 1.5, topTrailing: c.rad), style: .continuous)
+                                : Path(roundedRect: rect, cornerRadius: c.rad, style: .continuous)
+                            g.fill(body, with: .linearGradient(
+                                cache.ribbonGradient(c, at: index),
+                                startPoint: CGPoint(x: c.cx, y: rect.minY), endPoint: CGPoint(x: c.cx, y: rect.maxY)))
+                        }
+                    }
                 }
-            }
-            // The column itself: a hair of focus blur melts its edge into the bloom, and it keeps its
-            // own colour all the way down (no darkened foot), so a sustained note is one seamless beam.
-            layer.drawLayer { g in
-                g.addFilter(.blur(radius: 0.7))
+                var hot = layer
+                hot.blendMode = .plusLighter
+                // The filament's brightness is the pluck velocity, carried in this context's opacity.
+                var glow = hot
                 for c in columns {
                     let rect = c.rect
-                    let body = c.held
-                        ? Path(roundedRect: rect, cornerRadii: RectangleCornerRadii(topLeading: c.rad, bottomLeading: 1.5, bottomTrailing: 1.5, topTrailing: c.rad), style: .continuous)
-                        : Path(roundedRect: rect, cornerRadius: c.rad, style: .continuous)
-                    g.fill(body, with: .linearGradient(
-                        Gradient(stops: [
-                            .init(color: c.rgb.mix(.white, 0.46).color.opacity(0.98), location: 0.0),
-                            .init(color: c.rgb.mix(.white, 0.10).color.opacity(0.92 * c.vel + 0.05), location: min(0.5, 30.0 / Double(rect.height))),
-                            .init(color: c.rgb.color.opacity(0.88 * c.vel + 0.04), location: 1.0),
-                        ]),
-                        startPoint: CGPoint(x: c.cx, y: rect.minY), endPoint: CGPoint(x: c.cx, y: rect.maxY)))
+                    // White-hot filament down the middle
+                    if rect.height > 12 {
+                        let core = rect.insetBy(dx: rect.width * 0.33, dy: 3)
+                        glow.opacity = c.vel
+                        glow.fill(Path(roundedRect: core, cornerRadius: core.width / 2), with: .linearGradient(
+                            filament, startPoint: CGPoint(x: c.cx, y: core.minY), endPoint: CGPoint(x: c.cx, y: core.maxY)))
+                    }
+                    // Attack cap on the leading edge (separates fast same-string re-plucks): a highlight, not a lid.
+                    let capH = min(4.0, rect.height * 0.5)
+                    let cap = CGRect(x: rect.minX + 2, y: rect.minY + 1.2, width: max(2, rect.width - 4), height: capH)
+                    layer.fill(Path(roundedRect: cap, cornerRadius: capH / 2), with: .white(0.74))
                 }
-            }
-            var hot = layer
-            hot.blendMode = .plusLighter
-            for c in columns {
-                let rect = c.rect
-                // White-hot filament down the middle
-                if rect.height > 12 {
-                    let core = rect.insetBy(dx: rect.width * 0.33, dy: 3)
-                    hot.fill(Path(roundedRect: core, cornerRadius: core.width / 2), with: .linearGradient(
-                        Gradient(colors: [Color.white.opacity(0.46 * c.vel), Color.white.opacity(0.20 * c.vel)]),
-                        startPoint: CGPoint(x: c.cx, y: core.minY), endPoint: CGPoint(x: c.cx, y: core.maxY)))
-                }
-                // Attack cap on the leading edge (separates fast same-string re-plucks): a highlight, not a lid.
-                let capH = min(4.0, rect.height * 0.5)
-                let cap = CGRect(x: rect.minX + 2, y: rect.minY + 1.2, width: max(2, rect.width - 4), height: capH)
-                layer.fill(Path(roundedRect: cap, cornerRadius: capH / 2), with: .color(Color.white.opacity(0.74)))
-            }
 
-            // Velocity sparks: embers thrown off the horizon by every pluck (soft halo, hot core, they
-            // slow as they climb and cool from white-gold to the note's own register colour)
-            for p in vis.particles {
-                let age = now - p.bornAt
-                guard age >= 0 else { continue }
-                let frac = max(0.0, min(1.0, age / p.lifetime))
-                let alpha = (1.0 - frac) * (1.0 - frac * 0.6)
-                let px = keyX(p.midi) + CGFloat(p.xJitter) * whiteW + CGFloat(p.vx * age * (1.0 - 0.30 * frac))
-                let py = stageH - CGFloat(3.0 + p.vy * age * (1.0 - 0.38 * frac))
-                guard py >= headerFloor, py <= stageH else { continue }
-                let rad = CGFloat(p.radius * (1.0 - frac * 0.45))
-                let rgb = theme.ribbon(midi: p.midi)
-                let halo = rad * 3.4
-                hot.fill(Path(ellipseIn: CGRect(x: px - halo, y: py - halo, width: halo * 2, height: halo * 2)), with: .radialGradient(
-                    Gradient(colors: [rgb.color.opacity(0.34 * alpha), rgb.color.opacity(0.0)]),
-                    center: CGPoint(x: px, y: py), startRadius: 0, endRadius: halo))
-                hot.fill(Path(ellipseIn: CGRect(x: px - rad, y: py - rad, width: rad * 2, height: rad * 2)),
-                         with: .color(rgb.mix(.white, 0.30 + 0.45 * (1.0 - frac)).color.opacity(min(1.0, alpha * 1.05))))
+                // Velocity sparks: embers thrown off the horizon by every pluck (soft halo, hot core, they
+                // slow as they climb and cool from white-gold to the note's own register colour)
+                for p in particles {
+                    let age = now - p.bornAt
+                    guard age >= 0, age < p.lifetime else { continue }
+                    let frac = age / p.lifetime
+                    let alpha = (1.0 - frac) * (1.0 - frac * 0.6)
+                    let px = keyX(p.midi) + CGFloat(p.xJitter) * whiteW + CGFloat(p.vx * age * (1.0 - 0.30 * frac))
+                    let py = stageH - CGFloat(3.0 + p.vy * age * (1.0 - 0.38 * frac))
+                    guard py >= headerFloor, py <= stageH else { continue }
+                    let rad = CGFloat(p.radius * (1.0 - frac * 0.45))
+                    let note = paints.index(p.midi)
+                    let halo = rad * 3.4
+                    let gradient = cache.halo(note: note, rgb: paints.rgb[note], alpha: 0.34 * alpha)
+                    hot.fill(Path(ellipseIn: CGRect(x: px - halo, y: py - halo, width: halo * 2, height: halo * 2)), with: .radialGradient(
+                        gradient, center: CGPoint(x: px, y: py), startRadius: 0, endRadius: halo))
+                    hot.fill(Path(ellipseIn: CGRect(x: px - rad, y: py - rad, width: rad * 2, height: rad * 2)),
+                             with: .rgb(paints.rgb[note].mix(.white, 0.30 + 0.45 * (1.0 - frac)), min(1.0, alpha * 1.05)))
+                }
             }
         }
 
         // 4) Top scrim (the musical overlay keeps ≥ 12:1 on the lanes behind it) + venue-tinted bloom
-        let scrimSolid = min(stageH * 0.42, GlowStageHeader.height - 5 + (solo ? SoloChordTrail.shelter : 0))
-        let scrimH = min(stageH * 0.58, scrimSolid + 84)
         ctx.fill(Path(CGRect(x: 0, y: 0, width: W, height: scrimH)), with: .linearGradient(
-            Gradient(stops: [
-                .init(color: obsidian.opacity(0.98), location: 0.0),
-                .init(color: obsidian.opacity(0.95), location: Double(scrimSolid / scrimH)),
-                .init(color: obsidian.opacity(0.0), location: 1.0),
-            ]),
-            startPoint: .zero, endPoint: CGPoint(x: 0, y: scrimH)))
+            paints.scrim, startPoint: .zero, endPoint: CGPoint(x: 0, y: scrimH)))
         // A soft circular bloom from above the stage: fades to nothing well inside its own edge.
         let bloomR = max(W * 0.50, stageH * 0.9)
         let bloomC = CGPoint(x: W * 0.58, y: -bloomR * 0.42)
         light.fill(Path(ellipseIn: CGRect(x: bloomC.x - bloomR, y: bloomC.y - bloomR, width: bloomR * 2, height: bloomR * 2)), with: .radialGradient(
-            Gradient(stops: [
-                .init(color: theme.glowA.opacity(0.115), location: 0.0),
-                .init(color: theme.glowA.opacity(0.075), location: 0.42),
-                .init(color: theme.glowA.opacity(0.022), location: 0.74),
-                .init(color: theme.glowA.opacity(0.0), location: 1.0),
-            ]), center: bloomC, startRadius: 0, endRadius: bloomR))
+            paints.bloom, center: bloomC, startRadius: 0, endRadius: bloomR))
 
         // Continuous time-based key glow (attack flash → sustain → release)
         let keyStates = vis.keyState
@@ -503,10 +790,11 @@ struct RousseauCanvas: View {
         // 5) LED horizon bar: breathes with every physical SuperFlux pluck (~15 ms)
         let pulseAge = now - vis.lastHorizonPulseHost
         let pulse = (pulseAge >= 0 && pulseAge < 0.7) ? exp(-pulseAge / 0.12) * min(1.0, vis.lastHorizonPulseStrength) : 0.0
+        let accent = theme.accentRGB
         if pulse > 0.01 {
             let washH: CGFloat = 54
             light.fill(Path(CGRect(x: 0, y: stageH - washH, width: W, height: washH)), with: .linearGradient(
-                Gradient(colors: [theme.accent.opacity(0.0), theme.accent.opacity(0.26 * pulse)]),
+                Gradient(stops: [.init(color: paints.accentClear, location: 0), .init(color: accent.color(opacity: 0.26 * pulse), location: 1)]),
                 startPoint: CGPoint(x: 0, y: stageH - washH), endPoint: CGPoint(x: 0, y: stageH)))
         }
         // Light spilling up from every sounding key
@@ -515,39 +803,37 @@ struct RousseauCanvas: View {
             guard g > 0.03 else { continue }
             let c = CGPoint(x: keyX(m), y: stageH)
             let gr = whiteW * 1.9
+            let note = paints.index(m)
+            let gradient = cache.halo(note: note, rgb: paints.rgb[note], alpha: 0.42 * g)
             light.fill(Path(ellipseIn: CGRect(x: c.x - gr, y: c.y - gr, width: gr * 2, height: gr * 2)), with: .radialGradient(
-                Gradient(colors: [theme.ribbon(midi: m).color.opacity(0.42 * g), theme.ribbon(midi: m).color.opacity(0.0)]),
-                center: c, startRadius: 0, endRadius: gr))
+                gradient, center: c, startRadius: 0, endRadius: gr))
         }
         // Fallboard rail under the LED
         ctx.fill(Path(CGRect(x: 0, y: stageH, width: W, height: railH)), with: .linearGradient(
-            Gradient(colors: [Color(white: 0.085), Color(white: 0.015)]),
-            startPoint: CGPoint(x: 0, y: stageH), endPoint: CGPoint(x: 0, y: keysY)))
+            railShade, startPoint: CGPoint(x: 0, y: stageH), endPoint: CGPoint(x: 0, y: keysY)))
         // The felt line where the fallboard meets the keys: a whisper of the venue accent, not a hard stripe.
-        ctx.fill(Path(CGRect(x: 0, y: keysY - 1.0, width: W, height: 1.0)), with: .color(theme.accent.opacity(0.20)))
+        ctx.fill(Path(CGRect(x: 0, y: keysY - 1.0, width: W, height: 1.0)), with: .rgb(accent, 0.20))
         let led = CGRect(x: 0, y: stageH - ledH, width: W, height: ledH)
-        ctx.fill(Path(led), with: .color(theme.accent.opacity(0.34 + 0.66 * pulse)))
-        ctx.fill(Path(CGRect(x: 0, y: stageH - ledH, width: W, height: 1)), with: .color(Color.white.opacity(0.10 + 0.55 * pulse)))
+        ctx.fill(Path(led), with: .rgb(accent, 0.34 + 0.66 * pulse))
+        ctx.fill(Path(CGRect(x: 0, y: stageH - ledH, width: W, height: 1)), with: .white(0.10 + 0.55 * pulse))
         if pulse > 0.01 {
             light.fill(Path(CGRect(x: 0, y: stageH - ledH - 9, width: W, height: 12)), with: .linearGradient(
-                Gradient(colors: [theme.accent.opacity(0.0), theme.accent.opacity(0.50 * pulse)]),
+                Gradient(stops: [.init(color: paints.accentClear, location: 0), .init(color: accent.color(opacity: 0.50 * pulse), location: 1)]),
                 startPoint: CGPoint(x: 0, y: stageH - ledH - 9), endPoint: CGPoint(x: 0, y: stageH)))
         }
 
-        // 6) White keys, modelled as solid ivory blocks: shaded from the fallboard's shadow at the back to
-        //    a bright playing surface, a rounded front lip that turns away from the light, crisp seams and
-        //    a bevel on both long edges.
-        ctx.fill(Path(CGRect(x: 0, y: keysY, width: W, height: kbH)), with: .color(Color(white: 0.030)))
-        let ivory = Gradient(stops: [
-            .init(color: Color(red: 0.730, green: 0.722, blue: 0.700), location: 0.0),
-            .init(color: Color(red: 0.900, green: 0.894, blue: 0.872), location: 0.07),
-            .init(color: Color(red: 0.956, green: 0.951, blue: 0.931), location: 0.24),
-            .init(color: Color(red: 0.990, green: 0.986, blue: 0.970), location: 0.72),
-            .init(color: Color(red: 0.966, green: 0.960, blue: 0.940), location: 1.0),
-        ])
-        let labelSize = min(11.5, whiteW * 0.33)
-        let lipH = min(8, max(6, kbH * 0.052))
-        for (idx, m) in whites.enumerated() {
+        let keyboardRect = CGRect(x: 0, y: keysY, width: W, height: kbH)
+        let scale = ctx.environment.displayScale
+        let blackKeys = RousseauVisualizerState.blackKeys
+        func octaveLabel(_ m: Int) -> Text {
+            Text("C\(m / 12 - 1)")
+                .font(.system(size: labelSize, weight: .bold, design: .rounded))
+                .foregroundStyle(labelInk)
+        }
+        /// `live`: drawn straight into the 120 Hz canvas (a lit key), so the octave label comes from the
+        /// resolved-text cache; the static ivory bitmap draws its labels once and needs no cache.
+        func whiteKey(_ ctx: inout GraphicsContext, index idx: Int, midi m: Int, glow g: Double, live: Bool) {
+            let lipH = min(8, max(6, kbH * 0.052))
             let x = CGFloat(idx) * whiteW
             let keyRect = CGRect(x: x + 0.6, y: keysY, width: max(2, whiteW - 1.2), height: kbH - 1)
             let keyPath = roundedBottom(keyRect, 3.5)
@@ -555,81 +841,79 @@ struct RousseauCanvas: View {
             let bottom = CGPoint(x: x, y: keysY + kbH)
             ctx.fill(keyPath, with: .linearGradient(ivory, startPoint: top, endPoint: bottom))
 
-            let g = keyGlow(m)
             if g > 0.03 {
-                let rgb = theme.ribbon(midi: m)
+                let rgb = paints.rgb[paints.index(m)]
                 ctx.fill(keyPath, with: .linearGradient(
                     Gradient(stops: [
-                        .init(color: rgb.color.opacity(min(1.0, 1.12 * g)), location: 0.0),
-                        .init(color: rgb.mix(.white, 0.22).color.opacity(min(1.0, 0.84 * g)), location: 0.55),
-                        .init(color: rgb.mix(.white, 0.50).color.opacity(0.46 * g), location: 1.0),
+                        .init(color: rgb.color(opacity: min(1.0, 1.12 * g)), location: 0.0),
+                        .init(color: rgb.mix(.white, 0.22).color(opacity: min(1.0, 0.84 * g)), location: 0.55),
+                        .init(color: rgb.mix(.white, 0.50).color(opacity: 0.46 * g), location: 1.0),
                     ]), startPoint: top, endPoint: bottom))
-                ctx.fill(Path(CGRect(x: keyRect.minX, y: keysY, width: keyRect.width, height: 2)), with: .color(Color.white.opacity(0.75 * g)))
+                ctx.fill(Path(CGRect(x: keyRect.minX, y: keysY, width: keyRect.width, height: 2)), with: .white(0.75 * g))
             }
 
             // Front lip: the playing surface ends in a bright edge, then the key front falls into shade.
             let lip = CGRect(x: keyRect.minX, y: keyRect.maxY - lipH, width: keyRect.width, height: lipH)
             ctx.fill(roundedBottom(lip, 3.5), with: .linearGradient(
-                Gradient(stops: [
-                    .init(color: Color(red: 0.16, green: 0.13, blue: 0.10).opacity(0.13), location: 0.0),
-                    .init(color: Color(red: 0.16, green: 0.13, blue: 0.10).opacity(0.28), location: 0.55),
-                    .init(color: Color(red: 0.10, green: 0.08, blue: 0.07).opacity(0.52), location: 1.0),
-                ]), startPoint: CGPoint(x: x, y: lip.minY), endPoint: CGPoint(x: x, y: lip.maxY)))
-            ctx.fill(Path(CGRect(x: keyRect.minX + 1, y: lip.minY - 1, width: keyRect.width - 2, height: 1)), with: .color(Color.white.opacity(0.85)))
+                lipShade, startPoint: CGPoint(x: x, y: lip.minY), endPoint: CGPoint(x: x, y: lip.maxY)))
+            ctx.fill(Path(CGRect(x: keyRect.minX + 1, y: lip.minY - 1, width: keyRect.width - 2, height: 1)), with: .white(0.85))
             // Bevel down both long edges: lit on the left, in shade on the right.
-            ctx.fill(Path(CGRect(x: keyRect.minX, y: keysY + 2, width: 1, height: kbH - lipH - 4)), with: .color(Color.white.opacity(0.62)))
+            ctx.fill(Path(CGRect(x: keyRect.minX, y: keysY + 2, width: 1, height: kbH - lipH - 4)), with: .white(0.62))
             ctx.fill(Path(CGRect(x: keyRect.maxX - 1.2, y: keysY + 2, width: 1.2, height: kbH - 6)), with: .linearGradient(
-                Gradient(colors: [Color.black.opacity(0.20), Color.black.opacity(0.11)]),
-                startPoint: top, endPoint: bottom))
+                bevelShade, startPoint: top, endPoint: bottom))
 
             if m % 12 == 0, whiteW >= 20 {
-                ctx.draw(
-                    Text("C\(m / 12 - 1)")
-                        .font(.system(size: labelSize, weight: .bold, design: .rounded))
-                        // Dark graphite on ivory: ≈ 8:1 (the old 0.46 was barely 3.4:1).
-                        .foregroundStyle(Color(red: 0.10, green: 0.10, blue: 0.13).opacity(0.80)),
-                    at: CGPoint(x: x + whiteW / 2, y: keysY + kbH - lipH - labelSize * 0.5 - 6))
+                let at = CGPoint(x: x + whiteW / 2, y: keysY + kbH - lipH - labelSize * 0.5 - 6)
+                if live {
+                    ctx.draw(cache.labels.resolved(m, in: ctx) { octaveLabel(m) }, at: at)
+                } else {
+                    ctx.draw(octaveLabel(m), at: at)
+                }
             }
+        }
+        cache.ivoryKeys.draw(in: &ctx, size: size, bounds: keyboardRect, style: theme.style, layout: keysY, paint: { layer in
+            layer.fill(Path(keyboardRect), with: .color(bed))
+            for (idx, midi) in whites.enumerated() { whiteKey(&layer, index: idx, midi: midi, glow: 0, live: false) }
+        })
+        for (idx, midi) in whites.enumerated() {
+            let g = keyGlow(midi)
+            guard g > 0.03 else { continue }
+            // Restore the dark key bed to avoid accumulating alpha on antialiased edges.
+            let x0 = (CGFloat(idx) * whiteW * scale).rounded() / scale
+            let x1 = (CGFloat(idx + 1) * whiteW * scale).rounded() / scale
+            ctx.fill(Path(CGRect(x: x0, y: keysY, width: x1 - x0, height: kbH)), with: .color(bed))
+            whiteKey(&ctx, index: idx, midi: midi, glow: g, live: true)
         }
         // The shadow the fallboard casts on the key tops: a crisp dark line right under the rail, then a
         // soft penumbra — the keys visibly slide in under the fallboard.
         let shadowH: CGFloat = 20
         ctx.fill(Path(CGRect(x: 0, y: keysY, width: W, height: shadowH)), with: .linearGradient(
-            Gradient(stops: [
-                .init(color: Color.black.opacity(0.66), location: 0.0),
-                .init(color: Color.black.opacity(0.30), location: 0.22),
-                .init(color: Color.black.opacity(0.10), location: 0.60),
-                .init(color: Color.black.opacity(0.0), location: 1.0),
-            ]),
-            startPoint: CGPoint(x: 0, y: keysY), endPoint: CGPoint(x: 0, y: keysY + shadowH)))
-        ctx.fill(Path(CGRect(x: 0, y: keysY, width: W, height: 1.5)), with: .color(Color.black.opacity(0.55)))
+            fallboardShadow, startPoint: CGPoint(x: 0, y: keysY), endPoint: CGPoint(x: 0, y: keysY + shadowH)))
+        ctx.fill(Path(CGRect(x: 0, y: keysY, width: W, height: 1.5)), with: .black(0.55))
 
         // 7) Raised glossy black keys. A sounding key is a solid, luminous pressed key — a warm glowing
         //    top face, a crisp specular rim and light pooling on the ivory below — never a hollow outline.
-        for m in RousseauVisualizerState.blackKeys {
+        func blackKey(_ ctx: inout GraphicsContext, midi m: Int, glow g: Double) {
             let cx = keyX(m)
             let rect = CGRect(x: cx - blackW / 2, y: keysY, width: blackW, height: blackH)
             let top = CGPoint(x: cx, y: keysY)
             let bottom = CGPoint(x: cx, y: keysY + blackH)
-            let g = keyGlow(m)
             let lit = g > 0.03
             let k = min(1.0, g * 1.18)
-            let rgb = theme.ribbon(midi: m)
+            let rgb = paints.rgb[paints.index(m)]
             // Cast shadow on the ivory (a pressed key sits lower, so its shadow tightens and deepens)
             ctx.fill(roundedBottom(rect.offsetBy(dx: lit ? 1.0 : 1.8, dy: lit ? 3.4 : 2.4).insetBy(dx: -0.8, dy: 0), 3.5),
-                     with: .color(Color.black.opacity(lit ? 0.36 + 0.16 * k : 0.36)))
+                     with: .black(lit ? 0.36 + 0.16 * k : 0.36))
             if lit {
                 // Warm light spilling down onto the white keys from the glowing key front. Ivory is already
                 // near white, so this is a tint (normal blend) — additive light would only bleach it.
                 let pool = CGRect(x: cx - blackW * 1.35, y: keysY + blackH - 8, width: blackW * 2.7, height: 34)
                 ctx.fill(Path(ellipseIn: pool), with: .radialGradient(
-                    Gradient(colors: [rgb.mix(RGB(1.0, 0.62, 0.30), 0.35).color.opacity(0.40 * k), rgb.color.opacity(0.0)]),
+                    Gradient(colors: [rgb.mix(RGB(1.0, 0.62, 0.30), 0.35).color(opacity: 0.40 * k), rgb.color(opacity: 0.0)]),
                     center: CGPoint(x: cx, y: pool.midY - 4), startRadius: 0, endRadius: blackW * 1.35))
             }
             let bodyPath = roundedBottom(rect, 3)
-            ctx.fill(bodyPath, with: .linearGradient(
-                Gradient(colors: [Color(red: 0.115, green: 0.115, blue: 0.130), Color(red: 0.022, green: 0.022, blue: 0.028)]),
-                startPoint: top, endPoint: bottom))
+            ctx.fill(bodyPath, with: .linearGradient(ebonyBody, startPoint: top, endPoint: bottom))
             let lip = max(5, blackH * 0.11)
             let press: CGFloat = lit ? 1.6 * CGFloat(k) : 0
             let face = CGRect(x: rect.minX + blackW * 0.13, y: keysY, width: blackW * 0.74, height: blackH - lip + press)
@@ -637,40 +921,70 @@ struct RousseauCanvas: View {
                 // Solid glowing body: the whole key is lit from within, darker toward its sides and front lip
                 ctx.fill(bodyPath, with: .linearGradient(
                     Gradient(stops: [
-                        .init(color: rgb.mix(RGB(0.10, 0.06, 0.05), 0.30).color.opacity(k), location: 0.0),
-                        .init(color: rgb.mix(RGB(0.10, 0.06, 0.05), 0.46).color.opacity(k), location: 0.82),
-                        .init(color: rgb.mix(RGB(0.06, 0.04, 0.04), 0.66).color.opacity(k), location: 1.0),
+                        .init(color: rgb.mix(RGB(0.10, 0.06, 0.05), 0.30).color(opacity: k), location: 0.0),
+                        .init(color: rgb.mix(RGB(0.10, 0.06, 0.05), 0.46).color(opacity: k), location: 0.82),
+                        .init(color: rgb.mix(RGB(0.06, 0.04, 0.04), 0.66).color(opacity: k), location: 1.0),
                     ]), startPoint: top, endPoint: bottom))
                 // Luminous top face
                 ctx.fill(roundedBottom(face, 2), with: .linearGradient(
                     Gradient(stops: [
-                        .init(color: rgb.mix(.white, 0.20).color.opacity(k), location: 0.0),
-                        .init(color: rgb.mix(.white, 0.44).color.opacity(k), location: 0.46),
-                        .init(color: rgb.mix(.white, 0.16).color.opacity(k), location: 1.0),
+                        .init(color: rgb.mix(.white, 0.20).color(opacity: k), location: 0.0),
+                        .init(color: rgb.mix(.white, 0.44).color(opacity: k), location: 0.46),
+                        .init(color: rgb.mix(.white, 0.16).color(opacity: k), location: 1.0),
                     ]), startPoint: top, endPoint: CGPoint(x: cx, y: face.maxY)))
                 // Crisp specular rim: bright front edge of the face, a lit left edge, a hot streak
                 ctx.fill(Path(roundedRect: CGRect(x: face.minX + 0.6, y: face.maxY - 1.6, width: face.width - 1.2, height: 1.6), cornerRadius: 0.8),
-                         with: .color(Color.white.opacity(0.92 * k)))
-                ctx.fill(Path(CGRect(x: face.minX, y: keysY + 2, width: 1.1, height: face.height - 4)), with: .color(Color.white.opacity(0.62 * k)))
-                ctx.fill(Path(CGRect(x: face.maxX - 1.1, y: keysY + 2, width: 1.1, height: face.height - 4)), with: .color(Color.white.opacity(0.26 * k)))
+                         with: .white(0.92 * k))
+                ctx.fill(Path(CGRect(x: face.minX, y: keysY + 2, width: 1.1, height: face.height - 4)), with: .white(0.62 * k))
+                ctx.fill(Path(CGRect(x: face.maxX - 1.1, y: keysY + 2, width: 1.1, height: face.height - 4)), with: .white(0.26 * k))
                 ctx.fill(Path(roundedRect: CGRect(x: cx - face.width * 0.16, y: keysY + 5, width: face.width * 0.32, height: face.height * 0.54), cornerRadius: face.width * 0.16),
                          with: .linearGradient(Gradient(colors: [Color.white.opacity(0.50 * k), Color.white.opacity(0.0)]),
                                                startPoint: CGPoint(x: cx, y: keysY + 5), endPoint: CGPoint(x: cx, y: keysY + 5 + face.height * 0.54)))
-                ctx.stroke(roundedBottom(rect.insetBy(dx: 0.5, dy: 0.5), 3), with: .color(rgb.mix(.white, 0.30).color.opacity(0.80 * k)), lineWidth: 1.0)
+                ctx.stroke(roundedBottom(rect.insetBy(dx: 0.5, dy: 0.5), 3), with: .rgb(rgb.mix(.white, 0.30), 0.80 * k), lineWidth: 1.0)
                 // Bloom around the key
-                light.fill(Path(roundedRect: rect.insetBy(dx: -4.5, dy: -3), cornerRadius: 7), with: .color(rgb.color.opacity(0.20 * k)))
+                var bloom = ctx
+                bloom.blendMode = .plusLighter
+                bloom.fill(Path(roundedRect: rect.insetBy(dx: -4.5, dy: -3), cornerRadius: 7), with: .rgb(rgb, 0.20 * k))
             } else {
                 // Raised top face with a front bevel
-                ctx.fill(roundedBottom(face, 2), with: .linearGradient(
-                    Gradient(colors: [Color(red: 0.250, green: 0.250, blue: 0.275), Color(red: 0.085, green: 0.085, blue: 0.098)]),
-                    startPoint: top, endPoint: CGPoint(x: cx, y: face.maxY)))
-                ctx.fill(Path(CGRect(x: face.minX + 1, y: face.maxY - 1, width: face.width - 2, height: 1)), with: .color(Color.white.opacity(0.16)))
+                ctx.fill(roundedBottom(face, 2), with: .linearGradient(ebonyFace, startPoint: top, endPoint: CGPoint(x: cx, y: face.maxY)))
+                ctx.fill(Path(CGRect(x: face.minX + 1, y: face.maxY - 1, width: face.width - 2, height: 1)), with: .white(0.16))
                 // Gloss streak
                 ctx.fill(Path(CGRect(x: face.minX + 1.2, y: keysY + 3, width: 1.4, height: face.height * 0.62)), with: .linearGradient(
-                    Gradient(colors: [Color.white.opacity(0.26), Color.white.opacity(0.0)]),
-                    startPoint: CGPoint(x: 0, y: keysY + 3), endPoint: CGPoint(x: 0, y: keysY + 3 + face.height * 0.62)))
+                    ebonyGloss, startPoint: CGPoint(x: 0, y: keysY + 3), endPoint: CGPoint(x: 0, y: keysY + 3 + face.height * 0.62)))
             }
         }
+        // Raised keys cast onto the ivory and lit keys can spill onto their neighbours.
+        // Blit consecutive idle runs in MIDI order, interleaving only the live keys.
+        let ebonyBounds = CGRect(x: 0, y: keysY, width: W, height: blackH + 5)
+        func idleRun(from first: Int, to end: Int) {
+            guard first < end else { return }
+            var layer = ctx
+            if first > 0 || end < blackKeys.count {
+                func boundary(_ i: Int) -> CGFloat {
+                    if i == 0 { return 0 }
+                    if i == blackKeys.count { return W }
+                    let mid = (keyX(blackKeys[i - 1]) + keyX(blackKeys[i])) / 2
+                    return (mid * scale).rounded() / scale
+                }
+                let x = boundary(first)
+                layer.clip(to: Path(CGRect(x: x, y: keysY, width: boundary(end) - x, height: blackH + 5)))
+            }
+            cache.ebonyKeys.draw(in: &layer, size: size, bounds: ebonyBounds, style: theme.style, layout: keysY, paint: { image in
+                for m in blackKeys { blackKey(&image, midi: m, glow: 0) }
+            })
+        }
+        var firstIdle = 0
+        for (i, midi) in blackKeys.enumerated() {
+            let g = keyGlow(midi)
+            // At thumbnail sizes adjacent shadows overlap the cached run boundary.
+            if g > 0.03 || whiteW < 18 {
+                idleRun(from: firstIdle, to: i)
+                blackKey(&ctx, midi: midi, glow: g)
+                firstIdle = i + 1
+            }
+        }
+        idleRun(from: firstIdle, to: blackKeys.count)
     }
 }
 

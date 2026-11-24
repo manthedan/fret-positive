@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 // MARK: - Realtime Stage Signal
 //
@@ -25,8 +26,82 @@ final class StageSignal: @unchecked Sendable {
     }
 
     struct Ripple {
-        let age: Double
-        let strength: Double
+        var age: Double = 0
+        var strength: Double = 0
+    }
+
+    /// The five band-lane pulse levels (drums, bass, keys, horns, winds) stored inline, so a `Frame` is a
+    /// plain value: sampling one per rendered frame never touches the heap.
+    struct InlinePulses: ExpressibleByArrayLiteral, Equatable {
+        static let count = 5
+        private var storage: (Double, Double, Double, Double, Double) = (0, 0, 0, 0, 0)
+
+        init() {}
+
+        /// Missing elements stay 0; extras are ignored.
+        init(arrayLiteral elements: Double...) {
+            for (i, v) in elements.prefix(Self.count).enumerated() { self[i] = v }
+        }
+
+        var count: Int { Self.count }
+
+        subscript(index: Int) -> Double {
+            get {
+                switch index {
+                case 0: return storage.0
+                case 1: return storage.1
+                case 2: return storage.2
+                case 3: return storage.3
+                case 4: return storage.4
+                default: return 0
+                }
+            }
+            set {
+                switch index {
+                case 0: storage.0 = newValue
+                case 1: storage.1 = newValue
+                case 2: storage.2 = newValue
+                case 3: storage.3 = newValue
+                case 4: storage.4 = newValue
+                default: break
+                }
+            }
+        }
+
+        static func == (a: InlinePulses, b: InlinePulses) -> Bool {
+            a.storage.0 == b.storage.0 && a.storage.1 == b.storage.1 && a.storage.2 == b.storage.2
+                && a.storage.3 == b.storage.3 && a.storage.4 == b.storage.4
+        }
+    }
+
+    /// The live pick-attack ripples (at most `capacity`, the same cap the writer keeps), stored inline.
+    struct InlineRipples: RandomAccessCollection, ExpressibleByArrayLiteral {
+        static let capacity = 8
+        private var storage: (Ripple, Ripple, Ripple, Ripple, Ripple, Ripple, Ripple, Ripple) =
+            (Ripple(), Ripple(), Ripple(), Ripple(), Ripple(), Ripple(), Ripple(), Ripple())
+        private(set) var count: Int = 0
+
+        init() {}
+
+        init(arrayLiteral elements: Ripple...) {
+            for r in elements { append(r) }
+        }
+
+        var startIndex: Int { 0 }
+        var endIndex: Int { count }
+
+        subscript(index: Int) -> Ripple {
+            precondition(index >= 0 && index < count, "InlineRipples index out of range")
+            return withUnsafeBytes(of: storage) { $0.load(fromByteOffset: index * MemoryLayout<Ripple>.stride, as: Ripple.self) }
+        }
+
+        /// Appends while there is room; a ninth ripple is dropped (the writer never keeps more than eight).
+        mutating func append(_ r: Ripple) {
+            guard count < Self.capacity else { return }
+            let slot = count
+            withUnsafeMutableBytes(of: &storage) { $0.storeBytes(of: r, toByteOffset: slot * MemoryLayout<Ripple>.stride, as: Ripple.self) }
+            count += 1
+        }
     }
 
     struct Frame {
@@ -41,8 +116,8 @@ final class StageSignal: @unchecked Sendable {
         var lead: Double = 0               // 0..1 eased "you are soloing" amount
         var role: Int = 0                  // 0 space, 1 comping, 2 lead
         var pitchMidi: Int? = nil
-        var ripples: [Ripple] = []
-        var pulses: [Double] = [0, 0, 0, 0, 0]   // drums, bass, keys, horns, winds
+        var ripples = InlineRipples()
+        var pulses: InlinePulses = [0, 0, 0, 0, 0]   // drums, bass, keys, horns, winds
         var energy: Double = 0.5           // eased room brightness 0..1
         var moment: Moment = .none
         var momentAge: Double = 99
@@ -55,7 +130,9 @@ final class StageSignal: @unchecked Sendable {
     static let trackNames = ["drums", "bass", "keys", "horns", "winds"]
     private static let pulseDecay: [Double] = [0.11, 0.24, 0.48, 0.34, 0.44]
 
-    private let lock = NSLock()
+    /// Unfair lock (no priority-inversion-prone pthread mutex, no ObjC send): writers are the engine queues,
+    /// the reader is the 120 Hz render tick, and every critical section is a few arithmetic ops.
+    private let lock = OSAllocatedUnfairLock()
 
     // Clock
     private var clock: ClockKind = .idle
@@ -88,6 +165,13 @@ final class StageSignal: @unchecked Sendable {
 
     /// Design-time override (snapshot tooling / previews): when set, `frame()` returns it verbatim.
     private var previewFrame: Frame? = nil
+
+    init() {
+        // The writers cap these at 8 ripples / 16 hits per lane (trimmed after the append), so one spare slot
+        // each means the engine queues never grow a buffer while holding the lock.
+        ripples.reserveCapacity(InlineRipples.capacity + 1)
+        for i in 0..<hits.count { hits[i].reserveCapacity(17) }
+    }
 
     func setPreviewFrame(_ f: Frame?, bpm: Double? = nil) {
         lock.lock(); defer { lock.unlock() }

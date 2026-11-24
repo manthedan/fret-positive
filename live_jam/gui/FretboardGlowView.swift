@@ -66,8 +66,11 @@ final class GuitarFingeringMapper: ObservableObject {
     private var clusterBaseHand = Hand()
     private var pitchMemory: [Int: (pos: FretPosition, at: Double)] = [:]
     private var lastZone: String?
+    /// `RousseauVisualizerState.ribbonsVersion` of the ribbons last synced (nil: next `sync` does the work).
+    private var syncedVersion: UInt64?
 
     func reset() {
+        syncedVersion = nil
         voices.removeAll()
         pitchMemory.removeAll()
         lastZone = nil
@@ -110,8 +113,12 @@ final class GuitarFingeringMapper: ObservableObject {
         return out
     }
 
-    /// Call once per rendered frame (cheap: only does work when a voice appears, releases or is pruned).
-    func sync(ribbons: [RisingGuitarRibbon], now: Double) {
+    /// Call once per rendered frame. With `version` (`RousseauVisualizerState.ribbonsVersion`) a frame in
+    /// which no ribbon appeared, released or was pruned costs one integer compare; without it the ribbons
+    /// are diffed against the known voices every call.
+    func sync(ribbons: [RisingGuitarRibbon], version: UInt64? = nil, now: Double) {
+        if let version, version == syncedVersion { return }
+        syncedVersion = version
         if ribbons.isEmpty {
             if !voices.isEmpty { voices.removeAll() }
             return
@@ -406,10 +413,14 @@ struct FretboardGeometry {
         fretNorm = 1.0 - CGFloat(pow(2.0, -(Double(Self.fretCount) + 0.6) / 12.0))
     }
 
+    /// Fraction of the open string a fret wire shortens it by, `1 − 2^(−n/12)`, for wires 0...`fretCount`
+    /// (the draw path asks for a fret x a few hundred times a frame).
+    static let fretRatioLUT: [CGFloat] = (0...fretCount).map { 1.0 - CGFloat(pow(2.0, -Double($0) / 12.0)) }
+
     /// X of fret wire `n` (0 = nut). Equal-tempered taper, exactly like a real neck.
     func fretX(_ n: Int) -> CGFloat {
         if n <= 0 { return nutX }
-        let frac = 1.0 - CGFloat(pow(2.0, -Double(n) / 12.0))
+        let frac = n <= Self.fretCount ? Self.fretRatioLUT[n] : 1.0 - CGFloat(pow(2.0, -Double(n) / 12.0))
         return nutX + boardLen * frac / fretNorm
     }
 
@@ -509,9 +520,21 @@ enum FretboardPalette {
         return Color(red: min(1, c.0 + lift), green: min(1, c.1 + lift), blue: min(1, c.2 + lift)).opacity(opacity)
     }
 
+    /// `glow` / `metal` as solid shadings (no `Color` box): what the per-frame fills and strokes use.
+    static func glowShade(_ s: Int, _ opacity: Double = 1.0) -> GraphicsContext.Shading {
+        let c = glowRGB[max(0, min(5, s))]
+        return .color(.sRGB, red: c.0, green: c.1, blue: c.2, opacity: opacity)
+    }
+
+    static func metalShade(_ s: Int, _ opacity: Double = 1.0, lift: Double = 0.0) -> GraphicsContext.Shading {
+        let c = metalRGB[max(0, min(5, s))]
+        return .color(.sRGB, red: min(1, c.0 + lift), green: min(1, c.1 + lift), blue: min(1, c.2 + lift), opacity: opacity)
+    }
+
+    fileprivate static let pitchClassNames = ["C", "C♯", "D", "E♭", "E", "F", "F♯", "G", "A♭", "A", "B♭", "B"]
+
     static func pitchClassName(_ midi: Int) -> String {
-        let names = ["C", "C♯", "D", "E♭", "E", "F", "F♯", "G", "A♭", "A", "B♭", "B"]
-        return names[((midi % 12) + 12) % 12]
+        pitchClassNames[((midi % 12) + 12) % 12]
     }
 }
 
@@ -532,6 +555,180 @@ private struct SplitMix64 {
 
 // MARK: - 120 Hz Canvas (obsidian sky · rising ribbons · LED horizon · rosewood neck · vibrating strings)
 
+/// Note names for the gems, laid out once per font size instead of once per frame.
+///
+/// A plucked gem swells for a third of a second, so its label's font size changes every frame and a plain
+/// "resolve once, draw many" cache never hits. Scaling one cached glyph run is not enough either: SwiftUI
+/// centres a `Text` by its measured box, and that box is rounded up (whole points high, whole pixels wide),
+/// so the box — and with it the glyphs — jumps at sizes a scale factor knows nothing about.
+///
+/// This cache keeps runs on a grid of font sizes, each with its measured box. A label is drawn from the grid
+/// size just below it, scaled by the remainder (under half a percent at label sizes) and placed where its
+/// own box would have put it. The box at the wanted size is taken to be the box both neighbouring grid sizes
+/// agree on; where they differ the interval is halved until they do, so each rounding step is located once.
+/// (The box grows with the size except for hair-wide wobbles in the font's tracking table — about one size in
+/// five hundred — where a name can sit a quarter of a point from where SwiftUI would have centred it.)
+@MainActor
+fileprivate struct GemLabelCache {
+    private struct Entry {
+        let text: GraphicsContext.ResolvedText
+        let width: CGFloat, height: CGFloat, baseline: CGFloat
+        func sameBox(as other: Entry) -> Bool { width == other.width && height == other.height && baseline == other.baseline }
+    }
+
+    private var table: [Int: Entry] = [:]
+    private var displayScale: CGFloat = 0
+    private var colorScheme: ColorScheme?
+
+    /// Font sizes are kept in 1/8192 pt steps; the first-level grid is every 256th of them (1/32 pt).
+    private static let stepsPerPoint: CGFloat = 8192
+    private static let coarse = 256
+    private static let limit = 4096
+
+    /// A natural fills more of its gem than a two-glyph accidental.
+    private static let fontScale: [CGFloat] = FretboardPalette.pitchClassNames.map { $0.count > 1 ? 1.12 : 1.38 }
+
+    private static func text(_ pitchClass: Int, size: CGFloat) -> Text {
+        Text(FretboardPalette.pitchClassNames[pitchClass])
+            .font(.system(size: size, weight: .heavy, design: .rounded))
+            .foregroundColor(FretboardPalette.ink)
+    }
+
+    /// Call once per frame: a new display scale or appearance lays text out differently.
+    mutating func prepare(in ctx: GraphicsContext) {
+        let environment = ctx.environment
+        if environment.displayScale != displayScale || environment.colorScheme != colorScheme || table.count > Self.limit {
+            table.removeAll(keepingCapacity: true)
+            displayScale = environment.displayScale
+            colorScheme = environment.colorScheme
+        }
+    }
+
+    private mutating func entry(_ pitchClass: Int, _ step: Int, in ctx: GraphicsContext) -> Entry {
+        let key = pitchClass << 32 | step
+        if let hit = table[key] { return hit }
+        let text = ctx.resolve(Self.text(pitchClass, size: CGFloat(step) / Self.stepsPerPoint))
+        let room = CGSize(width: 4096, height: 4096)
+        let box = text.measure(in: room)
+        let made = Entry(text: text, width: box.width, height: box.height, baseline: text.firstBaseline(in: room))
+        table[key] = made
+        return made
+    }
+
+    /// Draws the note's name centred on `point` for a gem of radius `radius`, exactly where
+    /// `ctx.draw(Text(…).font(.system(size: …)), at: point, anchor: .center)` would put it.
+    mutating func draw(midi: Int, gemRadius radius: CGFloat, at point: CGPoint, in ctx: inout GraphicsContext) {
+        let pc = ((midi % 12) + 12) % 12
+        let size = radius * Self.fontScale[pc]
+        guard size >= 1, size <= 256 else {
+            ctx.draw(Self.text(pc, size: size), at: point, anchor: .center)
+            return
+        }
+        let exact = size * Self.stepsPerPoint
+        var lo = Int(exact) / Self.coarse * Self.coarse
+        var width = Self.coarse
+        var below = entry(pc, lo, in: ctx), above = entry(pc, lo + width, in: ctx)
+        while !below.sameBox(as: above) {
+            guard width > 1 else {
+                // Within 1/8192 pt of a rounding step: let SwiftUI lay this one out.
+                ctx.draw(Self.text(pc, size: size), at: point, anchor: .center)
+                return
+            }
+            width /= 2
+            let middle = entry(pc, lo + width, in: ctx)
+            if exact >= CGFloat(lo + width) { lo += width; below = middle } else { above = middle }
+        }
+        let k = exact / CGFloat(lo)
+        let base = ctx.transform
+        ctx.translateBy(x: point.x, y: point.y)
+        ctx.scaleBy(x: k, y: k)
+        // The box SwiftUI would centre on `point` is below's box (unscaled); the glyphs sit at its leading
+        // edge, `baseline` under its top.
+        ctx.draw(below.text, at: CGPoint(x: -below.width / (2 * k), y: (below.baseline - below.height / 2) / k - below.baseline),
+                 anchor: .topLeading)
+        ctx.transform = base
+    }
+}
+
+/// Everything the Fretboard lens keeps between frames: its static bitmap layers, the layout's precomputed
+/// paths and gradients, the resolved note-name labels, and the glow-colour memo. View-owned
+/// (`@StateObject`), so switching lens or closing the window frees it.
+@MainActor
+final class FretboardSceneCache: ObservableObject {
+    fileprivate let backdrop: StageBitmap
+    fileprivate let instrument: StageBitmap
+    fileprivate let litInstrument: StageBitmap
+    /// The strings' soft shadows on the wood: six fixed lines behind a blur, rasterised once instead of
+    /// re-blurred every frame. Its own layer (not part of `instrument`) because the hand window and the
+    /// lit fret cells shine onto the board underneath it.
+    fileprivate let stringShadows: StageBitmap
+    /// The six resting nut labels (E A D G B e) with their discs.
+    fileprivate let nutLabels: StageBitmap
+    fileprivate var paints: FretboardScene.Paints?
+    fileprivate var labels = StageLabelCache()
+    fileprivate var gemLabels = GemLabelCache()
+    fileprivate var stringVoices: [FretboardScene.StringVoice?] = []
+    /// Number of voices sharing each (strum, fret) pair.
+    fileprivate var mates: [Int: Int] = [:]
+    fileprivate var ribbonShapes: [FretboardScene.RibbonShape] = []
+
+    // Gradient stops are rewritten in place. `Gradient(stops: [a, b])` allocates its array every time, and
+    // a frame builds ~70 short gradients that differ only in opacity; a gradient made from these arrays is
+    // consumed by its fill before the next one is written, so the storage is never copied.
+    private var stops2 = [Gradient.Stop](repeating: .init(color: .clear, location: 0), count: 2)
+    private var stops3 = [Gradient.Stop](repeating: .init(color: .clear, location: 0), count: 3)
+    private var stops4 = [Gradient.Stop](repeating: .init(color: .clear, location: 0), count: 4)
+
+    fileprivate func gradient(_ a: Color, _ b: Color) -> Gradient {
+        stops2[0] = .init(color: a, location: 0)
+        stops2[1] = .init(color: b, location: 1)
+        return Gradient(stops: stops2)
+    }
+
+    fileprivate func gradient(_ a: Color, _ b: Color, at middle: Double, _ c: Color) -> Gradient {
+        stops3[0] = .init(color: a, location: 0)
+        stops3[1] = .init(color: b, location: middle)
+        stops3[2] = .init(color: c, location: 1)
+        return Gradient(stops: stops3)
+    }
+
+    fileprivate func gradient(_ a: Color, _ b: Color, at first: Double, _ c: Color, at second: Double, _ d: Color) -> Gradient {
+        stops4[0] = .init(color: a, location: 0)
+        stops4[1] = .init(color: b, location: first)
+        stops4[2] = .init(color: c, location: second)
+        stops4[3] = .init(color: d, location: 1)
+        return Gradient(stops: stops4)
+    }
+
+    /// A string's glow colour at one opacity, for gradient stops (a stop needs a `Color`, one heap
+    /// allocation each, and a frame builds ~70 of them). Memoised per (string, 1/1020 opacity step):
+    /// at most 7 × 1021 entries, filled as the opacities occur.
+    private var glowMemo: [[Color?]] = Array(repeating: [], count: 7)
+    private static let glowSteps = 1020
+    /// Pseudo-string for `glow`: plain white (a ribbon's white-hot core).
+    fileprivate static let white = 6
+
+    fileprivate func glow(_ string: Int, _ opacity: Double) -> Color {
+        let s = max(0, min(Self.white, string))
+        let step = min(Self.glowSteps, max(0, Int((opacity * Double(Self.glowSteps)).rounded())))
+        if glowMemo[s].isEmpty { glowMemo[s] = Array(repeating: nil, count: Self.glowSteps + 1) }
+        if let hit = glowMemo[s][step] { return hit }
+        let c = s == Self.white ? (1.0, 1.0, 1.0) : FretboardPalette.glowRGB[s]
+        let made = Color(.sRGB, red: c.0, green: c.1, blue: c.2, opacity: Double(step) / Double(Self.glowSteps))
+        glowMemo[s][step] = made
+        return made
+    }
+
+    /// `colorSpace: nil` (the app) stores the bitmaps in the display's own colour space.
+    init(colorSpace: CGColorSpace? = nil) {
+        backdrop = StageBitmap(colorSpace: colorSpace)
+        instrument = StageBitmap(colorSpace: colorSpace)
+        litInstrument = StageBitmap(colorSpace: colorSpace)
+        stringShadows = StageBitmap(colorSpace: colorSpace)
+        nutLabels = StageBitmap(colorSpace: colorSpace)
+    }
+}
+
 struct FretboardCanvas: View {
     let vis: RousseauVisualizerState
     let mapper: GuitarFingeringMapper
@@ -543,13 +740,15 @@ struct FretboardCanvas: View {
     /// Solo Glow proportions (see `FretboardGeometry.init`).
     var solo: Bool = false
 
+    @StateObject private var cache = FretboardSceneCache()
+
     var body: some View {
         TimelineView(.animation(minimumInterval: 1.0 / 120.0, paused: vis.previewHostTime != nil)) { timeline in
             Canvas { ctx, size in
                 let _ = timeline.date
                 guard size.width > 40, size.height > 80 else { return }
                 let now = vis.hostTime
-                mapper.sync(ribbons: vis.ribbons, now: now)
+                mapper.sync(ribbons: vis.ribbons, version: vis.ribbonsVersion, now: now)
                 var scene = FretboardScene(
                     geo: FretboardGeometry(size: size, solo: solo),
                     now: now,
@@ -560,7 +759,8 @@ struct FretboardCanvas: View {
                     pulseStrength: vis.lastHorizonPulseStrength,
                     theme: theme,
                     ghost: ghost,
-                    capo: capo
+                    capo: capo,
+                    cache: cache
                 )
                 scene.draw(&ctx)
             }
@@ -586,7 +786,7 @@ struct FretboardGlowView: View {
                 // The header re-reads this when the voicing changes; syncing first means it can never
                 // name a zone for a shape the canvas has not fingered yet.
                 let now = vis.hostTime
-                mapper.sync(ribbons: vis.ribbons, now: now)
+                mapper.sync(ribbons: vis.ribbons, version: vis.ribbonsVersion, now: now)
                 return mapper.neckZone(at: now)
             })
             SoloChordTrail(vm: vm, vis: vis)
@@ -605,6 +805,7 @@ struct FretboardGlowView: View {
 
 // MARK: - Scene renderer
 
+@MainActor
 struct FretboardScene {
     let geo: FretboardGeometry
     let now: Double
@@ -616,9 +817,10 @@ struct FretboardScene {
     let theme: StageTheme
     let ghost: GuitarShape?
     let capo: Int
+    let cache: FretboardSceneCache
 
     /// One sounding note per string, resolved for this frame.
-    private struct StringVoice {
+    fileprivate struct StringVoice {
         let pos: FretPosition
         let midi: Int
         let age: Double          // seconds since the pluck
@@ -628,9 +830,6 @@ struct FretboardScene {
         let column: CGFloat      // x of the emitter this note's ribbon rises from
     }
 
-    private var stringVoices: [StringVoice?] = Array(repeating: nil, count: 6)
-    /// How many voices share a (strum, fret) pair: two or more on one fret take the wider cluster columns.
-    private var mates: [Int: Int] = [:]
     private var energy: Double = 0
     private var energyX: CGFloat = 0
 
@@ -638,7 +837,7 @@ struct FretboardScene {
         geo: FretboardGeometry, now: Double, ribbons: [RisingGuitarRibbon],
         voices: [UInt64: GuitarFingeringMapper.Voice], hand: GuitarFingeringMapper.Hand,
         pulseHost: Double, pulseStrength: Double, theme: StageTheme,
-        ghost: GuitarShape? = nil, capo: Int = 0
+        ghost: GuitarShape? = nil, capo: Int = 0, cache: FretboardSceneCache
     ) {
         self.geo = geo
         self.now = now
@@ -650,12 +849,12 @@ struct FretboardScene {
         self.theme = theme
         self.ghost = ghost
         self.capo = max(0, min(FretboardGeometry.fretCount - 5, capo))
-        resolveStrings()
+        self.cache = cache
     }
 
     /// True when this voice was struck together with others on the same fret (a barre, an open strum).
     private func isClustered(_ v: GuitarFingeringMapper.Voice) -> Bool {
-        (mates[v.cluster &* 32 &+ v.fret] ?? 1) >= (v.fret == 0 ? 3 : 2)
+        (cache.mates[v.cluster &* 32 &+ v.fret] ?? 1) >= (v.fret == 0 ? 3 : 2)
     }
 
     /// The one x a note owns from the horizon to the header: emitter, sparks and ribbon all share it.
@@ -667,7 +866,11 @@ struct FretboardScene {
     private mutating func resolveStrings() {
         var weightSum = 0.0
         var xSum = 0.0
-        for v in voices.values { mates[v.cluster &* 32 &+ v.fret, default: 0] += 1 }
+        cache.stringVoices.removeAll(keepingCapacity: true)
+        for _ in 0..<6 { cache.stringVoices.append(nil) }
+        cache.mates.removeAll(keepingCapacity: true)
+        cache.mates.reserveCapacity(voices.count)
+        for v in voices.values { cache.mates[v.cluster &* 32 &+ v.fret, default: 0] += 1 }
         for r in ribbons {
             guard let v = voices[r.voiceID], v.ownsString, r.onsetHostSec <= now else { continue }
             let age = now - r.onsetHostSec
@@ -680,16 +883,16 @@ struct FretboardScene {
             let pos = FretPosition(string: v.string, fret: v.fret)
             let candidate = StringVoice(pos: pos, midi: v.midi, age: age, velocity: r.velocity, gate: gate, voiceID: r.voiceID,
                                         column: columnX(v))
-            if let cur = stringVoices[v.string] {
+            if let cur = cache.stringVoices[v.string] {
                 // The newest pluck owns the string; a still-audible older one only wins if the new one is gated off.
                 if candidate.gate * (candidate.age < cur.age ? 2.0 : 1.0) > cur.gate * (cur.age < candidate.age ? 2.0 : 1.0) {
-                    stringVoices[v.string] = candidate
+                    cache.stringVoices[v.string] = candidate
                 }
             } else {
-                stringVoices[v.string] = candidate
+                cache.stringVoices[v.string] = candidate
             }
         }
-        for sv in stringVoices {
+        for sv in cache.stringVoices {
             guard let sv = sv else { continue }
             let w = sv.gate * sv.velocity * (0.35 + 0.65 * exp(-sv.age / 0.8))
             weightSum += w
@@ -704,24 +907,198 @@ struct FretboardScene {
         return (age >= 0 && age < 0.26) ? exp(-age / 0.065) * pulseStrength : 0.0
     }
 
+    // MARK: Per-layout paints
+
+    /// Paths and gradients that depend only on the layout and the venue, rebuilt when either changes
+    /// (a window resize, a new venue) instead of 120 times a second.
+    fileprivate struct Paints {
+        let size: CGSize
+        let railY: CGFloat
+        let headerY: CGFloat
+        let style: JamStyle
+        /// Faint fret columns rising out of the board: the nut, the octave, and the sixteen others in one path.
+        let guideNut: Path
+        let guideOctave: Path
+        let guides: Path
+        let ribbonMask: Gradient
+        let scrim: Gradient
+        let bloom: Gradient
+        /// Headstock stub and saddle → bridge-pin tail of each string (they never move).
+        let stubs: [Path]
+        let tails: [Path]
+        /// Wrap-wire glint pattern of the wound strings.
+        let winding: [CGFloat]
+
+        init(geo: FretboardGeometry, theme: StageTheme) {
+            size = geo.size
+            railY = geo.railY
+            headerY = geo.headerY
+            style = theme.style
+            let u = geo.u
+
+            func column(_ n: Int, into p: inout Path) {
+                let x = geo.fretX(n).rounded() + 0.5
+                p.move(to: CGPoint(x: x, y: geo.railY))
+                p.addLine(to: CGPoint(x: x, y: geo.headerY))
+            }
+            var nut = Path(), octave = Path(), others = Path()
+            for n in 0...FretboardGeometry.fretCount {
+                if n == 0 { column(n, into: &nut) } else if n == 12 { column(n, into: &octave) } else { column(n, into: &others) }
+            }
+            guideNut = nut
+            guideOctave = octave
+            guides = others
+
+            let sky = geo.railY - geo.headerY
+            let fadeLen = min(110 * u, sky * 0.40)
+            let clear = Double(geo.headerY / geo.railY)
+            let solid = Double((geo.headerY + fadeLen) / geo.railY)
+            ribbonMask = Gradient(stops: [
+                .init(color: Color.white.opacity(0.0), location: 0.0),
+                .init(color: Color.white.opacity(0.0), location: clear),
+                .init(color: Color.white.opacity(0.30), location: clear + (solid - clear) * 0.42),
+                .init(color: Color.white.opacity(1.0), location: solid),
+                .init(color: Color.white, location: 1.0)
+            ])
+            let solidH = geo.headerY * 0.94
+            let scrimH = geo.headerY + sky * 0.34
+            let obsidian = FretboardPalette.obsidian
+            scrim = Gradient(stops: [
+                .init(color: obsidian.opacity(0.98), location: 0.0),
+                .init(color: obsidian.opacity(0.95), location: Double(solidH / scrimH)),
+                .init(color: obsidian.opacity(0.0), location: 1.0)
+            ])
+            bloom = Gradient(stops: [
+                .init(color: theme.glowA.opacity(0.115), location: 0.0),
+                .init(color: theme.glowA.opacity(0.075), location: 0.42),
+                .init(color: theme.glowA.opacity(0.022), location: 0.74),
+                .init(color: theme.glowA.opacity(0.0), location: 1.0)
+            ])
+
+            let leftX = geo.nutX - 52 * u
+            let sx = geo.saddleX
+            let pinX = sx + 17 * u
+            stubs = (0..<6).map { s in
+                var p = Path()
+                p.move(to: CGPoint(x: leftX, y: geo.stringY(s, atX: leftX)))
+                p.addLine(to: CGPoint(x: geo.nutX, y: geo.stringY(s, atX: geo.nutX)))
+                return p
+            }
+            tails = (0..<6).map { s in
+                var p = Path()
+                p.move(to: CGPoint(x: sx, y: geo.stringY(s, atX: sx)))
+                p.addLine(to: CGPoint(x: pinX, y: geo.stringY(s, atX: sx)))
+                return p
+            }
+            winding = [1.0 * u, 1.5 * u]
+        }
+    }
+
+    private func currentPaints() -> Paints {
+        if let p = cache.paints, p.size == geo.size, p.railY == geo.railY, p.headerY == geo.headerY, p.style == theme.style { return p }
+        let made = Paints(geo: geo, theme: theme)
+        cache.paints = made
+        return made
+    }
+
+    // Venue-independent gradients, built once.
+    private static let guideFade: [Gradient] = [0.10, 0.085, 0.045].map { Gradient(colors: [Color.white.opacity($0), Color.white.opacity(0)]) }
+    private static let stubFade: [Gradient] = (0..<6).map { Gradient(colors: [FretboardPalette.metal($0, 0.0), FretboardPalette.metal($0, 0.85)]) }
+    /// A gem's face: white-hot centre, string-coloured rim.
+    private static let gemFace: [Gradient] = (0..<6).map {
+        Gradient(stops: [
+            .init(color: Color.white, location: 0.0),
+            .init(color: FretboardPalette.glow($0).opacity(1.0), location: 0.62),
+            .init(color: FretboardPalette.glow($0).opacity(1.0), location: 1.0)
+        ])
+    }
+    private static let clearWhite = Color.white.opacity(0)
+
+    /// A two-stop fade of one string's glow colour (opacities from the cache's colour memo).
+    private func glowFade(_ s: Int, _ from: Double, _ to: Double) -> Gradient {
+        cache.gradient(cache.glow(s, from), cache.glow(s, to))
+    }
+
     // MARK: Draw order
 
     mutating func draw(_ ctx: inout GraphicsContext) {
-        drawAtmosphere(&ctx)
-        drawStageGuides(&ctx)
-        drawHandSpill(&ctx)
-        drawRibbons(&ctx)
-        drawRisingSparks(&ctx)
-        drawHeaderScrim(&ctx)
-        drawBody(&ctx)
-        drawBoard(&ctx)
-        drawHandWindow(&ctx)
-        drawLitCells(&ctx)
-        drawStrings(&ctx)
+        resolveStrings()
+        let paints = currentPaints()
+        cache.labels.prepare(size: geo.size, layout: geo.railY, style: theme.style, in: ctx)
+        cache.gemLabels.prepare(in: ctx)
+        // One additive context for every light in the frame (each context copy is a heap allocation, and
+        // the old per-shape copies added up to dozens a frame). It shares the canvas with `ctx`, so the
+        // draw order below is exactly the order things land.
+        var add = ctx
+        add.blendMode = .plusLighter
+
+        cache.backdrop.draw(in: &ctx, size: geo.size, bounds: CGRect(origin: .zero, size: geo.size),
+                            style: theme.style, layout: geo.railY, paint: drawAtmosphere)
+        drawAmbientLight(&add)
+        drawStageGuides(&ctx, paints)
+        drawHandSpill(&add)
+        drawRibbons(&ctx, paints)
+        drawRisingSparks(&add)
+        drawHeaderScrim(&ctx, &add, paints)
+        drawInstrument(&ctx)
+        drawHandWindow(&add)
+        drawLitCells(&add)
+        drawStrings(&ctx, &add, paints)
         drawCapo(&ctx)
         drawGhostChord(&ctx)
-        drawGems(&ctx)
-        drawHorizon(&ctx)
+        drawGems(&ctx, &add)
+        drawHorizon(&add)
+    }
+
+    // The same guitar has two static finishes for its markers. Select pixel-aligned
+    // patches from the highlighted image so a new fingering never re-rasterizes wood or type.
+    private func drawInstrument(_ ctx: inout GraphicsContext) {
+        let top = max(0, geo.railY - 32 * geo.u)
+        let bounds = CGRect(x: 0, y: top, width: geo.size.width, height: geo.size.height - top)
+        let scale = ctx.environment.displayScale
+        func patch(_ x: CGFloat, _ y: CGFloat, radius: CGFloat) -> CGRect {
+            let r = CGRect(x: x - radius, y: y - radius, width: radius * 2, height: radius * 2)
+            return r.applying(CGAffineTransform(scaleX: scale, y: scale)).integral
+                .applying(CGAffineTransform(scaleX: 1 / scale, y: 1 / scale))
+        }
+        var highlights = Path()
+        // Each patch goes in once: a barre puts up to six voices on one fret, and six copies of the same
+        // rectangle only make the clip path longer. Bit f = fret f's number; bits 32+ = its inlay dots.
+        var seen: UInt64 = 0
+        func add(_ bit: Int, _ rect: @autoclosure () -> CGRect) {
+            let mask: UInt64 = 1 << UInt64(bit)
+            guard seen & mask == 0 else { return }
+            seen |= mask
+            highlights.addRect(rect())
+        }
+        for voice in cache.stringVoices {
+            guard let v = voice, v.gate > 0.3, FretboardGeometry.inlayFrets.contains(v.pos.fret) else { continue }
+            let f = v.pos.fret, string = v.pos.string
+            let x = geo.slotCenter(f)
+            add(f, patch(x, geo.numbersY, radius: max(13, 14 * geo.u)))
+            if f == 12 {
+                if (1...4).contains(string) {
+                    let dy = geo.spacing(atX: x) * (string >= 3 ? -1 : 1)
+                    add(string >= 3 ? 62 : 63, patch(x, geo.centerY + dy, radius: 9 * geo.u))
+                }
+            } else if string == 2 || string == 3 {
+                add(32 + f, patch(x, geo.centerY, radius: 9 * geo.u))
+            }
+        }
+        var normal = ctx
+        if !highlights.isEmpty { normal.clip(to: highlights, options: .inverse) }
+        cache.instrument.draw(in: &normal, size: geo.size, bounds: bounds, style: theme.style, layout: geo.railY, paint: { layer in
+            drawBody(&layer)
+            drawBoard(&layer, highlighted: false)
+        })
+        if !highlights.isEmpty {
+            var lit = ctx
+            lit.clip(to: highlights)
+            cache.litInstrument.draw(in: &lit, size: geo.size, bounds: bounds, style: theme.style, layout: geo.railY, paint: { layer in
+                drawBody(&layer)
+                drawBoard(&layer, highlighted: true)
+            })
+        }
     }
 
     // MARK: Venue light
@@ -753,38 +1130,31 @@ struct FretboardScene {
             ]),
             startPoint: .zero, endPoint: CGPoint(x: 0, y: geo.size.height)
         ))
+    }
+
+    private func drawAmbientLight(_ add: inout GraphicsContext) {
+        let full = CGRect(origin: .zero, size: geo.size)
         // Warm ambient bloom breathing with pluck energy + the onset pulse.
         let p = pulse
         let amount = 0.045 + 0.15 * energy + 0.14 * p
         let center = CGPoint(x: energyX * 0.55 + geo.size.width * 0.225, y: geo.railY)
         let radius = geo.size.width * (0.42 + 0.10 * energy)
-        var bloom = ctx
-        bloom.blendMode = .plusLighter
         let warm = ember
-        bloom.fill(Path(full), with: .radialGradient(
-            Gradient(stops: [
-                .init(color: warm.color.opacity(amount), location: 0.0),
-                .init(color: warm.mix(RGB(1.0, 0.46, 0.20), 0.5).color.opacity(amount * 0.42), location: 0.34),
-                .init(color: warm.mix(RGB(0.9, 0.40, 0.20), 0.6).color.opacity(0.0), location: 1.0)
-            ]),
+        add.fill(Path(full), with: .radialGradient(
+            cache.gradient(warm.color(opacity: amount),
+                           warm.mix(RGB(1.0, 0.46, 0.20), 0.5).color(opacity: amount * 0.42), at: 0.34,
+                           warm.mix(RGB(0.9, 0.40, 0.20), 0.6).color(opacity: 0.0)),
             center: center, startRadius: 0, endRadius: radius
         ))
     }
 
-    private func drawStageGuides(_ ctx: inout GraphicsContext) {
-        // Faint fret columns rising out of the board so ribbons read as "which fret" at a glance.
-        let top = geo.headerY
-        for n in 0...FretboardGeometry.fretCount {
-            let x = geo.fretX(n).rounded() + 0.5
-            var p = Path()
-            p.move(to: CGPoint(x: x, y: geo.railY))
-            p.addLine(to: CGPoint(x: x, y: top))
-            let a = n == 0 ? 0.10 : (n == 12 ? 0.085 : 0.045)
-            ctx.stroke(p, with: .linearGradient(
-                Gradient(colors: [Color.white.opacity(a), Color.white.opacity(0)]),
-                startPoint: CGPoint(x: x, y: geo.railY), endPoint: CGPoint(x: x, y: top)
-            ), lineWidth: 1)
-        }
+    private func drawStageGuides(_ ctx: inout GraphicsContext, _ paints: Paints) {
+        // Faint fret columns rising out of the board so ribbons read as "which fret" at a glance. The fade is
+        // purely vertical, so the sixteen ordinary columns share one path and one stroke.
+        let from = CGPoint(x: 0, y: geo.railY), to = CGPoint(x: 0, y: geo.headerY)
+        ctx.stroke(paints.guideNut, with: .linearGradient(Self.guideFade[0], startPoint: from, endPoint: to), lineWidth: 1)
+        ctx.stroke(paints.guides, with: .linearGradient(Self.guideFade[2], startPoint: from, endPoint: to), lineWidth: 1)
+        ctx.stroke(paints.guideOctave, with: .linearGradient(Self.guideFade[1], startPoint: from, endPoint: to), lineWidth: 1)
     }
 
     // MARK: 2 · Hand-position window
@@ -799,7 +1169,7 @@ struct FretboardScene {
     private var handPresence: Double {
         let idle = now - hand.lastFrettedAt
         if idle < 0 { return 0 }
-        let fretted = stringVoices.contains { ($0?.pos.fret ?? 0) > 0 && ($0?.gate ?? 0) > 0.5 }
+        let fretted = cache.stringVoices.contains { ($0?.pos.fret ?? 0) > 0 && ($0?.gate ?? 0) > 0.5 }
         return fretted ? 1.0 : max(0.0, 1.0 - idle / 2.4)
     }
 
@@ -815,21 +1185,19 @@ struct FretboardScene {
         return (wireX(fractional: lo - 1), wireX(fractional: min(CGFloat(FretboardGeometry.fretCount), lo + 3)))
     }
 
-    private func drawHandSpill(_ ctx: inout GraphicsContext) {
+    private func drawHandSpill(_ add: inout GraphicsContext) {
         let a = handPresence
         guard a > 0.02 else { return }
         let (x0, x1) = handXRange
         let h = min(geo.railY * 0.62, geo.railY - geo.headerY)
         let rect = CGRect(x: x0, y: geo.railY - h, width: x1 - x0, height: h)
-        var c = ctx
-        c.blendMode = .plusLighter
-        c.fill(Path(rect), with: .linearGradient(
-            Gradient(colors: [Color(red: 1.0, green: 0.80, blue: 0.52).opacity(0.075 * a), Color.white.opacity(0)]),
+        add.fill(Path(rect), with: .linearGradient(
+            cache.gradient(Color(.sRGB, red: 1.0, green: 0.80, blue: 0.52, opacity: 0.075 * a), Self.clearWhite),
             startPoint: CGPoint(x: 0, y: geo.railY), endPoint: CGPoint(x: 0, y: geo.railY - h)
         ))
     }
 
-    private func drawHandWindow(_ ctx: inout GraphicsContext) {
+    private func drawHandWindow(_ add: inout GraphicsContext) {
         let a = handPresence
         guard a > 0.02 else { return }
         let (x0, x1) = handXRange
@@ -840,22 +1208,18 @@ struct FretboardScene {
         path.addLine(to: CGPoint(x: x1, y: geo.boardBottom(atX: x1)))
         path.addLine(to: CGPoint(x: x0, y: geo.boardBottom(atX: x0)))
         path.closeSubpath()
-        var c = ctx
-        c.blendMode = .plusLighter
-        c.fill(path, with: .linearGradient(
-            Gradient(colors: [
-                Color(red: 1.0, green: 0.84, blue: 0.58).opacity(0.15 * a),
-                Color(red: 1.0, green: 0.78, blue: 0.50).opacity(0.06 * a),
-                Color(red: 1.0, green: 0.84, blue: 0.58).opacity(0.12 * a)
-            ]),
+        add.fill(path, with: .linearGradient(
+            cache.gradient(Color(.sRGB, red: 1.0, green: 0.84, blue: 0.58, opacity: 0.15 * a),
+                           Color(.sRGB, red: 1.0, green: 0.78, blue: 0.50, opacity: 0.06 * a), at: 0.5,
+                           Color(.sRGB, red: 1.0, green: 0.84, blue: 0.58, opacity: 0.12 * a)),
             startPoint: CGPoint(x: 0, y: geo.boardTop(atX: x1)), endPoint: CGPoint(x: 0, y: geo.boardBottom(atX: x1))
         ))
-        for x in [x0, x1] {
-            var side = Path()
-            side.move(to: CGPoint(x: x, y: geo.boardTop(atX: x)))
-            side.addLine(to: CGPoint(x: x, y: geo.boardBottom(atX: x)))
-            c.stroke(side, with: .color(Color(red: 1.0, green: 0.86, blue: 0.60).opacity(0.10 * a)), lineWidth: 7 * u)
-        }
+        var sides = Path()
+        sides.move(to: CGPoint(x: x0, y: geo.boardTop(atX: x0)))
+        sides.addLine(to: CGPoint(x: x0, y: geo.boardBottom(atX: x0)))
+        sides.move(to: CGPoint(x: x1, y: geo.boardTop(atX: x1)))
+        sides.addLine(to: CGPoint(x: x1, y: geo.boardBottom(atX: x1)))
+        add.stroke(sides, with: .color(.sRGB, red: 1.0, green: 0.86, blue: 0.60, opacity: 0.10 * a), lineWidth: 7 * u)
         // Bracket under the board: the four frets under the fingers.
         let by = geo.boardBottom(atX: x1) + 7 * u
         var bracket = Path()
@@ -863,10 +1227,10 @@ struct FretboardScene {
         bracket.addLine(to: CGPoint(x: x0 + 2 * u, y: by))
         bracket.addLine(to: CGPoint(x: x1 - 2 * u, y: by))
         bracket.addLine(to: CGPoint(x: x1 - 2 * u, y: by - 4 * u))
-        c.stroke(bracket, with: .color(lamp.color.opacity(0.20 * a)),
-                 style: StrokeStyle(lineWidth: 5 * u, lineCap: .round, lineJoin: .round))
-        c.stroke(bracket, with: .color(lamp.mix(.white, 0.25).color.opacity(0.85 * a)),
-                 style: StrokeStyle(lineWidth: 1.6 * u, lineCap: .round, lineJoin: .round))
+        add.stroke(bracket, with: .rgb(lamp, 0.20 * a),
+                   style: StrokeStyle(lineWidth: 5 * u, lineCap: .round, lineJoin: .round))
+        add.stroke(bracket, with: .rgb(lamp.mix(.white, 0.25), 0.85 * a),
+                   style: StrokeStyle(lineWidth: 1.6 * u, lineCap: .round, lineJoin: .round))
     }
 
     // MARK: 3 · Rising ribbons
@@ -874,7 +1238,7 @@ struct FretboardScene {
     /// A ribbon takes ~1.5 s to climb from the horizon to the header, whatever the stage height.
     private var riseSpeed: Double { Double(geo.railY - geo.headerY) / 1.5 }
 
-    private struct RibbonShape {
+    fileprivate struct RibbonShape {
         let string: Int
         /// The emitter column: the ribbon is born here on the horizon and rises straight up it.
         let x: CGFloat
@@ -889,11 +1253,11 @@ struct FretboardScene {
         let tailDecay: Double
     }
 
-    private func ribbonShapes() -> [RibbonShape] {
+    private func prepareRibbonShapes() {
         let railY = geo.railY
         let speed = riseSpeed
-        var out: [RibbonShape] = []
-        out.reserveCapacity(ribbons.count)
+        cache.ribbonShapes.removeAll(keepingCapacity: true)
+        cache.ribbonShapes.reserveCapacity(ribbons.count)
         for r in ribbons {
             guard let v = voices[r.voiceID] else { continue }
             let ageStart = now - r.onsetHostSec
@@ -906,7 +1270,7 @@ struct FretboardScene {
             let w0 = geo.ribbonWidth(v.fret) * CGFloat(0.80 + 0.20 * r.velocity) * (clustered ? 0.82 : 1.0)
             let duration = max(0.001, ageStart - ageEnd)
             let tailDecay = 0.50 + 0.50 * exp(-duration / 1.1)      // a plucked note thins as it rings
-            out.append(RibbonShape(
+            cache.ribbonShapes.append(RibbonShape(
                 string: v.string,
                 x: columnX(v),
                 clustered: clustered,
@@ -918,33 +1282,20 @@ struct FretboardScene {
                 tailDecay: tailDecay
             ))
         }
-        return out
     }
 
-    private func drawRibbons(_ ctx: inout GraphicsContext) {
+    private func drawRibbons(_ ctx: inout GraphicsContext, _ paints: Paints) {
         let railY = geo.railY
         let u = geo.u
-        let shapes = ribbonShapes()
+        prepareRibbonShapes()
+        let shapes = cache.ribbonShapes
         if shapes.isEmpty { return }
         let stage = CGRect(x: 0, y: 0, width: geo.size.width, height: railY)
         ctx.drawLayer { layer in
             // Ribbons dissolve to nothing by the bottom of the header strip (the `HEARD …` pill included in
             // Solo Glow) — the same alpha mask the piano lens wears, so nothing ever rises behind the type.
-            let sky = railY - geo.headerY
-            let fadeLen = min(110 * u, sky * 0.40)
-            let clear = Double(geo.headerY / railY)
-            let solid = Double((geo.headerY + fadeLen) / railY)
             layer.clipToLayer { mask in
-                mask.fill(Path(stage), with: .linearGradient(
-                    Gradient(stops: [
-                        .init(color: Color.white.opacity(0.0), location: 0.0),
-                        .init(color: Color.white.opacity(0.0), location: clear),
-                        .init(color: Color.white.opacity(0.30), location: clear + (solid - clear) * 0.42),
-                        .init(color: Color.white.opacity(1.0), location: solid),
-                        .init(color: Color.white, location: 1.0)
-                    ]),
-                    startPoint: .zero, endPoint: CGPoint(x: 0, y: railY)
-                ))
+                mask.fill(Path(stage), with: .linearGradient(paints.ribbonMask, startPoint: .zero, endPoint: CGPoint(x: 0, y: railY)))
             }
             // Pass 1 — additive bloom: one soft-focus layer for every ribbon (no outlines, no hard edges).
             // A clustered ribbon blooms tighter, so the dark between two beams of a barre survives.
@@ -956,8 +1307,7 @@ struct FretboardScene {
                     let wide = ribbonPath(sh, top: sh.top - sh.w0 * 0.3, wTop: sh.w0 * 2.6 * k, wBottom: sh.wTail * 2.3 * k)
                     let a0 = CGPoint(x: sh.x, y: sh.top), a1 = CGPoint(x: sh.x, y: max(sh.top + 1, sh.bottom))
                     g.fill(wide, with: .linearGradient(
-                        Gradient(colors: [FretboardPalette.glow(sh.string, 0.56 * sh.fade), FretboardPalette.glow(sh.string, 0.34 * sh.fade * sh.tailDecay)]),
-                        startPoint: a0, endPoint: a1))
+                        glowFade(sh.string, 0.56 * sh.fade, 0.34 * sh.fade * sh.tailDecay), startPoint: a0, endPoint: a1))
                 }
             }
             layer.drawLayer { g in
@@ -968,36 +1318,32 @@ struct FretboardScene {
                     let near = ribbonPath(sh, top: sh.top - sh.w0 * 0.15, wTop: sh.w0 * 1.5 * k, wBottom: sh.wTail * 1.45 * k)
                     let a0 = CGPoint(x: sh.x, y: sh.top), a1 = CGPoint(x: sh.x, y: max(sh.top + 1, sh.bottom))
                     g.fill(near, with: .linearGradient(
-                        Gradient(colors: [FretboardPalette.glow(sh.string, 0.50 * sh.fade), FretboardPalette.glow(sh.string, 0.30 * sh.fade * sh.tailDecay)]),
-                        startPoint: a0, endPoint: a1))
+                        glowFade(sh.string, 0.50 * sh.fade, 0.30 * sh.fade * sh.tailDecay), startPoint: a0, endPoint: a1))
                 }
             }
 
             // Pass 2 — the luminous ribbon, its white-hot core, and the pluck head.
+            var hot = layer
+            hot.blendMode = .plusLighter
             for sh in shapes {
                 let s = sh.string
                 let body = ribbonPath(sh, top: sh.top, wTop: sh.w0, wBottom: sh.wTail)
                 let core = ribbonPath(sh, top: sh.top + sh.w0 * 0.20, wTop: sh.w0 * 0.46, wBottom: sh.wTail * 0.36)
                 let a0 = CGPoint(x: sh.x, y: sh.top), a1 = CGPoint(x: sh.x, y: max(sh.top + 1, sh.bottom))
                 layer.fill(body, with: .linearGradient(
-                    Gradient(colors: [FretboardPalette.glow(s, 1.0 * sh.fade), FretboardPalette.glow(s, (0.62 + 0.32 * sh.tailDecay) * sh.fade)]),
-                    startPoint: a0, endPoint: a1))
+                    glowFade(s, 1.0 * sh.fade, (0.62 + 0.32 * sh.tailDecay) * sh.fade), startPoint: a0, endPoint: a1))
                 // White-hot centre, added as light so the ribbon reads as a glowing filament, not a painted bar.
-                var hot = layer
-                hot.blendMode = .plusLighter
                 hot.fill(core, with: .linearGradient(
-                    Gradient(colors: [Color.white.opacity(0.92 * sh.fade), Color.white.opacity(0.36 * sh.fade * sh.tailDecay)]),
-                    startPoint: a0, endPoint: a1))
+                    glowFade(FretboardSceneCache.white, 0.92 * sh.fade, 0.36 * sh.fade * sh.tailDecay), startPoint: a0, endPoint: a1))
                 // White-hot pluck head: separates contiguous 134 ms re-plucks on the same string.
                 let headR = sh.w0 * 0.5
                 let headX = sh.x
                 let head = CGRect(x: headX - headR, y: sh.top, width: headR * 2, height: min(headR * 2, sh.bottom - sh.top))
-                layer.fill(Path(ellipseIn: head), with: .color(Color.white.opacity(0.80 * sh.fade)))
+                layer.fill(Path(ellipseIn: head), with: .white(0.80 * sh.fade))
                 let glowR = sh.w0 * 2.0
                 let hc = CGPoint(x: headX, y: sh.top + headR)
                 layer.fill(Path(ellipseIn: CGRect(x: hc.x - glowR, y: hc.y - glowR, width: glowR * 2, height: glowR * 2)), with: .radialGradient(
-                    Gradient(colors: [FretboardPalette.glow(s, 0.30 * sh.fade), FretboardPalette.glow(s, 0)]),
-                    center: hc, startRadius: 0, endRadius: glowR))
+                    glowFade(s, 0.30 * sh.fade, 0), center: hc, startRadius: 0, endRadius: glowR))
             }
         }
     }
@@ -1017,9 +1363,7 @@ struct FretboardScene {
         return p
     }
 
-    private func drawRisingSparks(_ ctx: inout GraphicsContext) {
-        var c = ctx
-        c.blendMode = .plusLighter
+    private func drawRisingSparks(_ add: inout GraphicsContext) {
         let width = Double(geo.size.width)
         for r in ribbons {
             let age = now - r.onsetHostSec
@@ -1028,7 +1372,6 @@ struct FretboardScene {
             var rng = SplitMix64(state: r.voiceID &* 0x2545F4914F6CDD1D ^ r.onsetHostSec.bitPattern)
             // A subtle spray: a handful of embers leaving the emitter, never a firework over the beams.
             let count = Int(5 + r.velocity * 6)
-            let hue = FretboardPalette.glow(v.string)
             for _ in 0..<count {
                 // Same kinematics as the piano's embers, but derived deterministically from the voice
                 // (every draw below is taken in a fixed order, so a spark never changes its mind).
@@ -1047,40 +1390,26 @@ struct FretboardScene {
                 let alpha = (1.0 - frac) * (1.0 - frac) * Double(min(1.0, (py - geo.headerY) / (36 * geo.u)))
                 let rad = CGFloat(radius * (1.0 - frac * 0.45)) * geo.u
                 let dot = CGRect(x: px - rad, y: py - rad, width: rad * 2, height: rad * 2)
-                c.fill(Path(ellipseIn: dot.insetBy(dx: -rad * 1.4, dy: -rad * 1.4)), with: .color(hue.opacity(alpha * 0.13)))
-                c.fill(Path(ellipseIn: dot), with: .color(hue.opacity(alpha * 0.80)))
+                add.fill(Path(ellipseIn: dot.insetBy(dx: -rad * 1.4, dy: -rad * 1.4)), with: FretboardPalette.glowShade(v.string, alpha * 0.13))
+                add.fill(Path(ellipseIn: dot), with: FretboardPalette.glowShade(v.string, alpha * 0.80))
             }
         }
     }
 
     // MARK: 3b · Header scrim + venue bloom (the same sky the piano lens has)
 
-    private func drawHeaderScrim(_ ctx: inout GraphicsContext) {
+    private func drawHeaderScrim(_ ctx: inout GraphicsContext, _ add: inout GraphicsContext, _ paints: Paints) {
         let w = geo.size.width
         let sky = geo.railY - geo.headerY
         // Solid behind the header's type (≥ 12:1 for white on it), then a soft fall-off into the sky.
-        let solidH = geo.headerY * 0.94
         let scrimH = geo.headerY + sky * 0.34
-        let obsidian = FretboardPalette.obsidian
         ctx.fill(Path(CGRect(x: 0, y: 0, width: w, height: scrimH)), with: .linearGradient(
-            Gradient(stops: [
-                .init(color: obsidian.opacity(0.98), location: 0.0),
-                .init(color: obsidian.opacity(0.95), location: Double(solidH / scrimH)),
-                .init(color: obsidian.opacity(0.0), location: 1.0)
-            ]),
-            startPoint: .zero, endPoint: CGPoint(x: 0, y: scrimH)))
+            paints.scrim, startPoint: .zero, endPoint: CGPoint(x: 0, y: scrimH)))
         // A soft circular bloom from above the stage in the venue's own light.
-        var light = ctx
-        light.blendMode = .plusLighter
         let bloomR = max(w * 0.50, geo.railY * 0.9)
         let bloomC = CGPoint(x: w * 0.58, y: -bloomR * 0.42)
-        light.fill(Path(ellipseIn: CGRect(x: bloomC.x - bloomR, y: bloomC.y - bloomR, width: bloomR * 2, height: bloomR * 2)), with: .radialGradient(
-            Gradient(stops: [
-                .init(color: theme.glowA.opacity(0.115), location: 0.0),
-                .init(color: theme.glowA.opacity(0.075), location: 0.42),
-                .init(color: theme.glowA.opacity(0.022), location: 0.74),
-                .init(color: theme.glowA.opacity(0.0), location: 1.0)
-            ]), center: bloomC, startRadius: 0, endRadius: bloomR))
+        add.fill(Path(ellipseIn: CGRect(x: bloomC.x - bloomR, y: bloomC.y - bloomR, width: bloomR * 2, height: bloomR * 2)), with: .radialGradient(
+            paints.bloom, center: bloomC, startRadius: 0, endRadius: bloomR))
     }
 
     // MARK: 4 · Guitar body, soundhole, bridge
@@ -1142,7 +1471,7 @@ struct FretboardScene {
 
     // MARK: 5 · Rosewood board, nut, frets, inlays, numbers
 
-    private func drawBoard(_ ctx: inout GraphicsContext) {
+    private func drawBoard(_ ctx: inout GraphicsContext, highlighted: Bool) {
         let u = geo.u
         let x0 = geo.nutX, x1 = geo.boardEndX
         var board = Path()
@@ -1204,36 +1533,7 @@ struct FretboardScene {
         ctx.stroke(edgeTop, with: .color(Color(red: 0.86, green: 0.80, blue: 0.66).opacity(0.62)), lineWidth: 1.6 * u)
         ctx.stroke(edgeBot, with: .color(Color(red: 0.70, green: 0.64, blue: 0.52).opacity(0.45)), lineWidth: 1.6 * u)
 
-        // Mother-of-pearl inlays (they step back when a lit gem sits right beside them).
-        func gemLit(_ string: Int, _ fret: Int) -> Bool {
-            guard let sv = stringVoices[string] else { return false }
-            return sv.pos.fret == fret && sv.gate > 0.3
-        }
-        for f in FretboardGeometry.inlayFrets {
-            let cx = geo.slotCenter(f)
-            let sp = geo.spacing(atX: cx)
-            let r = min(6.4 * u, geo.slotWidth(f) * 0.17)
-            let ys: [CGFloat] = f == 12 ? [geo.centerY - sp * 1.0, geo.centerY + sp * 1.0] : [geo.centerY]
-            for (k, y) in ys.enumerated() {
-                let rect = CGRect(x: cx - r, y: y - r, width: r * 2, height: r * 2)
-                let c = CGPoint(x: cx, y: y)
-                // Neighbouring strings: D/G for a single dot, G/B and A/D for the 12th-fret pair.
-                let below = f == 12 ? (k == 0 ? 3 : 1) : 2
-                var ctx = ctx
-                if gemLit(below, f) || gemLit(below + 1, f) { ctx.opacity = 0.16 }
-                ctx.fill(Path(ellipseIn: rect.offsetBy(dx: 0, dy: 1.2 * u)), with: .color(Color.black.opacity(0.45)))
-                ctx.fill(Path(ellipseIn: rect), with: .radialGradient(
-                    Gradient(colors: [Color(red: 0.97, green: 0.96, blue: 0.92), Color(red: 0.72, green: 0.72, blue: 0.70)]),
-                    center: CGPoint(x: cx - r * 0.3, y: y - r * 0.35), startRadius: 0, endRadius: r * 1.5))
-                ctx.fill(Path(ellipseIn: rect), with: .conicGradient(
-                    Gradient(colors: [
-                        Color(red: 0.55, green: 0.90, blue: 0.86).opacity(0.34), Color(red: 0.98, green: 0.72, blue: 0.86).opacity(0.30),
-                        Color(red: 0.70, green: 0.74, blue: 1.0).opacity(0.32), Color(red: 1.0, green: 0.92, blue: 0.70).opacity(0.26),
-                        Color(red: 0.55, green: 0.90, blue: 0.86).opacity(0.34)
-                    ]), center: c, angle: .degrees(Double(f) * 37)))
-                ctx.stroke(Path(ellipseIn: rect), with: .color(Color.black.opacity(0.35)), lineWidth: 0.6 * u)
-            }
-        }
+        drawInlays(&ctx, dim: highlighted)
 
         // Fret wires: shadow, nickel-bronze crown, specular highlight.
         for n in 1...FretboardGeometry.fretCount {
@@ -1262,11 +1562,42 @@ struct FretboardScene {
             ]), startPoint: CGPoint(x: nut.minX, y: 0), endPoint: CGPoint(x: nut.maxX, y: 0)))
         ctx.stroke(Path(roundedRect: nut, cornerRadius: 2 * u), with: .color(Color.white.opacity(0.35)), lineWidth: 0.6 * u)
 
-        // Fret numbers under the inlay frets (lit when that fret is fingered).
-        var litFrets = Set<Int>()
-        for sv in stringVoices { if let sv = sv, sv.gate > 0.3 { litFrets.insert(sv.pos.fret) } }
+        drawFretNumbers(&ctx, lit: highlighted)
+    }
+
+    private func drawInlays(_ ctx: inout GraphicsContext, dim: Bool) {
+        let u = geo.u
+        // Mother-of-pearl inlays (they step back when a lit gem sits right beside them).
         for f in FretboardGeometry.inlayFrets {
-            let lit = litFrets.contains(f)
+            let cx = geo.slotCenter(f)
+            let sp = geo.spacing(atX: cx)
+            let r = min(6.4 * u, geo.slotWidth(f) * 0.17)
+            let ys: [CGFloat] = f == 12 ? [geo.centerY - sp * 1.0, geo.centerY + sp * 1.0] : [geo.centerY]
+            for y in ys {
+                let rect = CGRect(x: cx - r, y: y - r, width: r * 2, height: r * 2)
+                let c = CGPoint(x: cx, y: y)
+                var ctx = ctx
+                if dim { ctx.opacity = 0.16 }
+                ctx.fill(Path(ellipseIn: rect.offsetBy(dx: 0, dy: 1.2 * u)), with: .color(Color.black.opacity(0.45)))
+                ctx.fill(Path(ellipseIn: rect), with: .radialGradient(
+                    Gradient(colors: [Color(red: 0.97, green: 0.96, blue: 0.92), Color(red: 0.72, green: 0.72, blue: 0.70)]),
+                    center: CGPoint(x: cx - r * 0.3, y: y - r * 0.35), startRadius: 0, endRadius: r * 1.5))
+                ctx.fill(Path(ellipseIn: rect), with: .conicGradient(
+                    Gradient(colors: [
+                        Color(red: 0.55, green: 0.90, blue: 0.86).opacity(0.34), Color(red: 0.98, green: 0.72, blue: 0.86).opacity(0.30),
+                        Color(red: 0.70, green: 0.74, blue: 1.0).opacity(0.32), Color(red: 1.0, green: 0.92, blue: 0.70).opacity(0.26),
+                        Color(red: 0.55, green: 0.90, blue: 0.86).opacity(0.34)
+                    ]), center: c, angle: .degrees(Double(f) * 37)))
+                ctx.stroke(Path(ellipseIn: rect), with: .color(Color.black.opacity(0.35)), lineWidth: 0.6 * u)
+            }
+        }
+
+    }
+
+    private func drawFretNumbers(_ ctx: inout GraphicsContext, lit: Bool) {
+        let u = geo.u
+        // Fret numbers under the inlay frets (lit when that fret is fingered).
+        for f in FretboardGeometry.inlayFrets {
             let text = Text("\(f)")
                 .font(.system(size: max(11.5, 12.5 * u), weight: lit ? .heavy : .bold, design: .rounded))
                 .foregroundColor(lit ? lamp.color : Color.white.opacity(0.72))
@@ -1282,24 +1613,19 @@ struct FretboardScene {
         return min(1.0, sustain + attack) * sv.gate
     }
 
-    private func drawLitCells(_ ctx: inout GraphicsContext) {
-        var c = ctx
-        c.blendMode = .plusLighter
-        for sv in stringVoices {
+    private func drawLitCells(_ add: inout GraphicsContext) {
+        for sv in cache.stringVoices {
             guard let sv = sv, sv.pos.fret > 0 else { continue }
             let g = gemLevel(sv)
             if g < 0.02 { continue }
+            let s = sv.pos.string
             let xa = geo.fretX(sv.pos.fret - 1) + 2.5 * geo.u, xb = geo.fretX(sv.pos.fret) - 2.0 * geo.u
             let xm = (xa + xb) * 0.5
-            let y = geo.stringY(sv.pos.string, atX: xm)
+            let y = geo.stringY(s, atX: xm)
             let half = geo.spacing(atX: xm) * 0.5
             let cell = CGRect(x: xa, y: y - half, width: xb - xa, height: half * 2)
-            c.fill(Path(roundedRect: cell, cornerRadius: 4 * geo.u), with: .radialGradient(
-                Gradient(stops: [
-                    .init(color: FretboardPalette.glow(sv.pos.string, 0.34 * g), location: 0.0),
-                    .init(color: FretboardPalette.glow(sv.pos.string, 0.10 * g), location: 0.55),
-                    .init(color: FretboardPalette.glow(sv.pos.string, 0.0), location: 1.0)
-                ]),
+            add.fill(Path(roundedRect: cell, cornerRadius: 4 * geo.u), with: .radialGradient(
+                cache.gradient(cache.glow(s, 0.34 * g), cache.glow(s, 0.10 * g), at: 0.55, cache.glow(s, 0.0)),
                 center: CGPoint(x: xm, y: y), startRadius: 0, endRadius: cell.width * 0.62))
         }
     }
@@ -1317,13 +1643,9 @@ struct FretboardScene {
         return CGFloat(peak * pow(sv.velocity, 0.7) * env * sv.gate)
     }
 
-    private func drawStrings(_ ctx: inout GraphicsContext) {
+    /// Shadows on the wood give the strings height above the board. Static, so they live in a bitmap.
+    private func drawStringShadows(_ ctx: inout GraphicsContext) {
         let u = geo.u
-        let leftX = geo.nutX - 52 * u
-        let sx = geo.saddleX
-        let pinX = sx + 17 * u
-
-        // Shadows on the wood give the strings height above the board.
         ctx.drawLayer { sh in
             sh.addFilter(.blur(radius: 1.6 * u))
             for s in 0..<6 {
@@ -1333,130 +1655,182 @@ struct FretboardScene {
                 sh.stroke(p, with: .color(Color.black.opacity(0.46)), lineWidth: FretboardPalette.gauge[s] * u + 0.8 * u)
             }
         }
+    }
+
+    private func drawStrings(_ ctx: inout GraphicsContext, _ add: inout GraphicsContext, _ paints: Paints) {
+        let u = geo.u
+        let leftX = geo.nutX - 52 * u
+        let sx = geo.saddleX
+
+        // The shadow lines run nut → board end, 3.4 u under each string; the margin holds the blur.
+        let shadowTop = geo.stringY(5, atX: geo.boardEndX) - 10 * u
+        let shadowBottom = geo.stringY(0, atX: geo.boardEndX) + 17 * u
+        cache.stringShadows.draw(
+            in: &ctx, size: geo.size,
+            bounds: CGRect(x: geo.nutX - 12 * u, y: shadowTop, width: geo.boardEndX - geo.nutX + 24 * u, height: shadowBottom - shadowTop),
+            style: theme.style, layout: geo.railY, paint: drawStringShadows)
 
         for s in 0..<6 {
             let gauge = FretboardPalette.gauge[s] * u
             let wound = s <= 3
-            let sv = stringVoices[s]
+            let sv = cache.stringVoices[s]
             let amp: CGFloat = sv.map { amplitude($0) } ?? 0
             let vibrating = amp > 0.25 * u
             let x0: CGFloat = sv.map { geo.soundingStartX($0.pos) } ?? geo.nutX
 
             // Headstock stub fading out to the left.
-            var stub = Path()
-            stub.move(to: CGPoint(x: leftX, y: geo.stringY(s, atX: leftX)))
-            stub.addLine(to: CGPoint(x: geo.nutX, y: geo.stringY(s, atX: geo.nutX)))
-            ctx.stroke(stub, with: .linearGradient(
-                Gradient(colors: [FretboardPalette.metal(s, 0.0), FretboardPalette.metal(s, 0.85)]),
-                startPoint: CGPoint(x: leftX, y: 0), endPoint: CGPoint(x: geo.nutX - 10 * u, y: 0)), lineWidth: gauge)
+            ctx.stroke(paints.stubs[s], with: .linearGradient(
+                Self.stubFade[s], startPoint: CGPoint(x: leftX, y: 0), endPoint: CGPoint(x: geo.nutX - 10 * u, y: 0)), lineWidth: gauge)
 
             // Still part: nut → pressed fret (or the whole string at rest).
             let stillEnd = vibrating ? x0 : sx
             var still = Path()
             still.move(to: CGPoint(x: geo.nutX, y: geo.stringY(s, atX: geo.nutX)))
             still.addLine(to: CGPoint(x: stillEnd, y: geo.stringY(s, atX: stillEnd)))
-            strokeMetal(&ctx, path: still, string: s, gauge: gauge, wound: wound, dim: vibrating ? 0.72 : 1.0)
+            strokeMetal(&ctx, path: still, string: s, gauge: gauge, wound: wound, dim: vibrating ? 0.72 : 1.0, winding: paints.winding)
 
             // Saddle → bridge pin.
-            var tail = Path()
-            tail.move(to: CGPoint(x: sx, y: geo.stringY(s, atX: sx)))
-            tail.addLine(to: CGPoint(x: pinX, y: geo.stringY(s, atX: sx)))
-            ctx.stroke(tail, with: .color(FretboardPalette.metal(s, 0.9)), lineWidth: gauge)
+            ctx.stroke(paints.tails[s], with: FretboardPalette.metalShade(s, 0.9), lineWidth: gauge)
 
             guard vibrating, let voice = sv else { continue }
-            drawVibration(&ctx, voice: voice, x0: x0, x1: sx, amp: amp, gauge: gauge, wound: wound)
+            drawVibration(&ctx, &add, voice: voice, x0: x0, x1: sx, amp: amp, gauge: gauge, wound: wound, winding: paints.winding)
         }
     }
 
-    private func strokeMetal(_ ctx: inout GraphicsContext, path: Path, string s: Int, gauge: CGFloat, wound: Bool, dim: Double) {
-        ctx.stroke(path, with: .color(FretboardPalette.metal(s, 1.0 * dim, lift: -0.16)), style: StrokeStyle(lineWidth: gauge, lineCap: .butt))
-        ctx.stroke(path.offsetBy(dx: 0, dy: -gauge * 0.16), with: .color(FretboardPalette.metal(s, 0.95 * dim, lift: 0.10)),
-                   style: StrokeStyle(lineWidth: gauge * 0.56, lineCap: .butt))
+    private func strokeMetal(_ ctx: inout GraphicsContext, path: Path, string s: Int, gauge: CGFloat, wound: Bool, dim: Double, winding: [CGFloat]) {
+        ctx.stroke(path, with: FretboardPalette.metalShade(s, 1.0 * dim, lift: -0.16), style: StrokeStyle(lineWidth: gauge, lineCap: .butt))
+        // The highlights are the same line nudged up: move the context, not the path (`offsetBy` copies it).
+        let base = ctx.transform
+        ctx.translateBy(x: 0, y: -gauge * 0.16)
+        ctx.stroke(path, with: FretboardPalette.metalShade(s, 0.95 * dim, lift: 0.10), style: StrokeStyle(lineWidth: gauge * 0.56, lineCap: .butt))
+        ctx.transform = base
         if wound {
             // Winding: fine alternating glints along the wrap wire.
-            ctx.stroke(path, with: .color(Color.white.opacity(0.17 * dim)),
-                       style: StrokeStyle(lineWidth: gauge * 0.9, lineCap: .butt, dash: [1.0 * geo.u, 1.5 * geo.u]))
+            ctx.stroke(path, with: .white(0.17 * dim),
+                       style: StrokeStyle(lineWidth: gauge * 0.9, lineCap: .butt, dash: winding))
         } else {
-            ctx.stroke(path.offsetBy(dx: 0, dy: -gauge * 0.22), with: .color(Color.white.opacity(0.55 * dim)), lineWidth: max(0.5, gauge * 0.28))
+            ctx.translateBy(x: 0, y: -gauge * 0.22)
+            ctx.stroke(path, with: .white(0.55 * dim), lineWidth: max(0.5, gauge * 0.28))
+            ctx.transform = base
         }
     }
+
+    private struct WavePoint {
+        let fraction: CGFloat
+        let envelope: CGFloat
+        let harmonics: SIMD8<Double>
+    }
+
+    private struct WaveMesh {
+        let points: [WavePoint]
+        /// The motion-blur envelope as a unit shape (x = fraction of the sounding length, y = ∓envelope):
+        /// a string's spindle is this path under one affine map, not 2 × `points.count` fresh vertices.
+        let spindle: Path
+    }
+
+    private static let waveMeshes: [WaveMesh] = (24...140).map { segments in
+        let points: [WavePoint] = (0...segments).map { i in
+            let xi = Double(i) / Double(segments)
+            var spatial = SIMD8<Double>.zero
+            for k in 1...5 { spatial[k - 1] = sin(Double(k) * Double.pi * xi) }
+            return WavePoint(fraction: CGFloat(xi), envelope: CGFloat(pow(spatial[0], 0.82)), harmonics: spatial)
+        }
+        var spindle = Path()
+        for (i, point) in points.enumerated() {
+            let top = CGPoint(x: point.fraction, y: -point.envelope)
+            if i == 0 { spindle.move(to: top) } else { spindle.addLine(to: top) }
+        }
+        for point in points.reversed() { spindle.addLine(to: CGPoint(x: point.fraction, y: point.envelope)) }
+        spindle.closeSubpath()
+        return WaveMesh(points: points, spindle: spindle)
+    }
+
+    /// How far (in points) a standing-wave polyline may cut inside the true curve. The curve is a sum of five
+    /// sines, so its curvature is known in closed form and the segment count follows from it: a loud, fresh
+    /// pluck still rich in upper partials keeps the full mesh, a ringing fundamental needs a third of it.
+    private static let waveTolerance = 0.004
+    /// The two stroboscopic ghosts are a third as bright as the string, so they may stray three times as far,
+    /// and never past 71 points (where a path's storage has to grow once more).
+    private static let ghostSlack = 3.0
+    private static let ghostSegments = 70
 
     /// Plucked-string standing wave: y(ξ,t) = A · Σ hₖ(t) · sin(kπξ) · cos(k·ωt), with the pluck-point spectrum
     /// hₖ = sin(kπp) / k² and higher partials dying faster — so at t = 0 the string IS the plucked triangle.
     private func drawVibration(
-        _ ctx: inout GraphicsContext, voice sv: StringVoice, x0: CGFloat, x1: CGFloat,
-        amp: CGFloat, gauge: CGFloat, wound: Bool
+        _ ctx: inout GraphicsContext, _ add: inout GraphicsContext, voice sv: StringVoice, x0: CGFloat, x1: CGFloat,
+        amp: CGFloat, gauge: CGFloat, wound: Bool, winding: [CGFloat]
     ) {
         let s = sv.pos.string
         let u = geo.u
         let segments = max(24, min(140, Int((x1 - x0) / (5.0 * u))))
         let pluckPoint = 0.80
-        var h: [Double] = []
-        var norm = 0.0
+        // Accumulated in locals and frozen below: a `var` captured by `curve` would be boxed on the heap.
+        var partials = SIMD8<Double>.zero
+        var sum = 0.0, bendSum = 0.0
         for k in 1...5 {
             let kk = Double(k)
             let hk = sin(kk * Double.pi * pluckPoint) / (kk * kk) * exp(-sv.age * (kk - 1.0) * 1.5)
-            h.append(hk)
-            norm += abs(hk)
+            partials[k - 1] = hk
+            sum += abs(hk)
+            bendSum += kk * kk * abs(hk)
         }
-        norm = max(norm, 0.0001)
+        let h = partials
+        let norm = max(sum, 0.0001)
+        // A chord of a curve with second derivative y″ sags y″·Δξ²/8 below it, and here |y″| ≤ A·π²·Σ k²|hₖ|:
+        // the fewest segments that stay within `tolerance` points of the true curve.
+        let bend = Double(amp) * bendSum / norm
+        func mesh(tolerance: Double, limit: Int) -> [WavePoint] {
+            let needed = Int((Double.pi * (bend / (8.0 * tolerance)).squareRoot()).rounded(.up))
+            return Self.waveMeshes[max(24, min(segments, limit, needed)) - 24].points
+        }
         // Slow-motion visual frequency (real 82–660 Hz would alias at 120 Hz): higher notes shimmer faster.
         let visHz = 5.2 + Double(sv.midi - 40) * 0.115
         let phase = 2.0 * Double.pi * visHz * sv.age
 
-        func curve(_ phaseOffset: Double) -> Path {
+        // The string at rest is a straight line from (x0, y0) to (x1, y1): the neck's taper is linear.
+        let y0 = geo.stringY(s, atX: x0), y1 = geo.stringY(s, atX: x1)
+        let span = x1 - x0, rise = y1 - y0
+
+        func curve(_ phaseOffset: Double, _ points: [WavePoint]) -> Path {
+            var phaseCos = SIMD8<Double>.zero
+            for k in 1...5 { phaseCos[k - 1] = cos(Double(k) * (phase + phaseOffset)) }
+            let weights = h * phaseCos
             var p = Path()
-            for i in 0...segments {
-                let xi = Double(i) / Double(segments)
-                var d = 0.0
-                for k in 1...5 {
-                    let kk = Double(k)
-                    d += h[k - 1] * sin(kk * Double.pi * xi) * cos(kk * (phase + phaseOffset))
-                }
-                let x = x0 + (x1 - x0) * CGFloat(xi)
-                let y = geo.stringY(s, atX: x) + amp * CGFloat(d / norm)
-                if i == 0 { p.move(to: CGPoint(x: x, y: y)) } else { p.addLine(to: CGPoint(x: x, y: y)) }
+            p.move(to: CGPoint(x: x0, y: y0))
+            for point in points.dropFirst() {
+                let terms = weights * point.harmonics
+                let d = terms[0] + terms[1] + terms[2] + terms[3] + terms[4]
+                p.addLine(to: CGPoint(x: x0 + span * point.fraction, y: y0 + rise * point.fraction + amp * CGFloat(d / norm)))
             }
             return p
         }
 
-        // Motion-blur spindle: the envelope the eye sees on a real vibrating string.
-        var spindle = Path()
-        var lower: [CGPoint] = []
-        for i in 0...segments {
-            let xi = Double(i) / Double(segments)
-            let e = amp * CGFloat(pow(sin(Double.pi * xi), 0.82))
-            let x = x0 + (x1 - x0) * CGFloat(xi)
-            let y = geo.stringY(s, atX: x)
-            if i == 0 { spindle.move(to: CGPoint(x: x, y: y - e)) } else { spindle.addLine(to: CGPoint(x: x, y: y - e)) }
-            lower.append(CGPoint(x: x, y: y + e))
-        }
-        for pt in lower.reversed() { spindle.addLine(to: pt) }
-        spindle.closeSubpath()
-
+        // Motion-blur spindle: the envelope the eye sees on a real vibrating string — the cached unit envelope
+        // under one affine map (x: fraction → sounding length along the string, y: envelope → amplitude).
+        let spindle = Self.waveMeshes[segments - 24].spindle
+            .applying(CGAffineTransform(a: span, b: rise, c: 0, d: amp, tx: x0, ty: y0))
         let level = Double(min(1.0, amp / (geo.spacingSaddle * 0.30)))
         let flash = 1.0 + 0.9 * exp(-sv.age / 0.09)
-        var c = ctx
-        c.blendMode = .plusLighter
-        c.fill(spindle, with: .color(FretboardPalette.glow(s, min(0.30, (0.07 + 0.11 * level) * flash))))
-        c.stroke(spindle, with: .color(FretboardPalette.glow(s, 0.10 * level * flash)), lineWidth: 5 * u)
+        add.fill(spindle, with: FretboardPalette.glowShade(s, min(0.30, (0.07 + 0.11 * level) * flash)))
+        add.stroke(spindle, with: FretboardPalette.glowShade(s, 0.10 * level * flash), lineWidth: 5 * u)
 
-        let main = curve(0)
-        let ghostA = curve(2.0 * Double.pi / 3.0)
-        let ghostB = curve(-2.0 * Double.pi / 3.0)
+        let main = curve(0, mesh(tolerance: Self.waveTolerance, limit: 140))
+        let faint = mesh(tolerance: Self.waveTolerance * Self.ghostSlack, limit: Self.ghostSegments)
+        let ghostA = curve(2.0 * Double.pi / 3.0, faint)
+        let ghostB = curve(-2.0 * Double.pi / 3.0, faint)
         let line = gauge + 0.5 * u
         // Stroboscopic ghosts, then phosphor glow, then the white-hot string itself.
-        c.stroke(ghostA, with: .color(FretboardPalette.glow(s, 0.34)), style: StrokeStyle(lineWidth: line * 0.8, lineCap: .round, lineJoin: .round))
-        c.stroke(ghostB, with: .color(FretboardPalette.glow(s, 0.24)), style: StrokeStyle(lineWidth: line * 0.8, lineCap: .round, lineJoin: .round))
-        c.stroke(main, with: .color(FretboardPalette.glow(s, min(0.5, 0.11 * flash + 0.08 * level))),
-                 style: StrokeStyle(lineWidth: line + 11 * u, lineCap: .round, lineJoin: .round))
-        c.stroke(main, with: .color(FretboardPalette.glow(s, min(0.7, 0.24 * flash))),
-                 style: StrokeStyle(lineWidth: line + 4.5 * u, lineCap: .round, lineJoin: .round))
-        ctx.stroke(main, with: .color(FretboardPalette.glow(s, 1.0)), style: StrokeStyle(lineWidth: line, lineCap: .round, lineJoin: .round))
-        ctx.stroke(main, with: .color(Color.white.opacity(0.80)), style: StrokeStyle(lineWidth: max(0.6, line * 0.45), lineCap: .round, lineJoin: .round))
+        add.stroke(ghostA, with: FretboardPalette.glowShade(s, 0.34), style: StrokeStyle(lineWidth: line * 0.8, lineCap: .round, lineJoin: .round))
+        add.stroke(ghostB, with: FretboardPalette.glowShade(s, 0.24), style: StrokeStyle(lineWidth: line * 0.8, lineCap: .round, lineJoin: .round))
+        add.stroke(main, with: FretboardPalette.glowShade(s, min(0.5, 0.11 * flash + 0.08 * level)),
+                   style: StrokeStyle(lineWidth: line + 11 * u, lineCap: .round, lineJoin: .round))
+        add.stroke(main, with: FretboardPalette.glowShade(s, min(0.7, 0.24 * flash)),
+                   style: StrokeStyle(lineWidth: line + 4.5 * u, lineCap: .round, lineJoin: .round))
+        ctx.stroke(main, with: FretboardPalette.glowShade(s, 1.0), style: StrokeStyle(lineWidth: line, lineCap: .round, lineJoin: .round))
+        ctx.stroke(main, with: .white(0.80), style: StrokeStyle(lineWidth: max(0.6, line * 0.45), lineCap: .round, lineJoin: .round))
         if wound {
-            ctx.stroke(main, with: .color(FretboardPalette.metal(s, 0.30, lift: -0.2)),
-                       style: StrokeStyle(lineWidth: line, lineCap: .butt, dash: [1.0 * u, 1.5 * u]))
+            ctx.stroke(main, with: FretboardPalette.metalShade(s, 0.30, lift: -0.2),
+                       style: StrokeStyle(lineWidth: line, lineCap: .butt, dash: winding))
         }
     }
 
@@ -1547,31 +1921,75 @@ struct FretboardScene {
 
     // MARK: 8 · Fret-contact gems + open-string labels
 
-    private func drawGems(_ ctx: inout GraphicsContext) {
-        let u = geo.u
-        // Resting nut labels E A D G B e (the open-string gem ignites in place of the label).
-        let ghosted = ghostStrings
-        for s in 0..<6 {
-            let pos = FretPosition(string: s, fret: 0)
-            let c = geo.gemCenter(pos)
-            let r = geo.gemRadius(pos) * 0.86
-            let open = stringVoices[s].flatMap { $0.pos.fret == 0 ? $0 : nil }
-            let g = open.map { gemLevel($0) } ?? 0
-            if g < 0.5 {
-                let rect = CGRect(x: c.x - r, y: c.y - r, width: r * 2, height: r * 2)
-                let ghostOpen = ghosted.open.contains(s), ghostMuted = ghosted.muted.contains(s)
-                ctx.fill(Path(ellipseIn: rect), with: .color(Color(red: 0.045, green: 0.047, blue: 0.066).opacity(0.94)))
-                if ghostOpen { ctx.fill(Path(ellipseIn: rect), with: .color(lamp.color.opacity(0.22))) }
-                ctx.stroke(Path(ellipseIn: rect), with: .color(FretboardPalette.metal(s, ghostMuted ? 0.20 : 0.34)), lineWidth: 1.0 * u)
-                // A waiting chord lights the open strings it uses and crosses out the ones it mutes.
-                let label = Text(ghostMuted ? "×" : FretboardPalette.stringNames[s])
-                    .font(.system(size: max(7.5, r * (ghostMuted ? 1.3 : 1.12)), weight: ghostOpen ? .heavy : .bold, design: .rounded))
-                    .foregroundColor(ghostOpen ? lamp.mix(.white, 0.72).color : Color.white.opacity(ghostMuted ? 0.50 : 0.70))
-                ctx.draw(label, at: c, anchor: .center)
-            }
-        }
+    private var nutLabelRadius: CGFloat { geo.gemRadius(FretPosition(string: 0, fret: 0)) * 0.86 }
 
-        for sv in stringVoices {
+    /// One nut label: a dark disc, a hairline of the string's metal, the string's name.
+    /// `cached`: drawn into the live canvas, so the name comes from the resolved-text cache.
+    private func drawNutLabel(_ ctx: inout GraphicsContext, string s: Int, ghostOpen: Bool, ghostMuted: Bool, cached: Bool) {
+        let c = geo.gemCenter(FretPosition(string: s, fret: 0))
+        let r = nutLabelRadius
+        let rect = CGRect(x: c.x - r, y: c.y - r, width: r * 2, height: r * 2)
+        ctx.fill(Path(ellipseIn: rect), with: .color(.sRGB, red: 0.045, green: 0.047, blue: 0.066, opacity: 0.94))
+        if ghostOpen { ctx.fill(Path(ellipseIn: rect), with: .rgb(lamp, 0.22)) }
+        ctx.stroke(Path(ellipseIn: rect), with: FretboardPalette.metalShade(s, ghostMuted ? 0.20 : 0.34), lineWidth: 1.0 * geo.u)
+        // A waiting chord lights the open strings it uses and crosses out the ones it mutes.
+        func label() -> Text {
+            Text(ghostMuted ? "×" : FretboardPalette.stringNames[s])
+                .font(.system(size: max(7.5, r * (ghostMuted ? 1.3 : 1.12)), weight: ghostOpen ? .heavy : .bold, design: .rounded))
+                .foregroundColor(ghostOpen ? lamp.mix(.white, 0.72).color : Color.white.opacity(ghostMuted ? 0.50 : 0.70))
+        }
+        if cached {
+            ctx.draw(cache.labels.resolved(s + (ghostOpen ? 8 : 0) + (ghostMuted ? 16 : 0), in: ctx, label), at: c, anchor: .center)
+        } else {
+            ctx.draw(label(), at: c, anchor: .center)
+        }
+    }
+
+    private func drawRestingNutLabels(_ ctx: inout GraphicsContext) {
+        for s in 0..<6 { drawNutLabel(&ctx, string: s, ghostOpen: false, ghostMuted: false, cached: false) }
+    }
+
+    /// Resting nut labels E A D G B e (the open-string gem ignites in place of the label).
+    private func drawNutLabels(_ ctx: inout GraphicsContext) {
+        func igniting(_ s: Int) -> Bool {
+            guard let sv = cache.stringVoices[s], sv.pos.fret == 0 else { return false }
+            return gemLevel(sv) >= 0.5
+        }
+        let ghosted = ghostStrings
+        guard ghosted.open.isEmpty, ghosted.muted.isEmpty else {
+            // A waiting chord restyles the labels it touches: draw them live.
+            for s in 0..<6 where !igniting(s) {
+                drawNutLabel(&ctx, string: s, ghostOpen: ghosted.open.contains(s), ghostMuted: ghosted.muted.contains(s), cached: true)
+            }
+            return
+        }
+        // Six discs, six hairlines and six letters that never change: one bitmap, with a hole punched
+        // wherever an open string's gem has taken over its label.
+        let pad = nutLabelRadius + 3 * geo.u
+        let top = geo.gemCenter(FretPosition(string: 5, fret: 0)).y - pad
+        let bottom = geo.gemCenter(FretPosition(string: 0, fret: 0)).y + pad
+        let bounds = CGRect(x: geo.openX - pad, y: top, width: pad * 2, height: bottom - top)
+        var holes = Path()
+        for s in 0..<6 where igniting(s) {
+            let c = geo.gemCenter(FretPosition(string: s, fret: 0))
+            holes.addRect(CGRect(x: c.x - pad, y: c.y - pad, width: pad * 2, height: pad * 2))
+        }
+        if holes.isEmpty {
+            cache.nutLabels.draw(in: &ctx, size: geo.size, bounds: bounds, style: theme.style, layout: geo.railY, paint: drawRestingNutLabels)
+        } else {
+            var clipped = ctx
+            clipped.clip(to: holes, options: .inverse)
+            cache.nutLabels.draw(in: &clipped, size: geo.size, bounds: bounds, style: theme.style, layout: geo.railY, paint: drawRestingNutLabels)
+        }
+    }
+
+    private func drawGems(_ ctx: inout GraphicsContext, _ add: inout GraphicsContext) {
+        let u = geo.u
+        drawNutLabels(&ctx)
+
+        // One context carries each gem's opacity, set in place per gem.
+        var gem = ctx
+        for sv in cache.stringVoices {
             guard let sv = sv else { continue }
             let g = gemLevel(sv)
             if g < 0.03 { continue }
@@ -1579,22 +1997,17 @@ struct FretboardScene {
             let c = geo.gemCenter(sv.pos)
             let r = geo.gemRadius(sv.pos) * CGFloat(1.0 + 0.16 * exp(-sv.age / 0.07))
 
-            var add = ctx
-            add.blendMode = .plusLighter
             // Soft radial bloom.
             let bloomR = r * 3.4
             add.fill(Path(ellipseIn: CGRect(x: c.x - bloomR, y: c.y - bloomR, width: bloomR * 2, height: bloomR * 2)), with: .radialGradient(
-                Gradient(stops: [
-                    .init(color: FretboardPalette.glow(s, 0.62 * g), location: 0.0),
-                    .init(color: FretboardPalette.glow(s, 0.22 * g), location: 0.42),
-                    .init(color: FretboardPalette.glow(s, 0.0), location: 1.0)
-                ]), center: c, startRadius: r * 0.5, endRadius: bloomR))
+                cache.gradient(cache.glow(s, 0.62 * g), cache.glow(s, 0.22 * g), at: 0.42, cache.glow(s, 0.0)),
+                center: c, startRadius: r * 0.5, endRadius: bloomR))
             // Pluck shock ring.
             if sv.age < 0.30 {
                 let t = sv.age / 0.30
                 let rr = r * CGFloat(1.0 + 2.4 * t)
                 add.stroke(Path(ellipseIn: CGRect(x: c.x - rr, y: c.y - rr, width: rr * 2, height: rr * 2)),
-                           with: .color(FretboardPalette.glow(s, (1.0 - t) * 0.75 * sv.velocity)), lineWidth: 2.2 * u * CGFloat(1.0 - t) + 0.6 * u)
+                           with: FretboardPalette.glowShade(s, (1.0 - t) * 0.75 * sv.velocity), lineWidth: 2.2 * u * CGFloat(1.0 - t) + 0.6 * u)
             }
             // Velocity sparks bursting from the contact point.
             if sv.age < 0.62 {
@@ -1613,75 +2026,61 @@ struct FretboardScene {
                     let pr = CGFloat(size * (1.0 - 0.5 * f)) * u
                     let a = (1.0 - f) * (1.0 - f)
                     add.fill(Path(ellipseIn: CGRect(x: px - pr * 2.4, y: py - pr * 2.4, width: pr * 4.8, height: pr * 4.8)),
-                             with: .color(FretboardPalette.glow(s, 0.16 * a)))
+                             with: FretboardPalette.glowShade(s, 0.16 * a))
                     add.fill(Path(ellipseIn: CGRect(x: px - pr, y: py - pr, width: pr * 2, height: pr * 2)),
-                             with: .color(Color.white.opacity(0.92 * a)))
+                             with: .white(0.92 * a))
                 }
             }
 
             // The gem: white-hot centre, string-coloured rim, crisp dark note name.
             let rect = CGRect(x: c.x - r, y: c.y - r, width: r * 2, height: r * 2)
-            ctx.fill(Path(ellipseIn: rect.offsetBy(dx: 0, dy: 1.6 * u)), with: .color(Color.black.opacity(0.42 * g)))
-            var gem = ctx
+            ctx.fill(Path(ellipseIn: rect.offsetBy(dx: 0, dy: 1.6 * u)), with: .black(0.42 * g))
             gem.opacity = min(1.0, g * 1.5)
             gem.fill(Path(ellipseIn: rect), with: .radialGradient(
-                Gradient(stops: [
-                    .init(color: Color.white, location: 0.0),
-                    .init(color: FretboardPalette.glow(s).opacity(1.0), location: 0.62),
-                    .init(color: FretboardPalette.glow(s).opacity(1.0), location: 1.0)
-                ]), center: CGPoint(x: c.x - r * 0.22, y: c.y - r * 0.28), startRadius: 0, endRadius: r * 1.25))
-            gem.stroke(Path(ellipseIn: rect.insetBy(dx: 0.6 * u, dy: 0.6 * u)), with: .color(Color.white.opacity(0.92)), lineWidth: 1.2 * u)
+                Self.gemFace[max(0, min(5, s))], center: CGPoint(x: c.x - r * 0.22, y: c.y - r * 0.28), startRadius: 0, endRadius: r * 1.25))
+            gem.stroke(Path(ellipseIn: rect.insetBy(dx: 0.6 * u, dy: 0.6 * u)), with: .white(0.92), lineWidth: 1.2 * u)
             if r >= 5.0 {
-                let name = FretboardPalette.pitchClassName(sv.midi)
-                let fs = r * (name.count > 1 ? 1.12 : 1.38)
-                let label = Text(name)
-                    .font(.system(size: fs, weight: .heavy, design: .rounded))
-                    .foregroundColor(FretboardPalette.ink)
-                gem.draw(label, at: CGPoint(x: c.x, y: c.y - 0.2 * u), anchor: .center)
+                cache.gemLabels.draw(midi: sv.midi, gemRadius: r, at: CGPoint(x: c.x, y: c.y - 0.2 * u), in: &gem)
             }
         }
     }
 
     // MARK: 9 · LED horizon
 
-    private func drawHorizon(_ ctx: inout GraphicsContext) {
+    private func drawHorizon(_ add: inout GraphicsContext) {
         let u = geo.u
         let p = pulse
         let y = geo.railY
         let w = geo.size.width
-        var c = ctx
-        c.blendMode = .plusLighter
-        let warm = lamp.color
+        let warm = lamp
+        let clear = warm.color(opacity: 0)
         // Rail: bright over the neck, feathered at both ends.
         func rail(_ rect: CGRect, _ a: Double) {
-            c.fill(Path(rect), with: .linearGradient(
-                Gradient(stops: [
-                    .init(color: warm.opacity(0), location: 0.0),
-                    .init(color: warm.opacity(a), location: 0.07),
-                    .init(color: warm.opacity(a), location: 0.93),
-                    .init(color: warm.opacity(0), location: 1.0)
-                ]), startPoint: CGPoint(x: 0, y: 0), endPoint: CGPoint(x: w, y: 0)))
+            let lit = warm.color(opacity: a)
+            add.fill(Path(rect), with: .linearGradient(
+                cache.gradient(clear, lit, at: 0.07, lit, at: 0.93, clear), startPoint: CGPoint(x: 0, y: 0), endPoint: CGPoint(x: w, y: 0)))
         }
         rail(CGRect(x: 0, y: y - 1.5 * u, width: w, height: 3 * u), 0.17 + p * 0.72)
         if p > 0.03 {
             rail(CGRect(x: 0, y: y - 7 * u, width: w, height: 14 * u), p * 0.20)
             rail(CGRect(x: 0, y: y - 16 * u, width: w, height: 32 * u), p * 0.07)
         }
-        // Per-note emitters where each ribbon is born.
-        for sv in stringVoices {
+        // Per-note emitters where each ribbon is born. One context is squashed into each flare in turn.
+        var flare = add
+        let flareBase = flare.transform
+        for sv in cache.stringVoices {
             guard let sv = sv, sv.gate > 0.02 else { continue }
             let x = sv.column
             let a = (0.55 + 0.9 * exp(-sv.age / 0.12)) * sv.gate * (0.6 + 0.4 * sv.velocity)
             let rw = (13 + 18 * CGFloat(exp(-sv.age / 0.12))) * u
-            var flare = c
+            flare.transform = flareBase
             flare.translateBy(x: x, y: y)
             flare.scaleBy(x: 1.0, y: 0.42)
             flare.fill(Path(ellipseIn: CGRect(x: -rw, y: -rw, width: rw * 2, height: rw * 2)), with: .radialGradient(
-                Gradient(colors: [FretboardPalette.glow(sv.pos.string, min(1.0, 0.70 * a)), FretboardPalette.glow(sv.pos.string, 0)]),
-                center: .zero, startRadius: 0, endRadius: rw))
+                glowFade(sv.pos.string, min(1.0, 0.70 * a), 0), center: .zero, startRadius: 0, endRadius: rw))
             let hot = geo.ribbonWidth(sv.pos.fret) * 0.5 + 1.2 * u
-            c.fill(Path(ellipseIn: CGRect(x: x - hot, y: y - 1.6 * u, width: hot * 2, height: 3.2 * u)),
-                   with: .color(Color.white.opacity(min(1.0, 0.75 * a))))
+            add.fill(Path(ellipseIn: CGRect(x: x - hot, y: y - 1.6 * u, width: hot * 2, height: 3.2 * u)),
+                     with: .white(min(1.0, 0.75 * a)))
         }
     }
 }

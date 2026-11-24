@@ -41,9 +41,9 @@ struct BarSummary: Codable {
     let heldRatio: Double
     let meanEnergy: Double
     let dominantRole: String
-    let accents: [Double]
+    var accents: [Double]
     let meanOffsetMs: Double
-    let lickNotes: [LickNote]
+    var lickNotes: [LickNote]
     let riffSimilarityPrev: Double
 }
 
@@ -59,21 +59,15 @@ func rhythmSimilarity(_ a: [Double], _ b: [Double]) -> Double {
     let na = sqrt(a.reduce(0) { $0 + $1 * $1 })
     let nb = sqrt(b.reduce(0) { $0 + $1 * $1 })
     if na < 0.25 || nb < 0.25 { return 0.0 }
-    var ba = [Double](repeating: 0.0, count: 16)
-    var bb = [Double](repeating: 0.0, count: 16)
+    var dot = 0.0, normA = 0.0, normB = 0.0
     for i in 0..<16 {
         var sa = a[i]
         var sb = b[i]
         if i > 0 { sa += 0.35 * a[i - 1]; sb += 0.35 * b[i - 1] }
         if i < 15 { sa += 0.35 * a[i + 1]; sb += 0.35 * b[i + 1] }
-        ba[i] = sa
-        bb[i] = sb
-    }
-    var dot = 0.0, normA = 0.0, normB = 0.0
-    for i in 0..<16 {
-        dot += ba[i] * bb[i]
-        normA += ba[i] * ba[i]
-        normB += bb[i] * bb[i]
+        dot += sa * sb
+        normA += sa * sa
+        normB += sb * sb
     }
     let denom = sqrt(normA) * sqrt(normB) + 1e-9
     return min(1.0, max(0.0, dot / denom))
@@ -92,7 +86,13 @@ final class LiveMusicalEar {
     private var beatSec: Double { grid.beatSec }
     private var barSec: Double { grid.barSec }
 
+    /// Mirrored analysis ring: `2 * winSize` samples in which slot `p` and slot `p + winSize` always
+    /// hold the same value, so the most recent window is the contiguous run starting at `ringHead`
+    /// and a hop costs `hopSize` writes instead of sliding the whole window.
     private var ring: [Float]
+    private var ringHead: Int = 0
+    /// Hann window pre-scaled by 0.5 (the `vDSP_fft_zrip` forward normalisation), so the spectrum
+    /// needs no per-hop rescale.
     private var hann: [Float]
     private var fftSetup: FFTSetup
     private let log2n: vDSP_Length
@@ -105,13 +105,11 @@ final class LiveMusicalEar {
     private var realp: [Float]
     private var imagp: [Float]
     private var mag: [Float]
+    private let roleBins: Range<Int>
     private var freqWeights: [Float]
     private var freqs: [Float]
     private var binPitchClass: [Int]
     private var chromaScratch = [Double](repeating: 0.0, count: 12)
-    private var bassChromaScratch = [Double](repeating: 0.0, count: 12)
-    private var smoothedChroma = [Double](repeating: 0.0, count: 12)
-    private var smoothedBassChroma = [Double](repeating: 0.0, count: 12)
     private var fluxRing = [Double](repeating: 0.0, count: 45)
     private var fluxCount = 0
     private var fluxWriteIdx = 0
@@ -125,7 +123,6 @@ final class LiveMusicalEar {
     private let hpfA2: Float
     private var hpfZ1: Float = 0.0
     private var hpfZ2: Float = 0.0
-    private var hpfBuf: [Float]
 
     // Pre-allocated YIN FFT scratch buffers (scaled for 96 kHz low E2 support!)
     private let yinFFTSize: Int
@@ -152,18 +149,33 @@ final class LiveMusicalEar {
     private var slowEnergy = 0.0
     private var lastOnsetTime = -10.0
 
-    private var roleConfHist: [Double] = []
-    private var roleEntHist: [Double] = []
-    private var roleHiRatioHist: [Double] = []
-    private var roleCentHist: [Double] = []
-    private var roleOctaveRatioHist: [Double] = []
+    // Keep the last 45 voiced hops in chronological order across the ring wrap.
+    private var roleHistory = [SIMD8<Double>](repeating: .zero, count: 45)
+    private var roleWrite = 0
+    private var roleCount = 0
 
     private var currentBar = 0
-    private var barFrames: [EarFrame] = []
-    private var barOnsets: [OnsetEvent] = []
+    private var frameCount = 0, activeCount = 0, heldCount = 0, leadCount = 0, compCount = 0
+    private var energySum = 0.0
+    private var firstBarOnset = 0
     private var pendingPitchOnsetIdx: Int?
+    private var offsets: [Double] = []
+    private var accents = [Double](repeating: 0, count: 16)
+    private var previousAccents = [Double](repeating: 0, count: 16)
+    private var notes: [LickNote] = []
+    private var completions: [BarSummary] = []
 
-    private(set) var barSummaries: [BarSummary] = []
+    // Onsets already retain every accent and pitch. Archive their range alongside the
+    // scalar metrics, and materialize independent arrays only for session export.
+    private var archive: [(metrics: BarSummary, onsets: Range<Int>)] = []
+    var barSummaries: [BarSummary] {
+        archive.map { entry in
+            var summary = entry.metrics
+            summary.accents = Array(repeating: 0, count: 16)
+            Self.describe(allOnsets[entry.onsets], accents: &summary.accents, notes: &summary.lickNotes)
+            return summary
+        }
+    }
     private(set) var allOnsets: [OnsetEvent] = []
 
     init(
@@ -183,6 +195,8 @@ final class LiveMusicalEar {
         self.winSize = 2048 * scaleFactor
         self.halfN = self.winSize / 2
         self.log2n = vDSP_Length(log2(Double(self.winSize)))
+        let binHz = Float(sampleRate) / Float(self.winSize)
+        self.roleBins = 1..<(1 + min(self.halfN, Int(ceil(2500 / binHz))))
         self.fftSetup = vDSP_create_fftsetup(self.log2n, FFTRadix(kFFTRadix2))!
 
         self.yinFFTSize = self.winSize * 2
@@ -190,7 +204,8 @@ final class LiveMusicalEar {
         self.yinLog2n = vDSP_Length(log2(Double(self.yinFFTSize)))
         self.yinFFTSetup = vDSP_create_fftsetup(self.yinLog2n, FFTRadix(kFFTRadix2))!
 
-        self.ring = [Float](repeating: 0, count: self.winSize)
+        precondition(self.winSize % self.hopSize == 0, "analysis window must be a whole number of hops")
+        self.ring = [Float](repeating: 0, count: 2 * self.winSize)
         self.hann = [Float](repeating: 0, count: self.winSize)
         self.windowed = [Float](repeating: 0, count: self.winSize)
         self.realp = [Float](repeating: 0, count: self.halfN)
@@ -200,7 +215,6 @@ final class LiveMusicalEar {
         self.freqs = [Float](repeating: 0, count: self.halfN + 1)
         self.freqWeights = [Float](repeating: 0, count: self.halfN + 1)
         self.binPitchClass = [Int](repeating: -1, count: self.halfN + 1)
-        self.hpfBuf = [Float](repeating: 0, count: self.hopSize)
 
         let fc = 75.0
         let omega = 2.0 * Double.pi * fc / sampleRate
@@ -228,14 +242,17 @@ final class LiveMusicalEar {
         self.yinD = [Double](repeating: 0, count: self.halfN)
         self.yinCMNDF = [Double](repeating: 1.0, count: self.halfN)
 
-        self.roleConfHist.reserveCapacity(96)
-        self.roleEntHist.reserveCapacity(96)
-        self.roleHiRatioHist.reserveCapacity(96)
-        self.roleCentHist.reserveCapacity(96)
-        self.roleOctaveRatioHist.reserveCapacity(96)
+        offsets.reserveCapacity(32)
+        notes.reserveCapacity(32)
+        completions.reserveCapacity(1)
+        archive.reserveCapacity(64)
+        allOnsets.reserveCapacity(512)
 
         vDSP_hann_window(&hann, vDSP_Length(self.winSize), Int32(vDSP_HANN_DENORM))
-        let binHz = Float(sampleRate) / Float(self.winSize)
+        var half: Float = 0.5
+        hann.withUnsafeMutableBufferPointer {
+            vDSP_vsmul($0.baseAddress!, 1, &half, $0.baseAddress!, 1, vDSP_Length($0.count))
+        }
         for i in 0...self.halfN {
             let f = Float(i) * binHz
             freqs[i] = f
@@ -257,19 +274,28 @@ final class LiveMusicalEar {
         let h = hopSize
         let w = winSize
 
+        // High-pass the hop straight into the ring (over the oldest hop) and into its mirror.
         let copyCount = min(h, hop.count)
-        for i in 0..<h {
-            let x: Float = i < copyCount ? hop[i] : 0.0
-            let y = hpfB0 * x + hpfZ1
-            hpfZ1 = hpfB1 * x - hpfA1 * y + hpfZ2
-            hpfZ2 = hpfB2 * x - hpfA2 * y
-            hpfBuf[i] = y
-        }
-
+        var hopMeanSq: Float = 0
         ring.withUnsafeMutableBufferPointer { dst in
-            memmove(dst.baseAddress!, dst.baseAddress! + h, (w - h) * MemoryLayout<Float>.size)
-            memcpy(dst.baseAddress! + (w - h), &hpfBuf, h * MemoryLayout<Float>.size)
+            let fresh = dst.baseAddress! + ringHead
+            let mirror = fresh + w
+            var z1 = hpfZ1
+            var z2 = hpfZ2
+            for i in 0..<h {
+                let x: Float = i < copyCount ? hop[i] : 0.0
+                let y = hpfB0 * x + z1
+                z1 = hpfB1 * x - hpfA1 * y + z2
+                z2 = hpfB2 * x - hpfA2 * y
+                fresh[i] = y
+                mirror[i] = y
+            }
+            hpfZ1 = z1
+            hpfZ2 = z2
+            vDSP_measqv(fresh, 1, &hopMeanSq, vDSP_Length(h))
         }
+        ringHead += h
+        if ringHead == w { ringHead = 0 }
 
         let t = max(0.0, rawTimeSec - latencyOffsetSec)
         let barIdx = Int(floor(t / barSec))
@@ -278,15 +304,14 @@ final class LiveMusicalEar {
         // Style-aware groove grid quantization (fixes Blues shuffle offbeat bias!)
         let (slot16, slotOffsetMs) = grid.nearestSlot(barPosSec: barPos)
 
-        var completedBars: [BarSummary] = []
+        completions.removeAll(keepingCapacity: true)
         while currentBar < barIdx {
-            completedBars.append(finalizeBar(currentBar))
+            let bar = finalizeBar(currentBar)
+            completions.append(bar)
             currentBar += 1
         }
 
         // 1) Hop RMS (post-HPF)
-        var hopMeanSq: Float = 0
-        vDSP_measqv(hpfBuf, 1, &hopMeanSq, vDSP_Length(h))
         let hopRMS = sqrt(Double(hopMeanSq) + 1e-12)
         let rmsDb = 20.0 * log10(hopRMS + 1e-9)
 
@@ -294,18 +319,19 @@ final class LiveMusicalEar {
         slowEnergy = 0.025 * hopRMS + 0.975 * slowEnergy
 
         // 2) Spectral Flux + HFC Onset Detection (zero heap allocations)
-        vDSP_vmul(ring, 1, hann, 1, &windowed, 1, vDSP_Length(w))
+        ring.withUnsafeBufferPointer { window in
+            vDSP_vmul(window.baseAddress! + ringHead, 1, hann, 1, &windowed, 1, vDSP_Length(w))
+        }
         realp.withUnsafeMutableBufferPointer { rp in
             imagp.withUnsafeMutableBufferPointer { ip in
                 var split = DSPSplitComplex(realp: rp.baseAddress!, imagp: ip.baseAddress!)
-                windowed.withUnsafeBytes { rawBuf in
-                    let cPtr = rawBuf.bindMemory(to: DSPComplex.self)
-                    vDSP_ctoz(cPtr.baseAddress!, 2, &split, 1, vDSP_Length(halfN))
+                windowed.withUnsafeBufferPointer { wb in
+                    wb.baseAddress!.withMemoryRebound(to: DSPComplex.self, capacity: halfN) {
+                        vDSP_ctoz($0, 2, &split, 1, vDSP_Length(halfN))
+                    }
                 }
+                // The 0.5 forward normalisation is already folded into `hann`.
                 vDSP_fft_zrip(fftSetup, &split, 1, log2n, FFTDirection(FFT_FORWARD))
-                var scale: Float = 0.5
-                vDSP_vsmul(rp.baseAddress!, 1, &scale, rp.baseAddress!, 1, vDSP_Length(halfN))
-                vDSP_vsmul(ip.baseAddress!, 1, &scale, ip.baseAddress!, 1, vDSP_Length(halfN))
 
                 let dcMag = abs(rp[0])
                 let nyqMag = abs(ip[0])
@@ -324,7 +350,6 @@ final class LiveMusicalEar {
             }
             flux = Double(acc) / (Double(halfN + 1) * 0.5)
         }
-        memcpy(&prevMag, &mag, (halfN + 1) * MemoryLayout<Float>.size)
         hasPrevMag = true
 
         // Circular flux buffer + in-place median (zero array allocations!)
@@ -360,11 +385,8 @@ final class LiveMusicalEar {
         // Step explicit PlayerActivityFSM (handles silence hysteresis, held-sustain, and stale role reset!)
         let actStep = activityFSM.step(timeSec: t, fastEnergy: fastEnergy, silenceThresh: silenceThresh, newOnset: isOnset)
         if actStep.shouldClearStaleRoleHistory {
-            roleConfHist.removeAll(keepingCapacity: true)
-            roleEntHist.removeAll(keepingCapacity: true)
-            roleHiRatioHist.removeAll(keepingCapacity: true)
-            roleCentHist.removeAll(keepingCapacity: true)
-            roleOctaveRatioHist.removeAll(keepingCapacity: true)
+            roleCount = 0
+            roleWrite = 0
         }
         let isSilent = actStep.state.isSilent
 
@@ -393,16 +415,12 @@ final class LiveMusicalEar {
             }
         }
 
-        if let idx = pendingPitchOnsetIdx, idx < barOnsets.count {
-            let dt = t - barOnsets[idx].timeSec
+        if let idx = pendingPitchOnsetIdx {
+            let dt = t - allOnsets[idx].timeSec
             if dt >= 0.020 && dt <= 0.075 {
-                if let m = f0Midi, f0Conf > barOnsets[idx].pitchConf {
-                    barOnsets[idx].midiPitch = m
-                    barOnsets[idx].pitchConf = f0Conf
-                    if !allOnsets.isEmpty {
-                        allOnsets[allOnsets.count - 1].midiPitch = m
-                        allOnsets[allOnsets.count - 1].pitchConf = f0Conf
-                    }
+                if let m = f0Midi, f0Conf > allOnsets[idx].pitchConf {
+                    allOnsets[idx].midiPitch = m
+                    allOnsets[idx].pitchConf = f0Conf
                 }
             } else if dt > 0.075 {
                 pendingPitchOnsetIdx = nil
@@ -420,22 +438,21 @@ final class LiveMusicalEar {
                 midiPitch: f0Midi,
                 pitchConf: f0Conf
             )
-            barOnsets.append(ev)
             allOnsets.append(ev)
-            pendingPitchOnsetIdx = barOnsets.count - 1
+            pendingPitchOnsetIdx = allOnsets.count - 1
         }
 
         // 4) Acoustic-Ready Comping vs. Lead Role Classifier (zero heap alloc + octave/entropy guard!)
-        for k in 0..<12 { chromaScratch[k] = 0.0; bassChromaScratch[k] = 0.0 }
+        for k in 0..<12 { chromaScratch[k] = 0.0 }
         var loEnergy = 0.0
         var hiEnergy = 0.0
-        for i in 1...halfN {
+        // No role or chroma feature uses energy above 2.5 kHz.
+        for i in roleBins {
             let f = freqs[i]
             let p2 = Double(mag[i] * mag[i])
             let pc = binPitchClass[i]
             if pc >= 0 {
                 chromaScratch[pc] += p2
-                if f >= 75.0 && f <= 260.0 { bassChromaScratch[pc] += p2 }
             }
             if f >= 80.0 && f <= 2500.0 {
                 loEnergy += p2
@@ -443,13 +460,6 @@ final class LiveMusicalEar {
             }
         }
         let cSum = chromaScratch.reduce(0.0, +) + 1e-12
-        let bSum = bassChromaScratch.reduce(0.0, +) + 1e-12
-        for k in 0..<12 {
-            let nc = chromaScratch[k] / cSum
-            let nb = bassChromaScratch[k] / bSum
-            smoothedChroma[k] = isSilent ? smoothedChroma[k] * 0.72 : (0.38 * nc + 0.62 * smoothedChroma[k])
-            smoothedBassChroma[k] = isSilent ? smoothedBassChroma[k] * 0.72 : (0.38 * nb + 0.62 * smoothedBassChroma[k])
-        }
         var chromaEnt = 0.0
         for k in 0..<12 {
             let p = chromaScratch[k] / cSum
@@ -474,31 +484,19 @@ final class LiveMusicalEar {
             }
         }
 
-        if !isSilent {
-            roleConfHist.append(f0Conf)
-            roleEntHist.append(chromaEnt)
-            roleHiRatioHist.append(hiRatio)
-            roleCentHist.append(centroid)
-            roleOctaveRatioHist.append(octaveDyadScore)
-            if roleConfHist.count > 90 {
-                roleConfHist.removeFirst()
-                roleEntHist.removeFirst()
-                roleHiRatioHist.removeFirst()
-                roleCentHist.removeFirst()
-                roleOctaveRatioHist.removeFirst()
-            }
-        }
-
         let role: String
         if isSilent {
             role = "silent"
         } else {
-            let nTail = min(45, roleConfHist.count)
-            let meanConf = nTail == 0 ? 0.0 : roleConfHist.suffix(nTail).reduce(0, +) / Double(nTail)
-            let meanEnt = nTail == 0 ? 0.75 : roleEntHist.suffix(nTail).reduce(0, +) / Double(nTail)
-            let meanHi = nTail == 0 ? 0.30 : roleHiRatioHist.suffix(nTail).reduce(0, +) / Double(nTail)
-            let meanCent = nTail == 0 ? 1000.0 : roleCentHist.suffix(nTail).reduce(0, +) / Double(nTail)
-            let meanOctDyad = nTail == 0 ? 0.0 : roleOctaveRatioHist.suffix(nTail).reduce(0, +) / Double(nTail)
+            let features = SIMD8(f0Conf, chromaEnt, hiRatio, centroid, octaveDyadScore, 0, 0, 0)
+            roleHistory[roleWrite] = features
+            roleWrite = (roleWrite + 1) % roleHistory.count
+            roleCount = min(roleCount + 1, roleHistory.count)
+            var sum = SIMD8<Double>.zero
+            for i in roleWrite..<roleCount { sum += roleHistory[i] }
+            for i in 0..<roleWrite { sum += roleHistory[i] }
+            let means = sum / Double(roleCount)
+            let (meanConf, meanEnt, meanHi, meanCent, meanOctDyad) = (means[0], means[1], means[2], means[3], means[4])
 
             let isCleanMonoLead = (meanConf >= 0.48 && meanEnt <= 0.60 && meanOctDyad < 0.55)
             let isHighRegisterSolo = (meanHi >= 0.65 && meanCent >= 1380.0 && meanConf >= 0.42 && meanEnt <= 0.86)
@@ -522,64 +520,58 @@ final class LiveMusicalEar {
             f0Conf: f0Conf,
             role: role
         )
-        barFrames.append(ef)
-        return (ef, completedBars)
+        swap(&prevMag, &mag)
+        frameCount += 1
+        if !isSilent { activeCount += 1 }
+        if ef.isHeldSustain { heldCount += 1 }
+        if role == "lead" { leadCount += 1 } else if role == "comping" { compCount += 1 }
+        energySum += fastEnergy
+        return (ef, completions.isEmpty ? [] : completions)
     }
 
     func finalizeRemaining() -> BarSummary? {
-        guard !barFrames.isEmpty else { return nil }
+        guard frameCount > 0 else { return nil }
         return finalizeBar(currentBar)
     }
 
-    private func finalizeBar(_ barIdx: Int) -> BarSummary {
-        let n = max(1, barFrames.count)
-        var activeCount = 0
-        var heldCount = 0
-        var leadCnt = 0
-        var compCnt = 0
-        var energySum = 0.0
-        for f in barFrames {
-            if !f.isSilent { activeCount += 1 }
-            if f.isHeldSustain { heldCount += 1 }
-            if f.role == "lead" { leadCnt += 1 } else if f.role == "comping" { compCnt += 1 }
-            energySum += f.fastEnergy
-        }
-        let activeRatio = Double(activeCount) / Double(n)
-        let heldRatio = Double(heldCount) / Double(n)
-        let meanEnergy = barFrames.isEmpty ? 0.0 : energySum / Double(n)
-        let domRole = (activeRatio < 0.18 || barFrames.isEmpty) ? "silent" : (leadCnt > compCnt ? "lead" : "comping")
-
-        var accents = [Double](repeating: 0.0, count: 16)
-        var lickNotes: [LickNote] = []
-        var offsets: [Double] = []
-        offsets.reserveCapacity(barOnsets.count)
-        for ev in barOnsets {
+    private static func describe(_ onsets: ArraySlice<OnsetEvent>, accents: inout [Double], notes: inout [LickNote]) {
+        for ev in onsets {
             accents[ev.slot16] = max(accents[ev.slot16], ev.strength)
-            offsets.append(ev.offsetMs)
             if let m = ev.midiPitch, ev.pitchConf >= 0.72 {
-                lickNotes.append(LickNote(slot16: ev.slot16, midi: m, strength: ev.strength))
+                notes.append(LickNote(slot16: ev.slot16, midi: m, strength: ev.strength))
             }
         }
-        offsets.sort()
-        let medianOffset = offsets.isEmpty ? 0.0 : offsets[offsets.count / 2]
-        let simPrev = barSummaries.last.map { rhythmSimilarity($0.accents, accents) } ?? 0.0
+    }
 
-        let summary = BarSummary(
-            barIdx: barIdx,
-            onsetCount: barOnsets.count,
-            activeRatio: activeRatio,
-            heldRatio: heldRatio,
-            meanEnergy: meanEnergy,
-            dominantRole: domRole,
-            accents: accents,
-            meanOffsetMs: medianOffset,
-            lickNotes: lickNotes,
-            riffSimilarityPrev: simPrev
-        )
-        barSummaries.append(summary)
-        barFrames.removeAll(keepingCapacity: true)
-        barOnsets.removeAll(keepingCapacity: true)
+    private func finalizeBar(_ barIdx: Int) -> BarSummary {
+        let n = Double(max(1, frameCount))
+        let activeRatio = Double(activeCount) / n
+        let domRole = activeRatio < 0.18 ? "silent" : (leadCount > compCount ? "lead" : "comping")
+        let range = firstBarOnset..<allOnsets.count
+        let onsets = allOnsets[range]
+        for i in accents.indices { accents[i] = 0 }
+        notes.removeAll(keepingCapacity: true)
+        Self.describe(onsets, accents: &accents, notes: &notes)
+        offsets.removeAll(keepingCapacity: true)
+        for ev in onsets { offsets.append(ev.offsetMs) }
+        offsets.withUnsafeMutableBufferPointer { $0.sort() }
+        let median = offsets.isEmpty ? 0 : offsets[offsets.count / 2]
+        let sim = archive.isEmpty ? 0 : rhythmSimilarity(previousAccents, accents)
+        var summary = BarSummary(barIdx: barIdx, onsetCount: range.count, activeRatio: activeRatio,
+                                 heldRatio: Double(heldCount) / n, meanEnergy: energySum / n, dominantRole: domRole,
+                                 accents: [], meanOffsetMs: median, lickNotes: [], riffSimilarityPrev: sim)
+        archive.append((summary, range))
+        summary.accents = accents
+        summary.lickNotes = notes
+        swap(&previousAccents, &accents)
+        firstBarOnset = range.upperBound
         pendingPitchOnsetIdx = nil
+        frameCount = 0
+        activeCount = 0
+        heldCount = 0
+        leadCount = 0
+        compCount = 0
+        energySum = 0
         return summary
     }
 
@@ -591,9 +583,12 @@ final class LiveMusicalEar {
         if maxLag <= minLag { return (0, 0) }
 
         var mean: Float = 0
-        vDSP_meanv(ring, 1, &mean, vDSP_Length(n))
-        var negMean = -mean
-        vDSP_vsadd(ring, 1, &negMean, &yinX, 1, vDSP_Length(n))
+        ring.withUnsafeBufferPointer { rb in
+            let window = rb.baseAddress! + ringHead
+            vDSP_meanv(window, 1, &mean, vDSP_Length(n))
+            var negMean = -mean
+            vDSP_vsadd(window, 1, &negMean, &yinX, 1, vDSP_Length(n))
+        }
 
         var energy: Float = 0
         vDSP_dotpr(yinX, 1, yinX, 1, &energy, vDSP_Length(n))
@@ -616,11 +611,15 @@ final class LiveMusicalEar {
                                 var sy = DSPSplitComplex(realp: yrp.baseAddress!, imagp: yip.baseAddress!)
                                 var sz = DSPSplitComplex(realp: zrp.baseAddress!, imagp: zip.baseAddress!)
 
-                                yinPadX.withUnsafeBytes { b in
-                                    vDSP_ctoz(b.bindMemory(to: DSPComplex.self).baseAddress!, 2, &sx, 1, vDSP_Length(half))
+                                yinPadX.withUnsafeBufferPointer { b in
+                                    b.baseAddress!.withMemoryRebound(to: DSPComplex.self, capacity: half) {
+                                        vDSP_ctoz($0, 2, &sx, 1, vDSP_Length(half))
+                                    }
                                 }
-                                yinPadX0.withUnsafeBytes { b in
-                                    vDSP_ctoz(b.bindMemory(to: DSPComplex.self).baseAddress!, 2, &sy, 1, vDSP_Length(half))
+                                yinPadX0.withUnsafeBufferPointer { b in
+                                    b.baseAddress!.withMemoryRebound(to: DSPComplex.self, capacity: half) {
+                                        vDSP_ctoz($0, 2, &sy, 1, vDSP_Length(half))
+                                    }
                                 }
                                 vDSP_fft_zrip(yinFFTSetup, &sx, 1, yinLog2n, FFTDirection(FFT_FORWARD))
                                 vDSP_fft_zrip(yinFFTSetup, &sy, 1, yinLog2n, FFTDirection(FFT_FORWARD))
@@ -632,11 +631,14 @@ final class LiveMusicalEar {
                                 zip[0] = nyq
 
                                 vDSP_fft_zrip(yinFFTSetup, &sz, 1, yinLog2n, FFTDirection(FFT_INVERSE))
-                                yinCorr.withUnsafeMutableBytes { b in
-                                    vDSP_ztoc(&sz, 1, b.bindMemory(to: DSPComplex.self).baseAddress!, 2, vDSP_Length(half))
+                                yinCorr.withUnsafeMutableBufferPointer { b in
+                                    let corr = b.baseAddress!
+                                    corr.withMemoryRebound(to: DSPComplex.self, capacity: half) {
+                                        vDSP_ztoc(&sz, 1, $0, 2, vDSP_Length(half))
+                                    }
+                                    var invScale = 1.0 / Float(4 * fftN)
+                                    vDSP_vsmul(corr, 1, &invScale, corr, 1, vDSP_Length(maxLag))
                                 }
-                                var invScale = 1.0 / Float(4 * fftN)
-                                vDSP_vsmul(yinCorr, 1, &invScale, &yinCorr, 1, vDSP_Length(maxLag))
                             }
                         }
                     }
@@ -696,30 +698,5 @@ final class LiveMusicalEar {
         let hz = sampleRate / max(tauF, 1.0)
         let conf = min(1.0, max(0.0, 1.0 - val))
         return (hz, conf)
-    }
-
-    /// Fast real-time chord estimator from smoothed 12-tone harmonic + bass chroma (used by Rousseau visualizer!).
-    func currentLiveChord() -> (name: String, midiNotes: [Int])? {
-        let total = smoothedChroma.reduce(0.0, +)
-        guard total > 0.15 else { return nil }
-        let names = ["C", "C#", "D", "Eb", "E", "F", "F#", "G", "Ab", "A", "Bb", "B"]
-        var bestScore = -1e9
-        var bestRoot = 0
-        var bestIsMinor = false
-        for r in 0..<12 {
-            let sMaj = 1.15 * smoothedChroma[r] + 0.95 * smoothedChroma[(r + 4) % 12] + 0.85 * smoothedChroma[(r + 7) % 12]
-                - 0.25 * smoothedChroma[(r + 3) % 12] - 0.20 * smoothedChroma[(r + 1) % 12]
-                + 0.45 * smoothedBassChroma[r]
-            if sMaj > bestScore { bestScore = sMaj; bestRoot = r; bestIsMinor = false }
-            let sMin = 1.15 * smoothedChroma[r] + 0.95 * smoothedChroma[(r + 3) % 12] + 0.85 * smoothedChroma[(r + 7) % 12]
-                - 0.25 * smoothedChroma[(r + 4) % 12] - 0.20 * smoothedChroma[(r + 1) % 12]
-                + 0.45 * smoothedBassChroma[r]
-            if sMin > bestScore { bestScore = sMin; bestRoot = r; bestIsMinor = true }
-        }
-        guard bestScore > 0.36 else { return nil }
-        let base = 48 + bestRoot // C3..B3 root
-        let third = bestIsMinor ? 3 : 4
-        let notes = [base, base + third, base + 7, base + 12]
-        return (names[bestRoot] + (bestIsMinor ? "m" : ""), notes)
     }
 }

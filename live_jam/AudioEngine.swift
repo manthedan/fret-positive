@@ -3,6 +3,7 @@ import AVFoundation
 import CoreAudio
 import AudioToolbox
 import os
+import Synchronization
 
 // MARK: - Audio Device Inspection & Smart Bluetooth-Mic Avoidance
 
@@ -265,72 +266,98 @@ private struct QueuedAction {
 
 // MARK: - Real-Time Lock-Free SPSC Audio Capture Ring Buffer (Zero Allocations on Audio I/O Thread!)
 
+/// Single-producer / single-consumer ring of mono Float32 samples.
+///
+/// The audio I/O thread (`push`) and the session queue (`drain`) never block each other: there is no lock, only
+/// two monotonically increasing sample counters, each written by exactly one side.
+///   - `published` — how many samples the producer has written, paired with the host time at the end of the
+///     newest one. Both travel in ONE double-word atomic, so the consumer can never see a count from one push
+///     with the timestamp of another.
+///   - `consumed` — how many samples the consumer has taken.
+/// A counter's low bits are the position in `storage` (the capacity is a power of two), so a push or a drain is
+/// at most two block copies.
+///
+/// If the consumer stalls until the ring is full, the producer drops whole pushes — and keeps dropping until the
+/// ring has been drained empty — so the samples in the ring are always one gap-free run ending at the published
+/// host time. (A producer must never touch unread samples: the consumer may be copying them.)
 private final class RealtimeMicRingBuffer: @unchecked Sendable {
-    private var lock = os_unfair_lock_s()
-    private var buf: [Float]
-    private var readIdx: Int = 0
-    private var writeIdx: Int = 0
-    private var count: Int = 0
-    private var latestEndHostSec: Double = 0.0
-    private let capacity: Int
+    let capacity: Int
+    private let mask: Int
+    private let storage: UnsafeMutablePointer<Float>
+    private let published = Atomic<WordPair>(WordPair(first: 0, second: 0))   // (samples written, end host time bits)
+    private let consumed = Atomic<Int>(0)
+    private var dropping = false   // producer-only: the ring overflowed and has not been drained empty since
 
     init(capacity: Int = 65536) {
+        precondition(capacity > 0 && capacity & (capacity - 1) == 0, "RealtimeMicRingBuffer capacity must be a power of two")
         self.capacity = capacity
-        self.buf = [Float](repeating: 0, count: capacity)
+        self.mask = capacity - 1
+        self.storage = .allocate(capacity: capacity)
+        self.storage.initialize(repeating: 0, count: capacity)
     }
 
+    deinit {
+        storage.deallocate()
+    }
+
+    /// Discards everything buffered. Consumer-only. The caller must serialize reset with drain on the session queue.
     func reset() {
-        os_unfair_lock_lock(&lock)
-        readIdx = 0; writeIdx = 0; count = 0; latestEndHostSec = 0.0
-        os_unfair_lock_unlock(&lock)
+        consumed.store(Int(published.load(ordering: .acquiring).first), ordering: .releasing)
     }
 
-    /// Real-time audio I/O thread producer: ZERO allocations, ZERO Objective-C/Dispatch calls!
+    /// Real-time audio I/O thread producer: lock-free SPSC, ZERO allocations, ZERO Objective-C/Dispatch calls!
     func push(audioBufferList: UnsafePointer<AudioBufferList>, frameCount: Int, endHostSec: Double, isInterleaved: Bool, channelCount: Int) {
         guard frameCount > 0 else { return }
         let abl = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: audioBufferList))
         guard let firstBuf = abl.first, let mData = firstBuf.mData else { return }
-        let floats = mData.assumingMemoryBound(to: Float.self)
         let strideStep = isInterleaved ? max(1, channelCount) : 1
 
-        os_unfair_lock_lock(&lock)
-        for i in 0..<frameCount {
-            if count == capacity {
-                readIdx = (readIdx + 1) % capacity
-                count -= 1
-            }
-            buf[writeIdx] = floats[i * strideStep]
-            writeIdx = (writeIdx + 1) % capacity
-            count += 1
+        // Divide the available bytes first so malformed counts cannot overflow a byte-size product.
+        guard frameCount <= Int(firstBuf.mDataByteSize) / MemoryLayout<Float>.size / strideStep else { return }
+        let floats = mData.assumingMemoryBound(to: Float.self)
+
+        let written = Int(published.load(ordering: .relaxed).first)   // only this thread stores it
+        let used = written - consumed.load(ordering: .acquiring)
+        if dropping {
+            guard used == 0 else { return }
+            dropping = false
         }
-        latestEndHostSec = endHostSec
-        os_unfair_lock_unlock(&lock)
+        guard frameCount <= capacity - used else {
+            dropping = true
+            return
+        }
+
+        let start = written & mask
+        let firstPart = min(frameCount, capacity - start)
+        if strideStep == 1 {
+            (storage + start).update(from: floats, count: firstPart)
+            storage.update(from: floats + firstPart, count: frameCount - firstPart)
+        } else {
+            // Interleaved input: keep channel 0.
+            for i in 0..<firstPart { storage[start + i] = floats[i * strideStep] }
+            for i in firstPart..<frameCount { storage[i - firstPart] = floats[i * strideStep] }
+        }
+        published.store(WordPair(first: UInt(written + frameCount), second: UInt(endHostSec.bitPattern)), ordering: .releasing)
     }
 
-    /// Consumer on `sessionQueue`: drains available samples into `out` and returns `(startHostSec, sampleCount)`.
-    func drain(into out: inout [Float], sampleRate: Double) -> (startHostSec: Double, count: Int) {
-        os_unfair_lock_lock(&lock)
-        let n = count
-        if n == 0 {
-            os_unfair_lock_unlock(&lock)
-            return (0.0, 0)
-        }
-        if out.count < n { out = [Float](repeating: 0, count: n) }
-        let firstPart = min(n, capacity - readIdx)
-        buf.withUnsafeBufferPointer { src in
-            out.withUnsafeMutableBufferPointer { dst in
-                _ = memcpy(dst.baseAddress!, src.baseAddress! + readIdx, firstPart * MemoryLayout<Float>.size)
-                if n > firstPart {
-                    _ = memcpy(dst.baseAddress! + firstPart, src.baseAddress!, (n - firstPart) * MemoryLayout<Float>.size)
-                }
-            }
-        }
-        readIdx = (readIdx + n) % capacity
-        count = 0
-        let endHost = latestEndHostSec
-        os_unfair_lock_unlock(&lock)
-        let startHost = endHost - (Double(n) / max(1.0, sampleRate))
-        return (startHost, n)
+    /// Consumer on `sessionQueue`: moves up to `out.count` of the oldest buffered samples into `out` and returns
+    /// `(startHostSec, sampleCount)`. Never blocks, never allocates. Hand it a buffer of `capacity` samples to take
+    /// everything in one call.
+    func drain(into out: UnsafeMutableBufferPointer<Float>, sampleRate: Double) -> (startHostSec: Double, count: Int) {
+        let snapshot = published.load(ordering: .acquiring)
+        let read = consumed.load(ordering: .relaxed)
+        let available = Int(snapshot.first) - read
+        let n = min(available, out.count)
+        guard n > 0, let dst = out.baseAddress else { return (0.0, 0) }
+
+        let start = read & mask
+        let firstPart = min(n, capacity - start)
+        dst.update(from: storage + start, count: firstPart)
+        (dst + firstPart).update(from: storage, count: n - firstPart)
+        consumed.store(read + n, ordering: .releasing)
+
+        let endHostSec = Double(bitPattern: UInt64(snapshot.second))
+        return (endHostSec - Double(available) / max(1.0, sampleRate), n)
     }
 }
 
@@ -340,9 +367,11 @@ final class LiveJamEngine: @unchecked Sendable {
     let engine = AVAudioEngine()
     private let inputEngine = AVAudioEngine()
     private var micSinkNode: AVAudioSinkNode?
-    private let micRing = RealtimeMicRingBuffer(capacity: 65536)
+    private static let micRingCapacity = 65536
+    private let micRing = RealtimeMicRingBuffer(capacity: micRingCapacity)
     private var micDrainTimer: DispatchSourceTimer?
-    private var micDrainScratch = [Float](repeating: 0, count: 4096)
+    // As large as the ring, so one drain always takes everything buffered and never has to grow.
+    private var micDrainScratch = [Float](repeating: 0, count: micRingCapacity)
     private var usingSinkNode: Bool = false
     let drums = AVAudioUnitSampler()
     var studioDrums: StudioDrumRack?
@@ -404,7 +433,7 @@ final class LiveJamEngine: @unchecked Sendable {
     // SessionQueue-owned analysis & calibration state
     private var lookaheadTimer: DispatchSourceTimer?
     private var hopAccumulator: [Float] = []
-    private var hopReadOffset: Int = 0
+
     private var nextHopStartSec: Double? = nil
     private var polyStreamStartHostSec: Double? = nil
     private var calClickTimes: [Double] = []
@@ -637,7 +666,7 @@ final class LiveJamEngine: @unchecked Sendable {
         sessionQueue.sync {
             configureBeforeStart?(sr)
             hopAccumulator.removeAll(keepingCapacity: true)
-            hopReadOffset = 0
+            hopAccumulator.reserveCapacity(ear?.hopSize ?? 1024)
             nextHopStartSec = nil
             polyStreamStartHostSec = nil
             _ = sessionFSM.send(.beginJamCountIn, atSec: 0)
@@ -716,19 +745,20 @@ final class LiveJamEngine: @unchecked Sendable {
 
         // Council low-latency capture path: attach AVAudioSinkNode directly to inputEngine.inputNode!
         // Runs at the 256-frame (~5.3ms) hardware I/O quantum instead of installTap's ~100ms chunks!
-        micRing.reset()
+        sessionQueue.sync { micRing.reset() }
         let ringRef = micRing
         let sr = sampleRate
         let isInterleaved = tapInFmt.isInterleaved
         let chCount = Int(tapInFmt.channelCount)
         if tapInFmt.commonFormat == .pcmFormatFloat32 {
+            let hostTicksToSec = AudioHostClock.secondsPerTick
             let sink = AVAudioSinkNode { timestamp, frameCount, audioBufferList in
                 let fc = Int(frameCount)
                 let startHost: Double
                 if (timestamp.pointee.mFlags.rawValue & AudioTimeStampFlags.hostTimeValid.rawValue) != 0 {
-                    startHost = AVAudioTime.seconds(forHostTime: timestamp.pointee.mHostTime)
+                    startHost = Double(timestamp.pointee.mHostTime) * hostTicksToSec
                 } else {
-                    startHost = ProcessInfo.processInfo.systemUptime - (Double(fc) / sr)
+                    startHost = Double(mach_absolute_time()) * hostTicksToSec - (Double(fc) / sr)
                 }
                 let endHost = startHost + (Double(fc) / sr)
                 ringRef.push(audioBufferList: audioBufferList, frameCount: fc, endHostSec: endHost, isInterleaved: isInterleaved, channelCount: chCount)
@@ -744,10 +774,14 @@ final class LiveJamEngine: @unchecked Sendable {
             dTimer.schedule(deadline: .now(), repeating: .milliseconds(4), leeway: .microseconds(500))
             dTimer.setEventHandler { [weak self] in
                 guard let self = self else { return }
-                let (bufStartSec, n) = self.micRing.drain(into: &self.micDrainScratch, sampleRate: sr)
+                let (bufStartSec, n) = self.micDrainScratch.withUnsafeMutableBufferPointer {
+                    self.micRing.drain(into: $0, sampleRate: sr)
+                }
                 guard n > 0 else { return }
-                let monoSlice = Array(self.micDrainScratch[0..<n])
-                self.handleCapturedMonoOnSessionQueue(mono: monoSlice, bufStartSec: bufStartSec, sr: sr)
+                self.micDrainScratch.withUnsafeBufferPointer { scratch in
+                    let mono = UnsafeBufferPointer(rebasing: scratch.prefix(n))
+                    self.handleCapturedMonoOnSessionQueue(mono: mono, bufStartSec: bufStartSec, sr: sr)
+                }
             }
             micDrainTimer = dTimer
             dTimer.resume()
@@ -851,11 +885,13 @@ final class LiveJamEngine: @unchecked Sendable {
 
         let sr = sampleRate
         sessionQueue.async { [weak self] in
-            self?.handleCapturedMonoOnSessionQueue(mono: mono, bufStartSec: bufStartSec, sr: sr)
+            mono.withUnsafeBufferPointer { samples in
+                self?.handleCapturedMonoOnSessionQueue(mono: samples, bufStartSec: bufStartSec, sr: sr, owned: mono)
+            }
         }
     }
 
-    private func handleCapturedMonoOnSessionQueue(mono: [Float], bufStartSec: Double, sr: Double) {
+    private func handleCapturedMonoOnSessionQueue(mono: UnsafeBufferPointer<Float>, bufStartSec: Double, sr: Double, owned: [Float]? = nil) {
         if sessionFSM.isCalibratingNoise || sessionFSM.isCalibratingTaps {
             processCalibrationBuffer(mono: mono, bufStartSec: bufStartSec, sr: sr)
             return
@@ -863,8 +899,9 @@ final class LiveJamEngine: @unchecked Sendable {
         guard sessionFSM.isAnalysisAllowed, let startHost = sessionFSM.jamStartHostSec else { return }
 
         if recordedFileURL != nil {
+            let recording = owned ?? Array(mono) // The writer outlives the drain buffer.
             recordQueue.async { [weak self] in
-                self?.writeTimestampedMono(mono: mono, bufStartSec: bufStartSec, jamStart: startHost)
+                self?.writeTimestampedMono(mono: recording, bufStartSec: bufStartSec, jamStart: startHost)
             }
         }
         processLiveBuffer(mono: mono, bufStartSec: bufStartSec, jamStart: startHost, sr: sr)
@@ -992,7 +1029,7 @@ final class LiveJamEngine: @unchecked Sendable {
         return (adaptedThresh, routeFallbackOffsetSec, offsets.count)
     }
 
-    private func processCalibrationBuffer(mono: [Float], bufStartSec: Double, sr: Double) {
+    private func processCalibrationBuffer(mono: UnsafeBufferPointer<Float>, bufStartSec: Double, sr: Double) {
         let step = 256
         var pos = 0
         while pos < mono.count {
@@ -1167,7 +1204,7 @@ final class LiveJamEngine: @unchecked Sendable {
         }
         sessionQueue.sync {
             hopAccumulator.removeAll(keepingCapacity: true)
-            hopReadOffset = 0
+            hopAccumulator.reserveCapacity(ear?.hopSize ?? 1024)
             nextHopStartSec = nil
             _ = sessionFSM.send(.startJam(startHostSec: startNow), atSec: 0)
             brain.scheduleOpeningBar()
@@ -1400,58 +1437,61 @@ final class LiveJamEngine: @unchecked Sendable {
 
     // MARK: - Live Buffer Analysis (Owned by sessionQueue; zero front-shift O(n) copy per hop!)
 
-    private func processLiveBuffer(mono: [Float], bufStartSec: Double, jamStart: Double, sr: Double) {
+    private func processLiveBuffer(mono: UnsafeBufferPointer<Float>, bufStartSec: Double, jamStart: Double, sr: Double) {
         guard let ear = self.ear else { return }
         let hopN = ear.hopSize
         if nextHopStartSec == nil { nextHopStartSec = bufStartSec }
-        hopAccumulator.append(contentsOf: mono)
         let nowJam = ProcessInfo.processInfo.systemUptime - jamStart
 
         // Feed the Council v2 PolyphonicGuitarTracker directly at its native 5.33ms (256-sample) hop!
         // Anchor exact Mach host time on the first analyzed sample so backdated ribbons have sub-ms accuracy!
         if let pt = polyTracker, let visCb = onGuitarVisualEvents {
             if polyStreamStartHostSec == nil { polyStreamStartHostSec = bufStartSec }
-            let evs = mono.withUnsafeBufferPointer { ptr in
-                pt.processSamples(ptr)
-            }
+            let evs = pt.processSamples(mono)
             if !evs.isEmpty {
                 visCb(evs, polyStreamStartHostSec ?? jamStart)
             }
         }
 
         var latestFrame: EarFrame? = nil
-        while (hopAccumulator.count - hopReadOffset) >= hopN {
-            let hopStart = nextHopStartSec ?? bufStartSec
-            let hopEndAbs = hopStart + Double(hopN) / sr
+        func processHop(_ slice: UnsafeBufferPointer<Float>) {
+            let hopEndAbs = (nextHopStartSec ?? bufStartSec) + Double(hopN) / sr
             nextHopStartSec = hopEndAbs
-
-            let startOffset = hopReadOffset
-            hopReadOffset += hopN
-
             let hopEndJam = hopEndAbs - jamStart
-            if hopEndJam < 0 { continue }
-
-            hopAccumulator.withUnsafeBufferPointer { fullBuf in
-                let slice = UnsafeBufferPointer(start: fullBuf.baseAddress! + startOffset, count: hopN)
-                let (ef, completedBars) = ear.processHop(slice, rawTimeSec: hopEndJam)
-                if !isMicOnlyMonitor, let b = brain {
-                    for bar in completedBars { b.onBarComplete(bar) }
-                    b.ensureBarScheduledAhead(forNowJamSec: nowJam, lookaheadSec: 0.16)
-                    b.onFrame(ef, nowJamSec: nowJam)
-                    if let stopAt = b.endingStopTimeSec, sessionFSM.endingStopAtJamSec == nil {
-                        _ = sessionFSM.send(.scheduleEnding(stopAtJamSec: stopAt), atSec: nowJam)
-                    }
+            guard hopEndJam >= 0 else { return }
+            let (ef, completedBars) = ear.processHop(slice, rawTimeSec: hopEndJam)
+            if !isMicOnlyMonitor, let b = brain {
+                for bar in completedBars { b.onBarComplete(bar) }
+                b.ensureBarScheduledAhead(forNowJamSec: nowJam, lookaheadSec: 0.16)
+                b.onFrame(ef, nowJamSec: nowJam)
+                if let stopAt = b.endingStopTimeSec, sessionFSM.endingStopAtJamSec == nil {
+                    _ = sessionFSM.send(.scheduleEnding(stopAtJamSec: stopAt), atSec: nowJam)
                 }
-                latestFrame = ef
             }
+            latestFrame = ef
+        }
+        var offset = 0
+        let need = hopN - hopAccumulator.count
+        if need <= 0 {
+            hopAccumulator.removeAll(keepingCapacity: true)
+        } else if !hopAccumulator.isEmpty {
+            let count = min(need, mono.count)
+            hopAccumulator.append(contentsOf: mono.prefix(count))
+            offset += count
+            if hopAccumulator.count == hopN {
+                hopAccumulator.withUnsafeBufferPointer(processHop)
+                hopAccumulator.removeAll(keepingCapacity: true)
+            }
+        }
+        while offset + hopN <= mono.count {
+            processHop(UnsafeBufferPointer(rebasing: mono[offset..<(offset + hopN)]))
+            offset += hopN
+        }
+        if offset < mono.count {
+            hopAccumulator.append(contentsOf: mono[offset...])
         }
         if let ef = latestFrame {
             onHudUpdate?(ef, isMicOnlyMonitor ? nil : brain?.decisions.last)
-        }
-        // Periodically compact read cursor to avoid unbounded growth
-        if hopReadOffset >= hopN * 8 {
-            hopAccumulator.removeFirst(hopReadOffset)
-            hopReadOffset = 0
         }
     }
 }
