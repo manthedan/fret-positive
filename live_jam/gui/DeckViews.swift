@@ -113,97 +113,207 @@ struct BandRow: View {
     var body: some View {
         HStack(spacing: 8) {
             ForEach(players) { player in
-                PlayerStrip(player: player, theme: vm.theme, signal: vm.signal, compact: compact, live: vm.phase == .jamming)
+                PlayerStrip(player: player, theme: vm.theme, signal: vm.signal, compact: compact, live: vm.phase == .jamming,
+                            soloed: vm.isSoloed(player: player.id), silenced: vm.isSilenced(player: player.id),
+                            toggleMute: { vm.toggleMute(player: player.id) }, toggleSolo: { vm.toggleSolo(player: player.id) })
             }
             TransportButton(vm: vm)
                 .frame(width: compact ? 124 : 150)
         }
         .frame(height: BandRow.height)
         .animation(.easeOut(duration: 0.2), value: vm.activePlayerIndices)
+        .animation(.easeOut(duration: 0.15), value: vm.soloedPlayers)
     }
 }
 
-/// One player: icon button (mute) · name + patch · fader · level read-out · hotkey keycap.
-/// A muted player recedes (≈ 0.48) instead of shouting, so the ones still playing stand out.
+/// One channel strip, laid out like a session-player strip in a DAW:
+///
+///     ┌──────┐  French Horns                   85%      row 1 · full name · level, only when it says something
+///     │ lamp │  Legato                       [M] [S]    row 2 · patch · mute / solo toggles
+///     └──────┘  ━━━━━━━━━━━━━━━●────╵─────────────      row 3 · fader (unity tick) over a slim live-activity bar
+///
+/// Row 1 stays quiet at unity: the readout appears only off 100 %, or as `MUTED` / `SOLO`. The `1`–`5`
+/// hotkeys live in the tooltips and the Shortcuts sheet, not on the lamp. A silenced player — muted, or
+/// left out of somebody else's solo — recedes (≈ 0.48) instead of shouting, so the ones still playing stand out.
 private struct PlayerStrip: View {
     let player: BandPlayer
     let theme: StageTheme
     let signal: StageSignal
     var compact: Bool = false
     var live: Bool = false
+    /// `S` is lit on this strip.
+    var soloed: Bool = false
+    /// Not sounding: muted, or another strip is soloed.
+    var silenced: Bool = false
+    let toggleMute: () -> Void
+    let toggleSolo: () -> Void
 
     private static let mutedOpacity = 0.48
 
+    /// The patch without the instrument's own name in front of it: `French Horns Legato` under
+    /// `French Horns` reads `Legato`, so the subtitle never repeats (or crowds) the title.
+    private var patch: String {
+        let source = player.source.replacingOccurrences(of: " (Logic EXS)", with: "")
+        for prefix in [player.name, String(player.name.dropLast())] where prefix.count >= 4 {
+            if source.count > prefix.count + 1, source.lowercased().hasPrefix(prefix.lowercased() + " ") {
+                return String(source.dropFirst(prefix.count + 1))
+            }
+        }
+        return source
+    }
+
     var body: some View {
         let muted = player.muted.wrappedValue
-        let recede = muted ? PlayerStrip.mutedOpacity : 1.0
-        HStack(spacing: compact ? 7 : 9) {
-            Button { player.muted.wrappedValue.toggle() } label: {
-                PlayerLamp(index: player.id, glyph: player.glyph, color: player.color, muted: muted, signal: signal, live: live)
-                    .frame(width: 40, height: 40)
+        let recede = silenced ? PlayerStrip.mutedOpacity : 1.0
+        let lamp: CGFloat = compact ? 34 : 38
+        HStack(spacing: compact ? 6 : 8) {
+            Button(action: toggleMute) {
+                PlayerLamp(index: player.id, glyph: player.glyph, color: player.color, muted: silenced, slashed: muted, signal: signal, live: live)
+                    .frame(width: lamp, height: lamp)
                     .opacity(recede)
             }
             .buttonStyle(StagePressStyle(scale: 0.92))
             .help(muted ? "Unmute \(player.name) (\(player.hotkey))" : "Mute \(player.name) (\(player.hotkey))")
 
             VStack(alignment: .leading, spacing: 2) {
-                HStack(alignment: .center, spacing: 5) {
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
                     Text(player.name)
                         .font(.system(size: 12.5, weight: .bold, design: .rounded))
-                        .foregroundStyle(theme.ink.opacity(muted ? 0.62 : 0.96))
+                        .foregroundStyle(theme.ink.opacity(silenced ? 0.62 : 0.96))
                         .lineLimit(1)
-                        .minimumScaleFactor(0.8)
-                        .layoutPriority(1)
+                        .fixedSize()
+                        .layoutPriority(2)
                     Spacer(minLength: 2)
-                    if muted {
-                        Text("MUTED")
-                            .font(.system(size: 8.5, weight: .heavy, design: .rounded))
-                            .kerning(0.7)
-                            .foregroundStyle(theme.ink.opacity(0.55))
-                            .padding(.horizontal, 5)
-                            .padding(.vertical, 1.5)
-                            .background(Capsule().fill(Color.white.opacity(0.10)))
-                            .fixedSize()
-                    } else {
-                        Text("\(Int((player.volume.wrappedValue * 100).rounded()))%")
-                            .font(.system(size: 11, weight: .semibold, design: .rounded))
-                            .monospacedDigit()
-                            .foregroundStyle(theme.ink.opacity(0.80))
-                            .fixedSize()
-                    }
-                    // The mute hotkey sits in the strip's top-right corner, clear of the icon ring.
-                    Keycap(label: player.hotkey, ink: theme.ink, size: 8.5)
-                        .opacity(muted ? 0.70 : 1.0)
+                    levelReadout(muted: muted)
                 }
-                .frame(height: 17)
-                Text(player.source.replacingOccurrences(of: " (Logic EXS)", with: ""))
-                    .font(.system(size: 10.5, weight: .medium, design: .rounded))
-                    .foregroundStyle(theme.ink.opacity(muted ? 0.50 : 0.70))
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.85)
-                    .truncationMode(.tail)
-                StageSlider(value: player.volume, range: 0.0...1.4, resetValue: 1.0, tint: player.color, dimmed: muted, notch: 1.0, height: 12)
-                    .opacity(recede)
-                    .help("Drag to set level · double-click for 100%")
+                .frame(height: 15)
+                HStack(alignment: .center, spacing: 4) {
+                    Text(patch)
+                        .font(.system(size: 10.5, weight: .medium, design: .rounded))
+                        .foregroundStyle(theme.ink.opacity(silenced ? 0.50 : 0.72))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.9)
+                        .truncationMode(.tail)
+                    Spacer(minLength: 2)
+                    StripToggle(letter: "M", isOn: muted, implied: silenced && !muted, onTint: Color.white.opacity(0.88), ink: theme.ink, compact: compact, action: toggleMute)
+                        .help(muted ? "Unmute \(player.name) (\(player.hotkey))" : "Mute \(player.name) (\(player.hotkey))")
+                        .accessibilityLabel(Text(muted ? "Unmute \(player.name)" : "Mute \(player.name)"))
+                    StripToggle(letter: "S", isOn: soloed, implied: false, onTint: theme.accent, ink: theme.ink, compact: compact, action: toggleSolo)
+                        .help(soloed ? "Release the solo on \(player.name) (⇧\(player.hotkey))" : "Solo \(player.name) — everyone else falls silent (⇧\(player.hotkey))")
+                        .accessibilityLabel(Text(soloed ? "Unsolo \(player.name)" : "Solo \(player.name)"))
+                }
+                .frame(height: 18)
+                // The fader rides directly on a slim live-activity bar: one glance for level and for who is playing.
+                VStack(spacing: 0.5) {
+                    StageSlider(value: player.volume, range: 0.0...1.4, resetValue: 1.0, tint: player.color, dimmed: silenced, notch: 1.0, height: 12, knobSize: 10.5)
+                        .opacity(recede)
+                        .help("Drag to set level · double-click for 100%")
+                    StripActivityMeter(index: player.id, color: player.color, volume: player.volume.wrappedValue, silenced: silenced, signal: signal, live: live)
+                        .frame(height: 2.5)
+                }
             }
         }
-        .padding(.leading, 7)
-        .padding(.trailing, compact ? 8 : 9)
+        .padding(.leading, compact ? 7 : 9)
+        .padding(.trailing, compact ? 8 : 10)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .stagePanel(tint: muted ? .white : player.color, strength: muted ? 0.3 : 1.0)
-        .animation(.easeOut(duration: 0.15), value: muted)
+        .stagePanel(tint: silenced ? .white : player.color, strength: silenced ? 0.3 : (soloed ? 1.5 : 1.0))
+        .animation(.easeOut(duration: 0.15), value: silenced)
         .accessibilityElement(children: .contain)
-        .accessibilityLabel(Text("\(player.name)\(muted ? ", muted" : "")"))
+        .accessibilityLabel(Text("\(player.name)\(muted ? ", muted" : "")\(soloed ? ", soloed" : "")"))
+    }
+
+    /// Right end of row 1: a quiet `MUTED` / `SOLO` state word, or the level in percent once it has left
+    /// unity. Five strips all saying `100%` is noise — the fader's unity tick already says it.
+    @ViewBuilder
+    private func levelReadout(muted: Bool) -> some View {
+        let percent = Int((player.volume.wrappedValue * 100).rounded())
+        if muted || soloed {
+            Text(muted ? "MUTED" : "SOLO")
+                .font(.system(size: 9, weight: .heavy, design: .rounded))
+                .kerning(0.9)
+                .foregroundStyle(muted ? theme.ink.opacity(0.66) : theme.accent.opacity(0.96))
+                .lineLimit(1)
+                .fixedSize()
+        } else if percent != 100 {
+            Text("\(percent)%")
+                .font(.system(size: 11, weight: .semibold, design: .rounded))
+                .monospacedDigit()
+                .foregroundStyle(theme.ink.opacity(silenced ? 0.56 : 0.82))
+                .lineLimit(1)
+                .fixedSize()
+        }
+    }
+}
+
+/// `M` / `S` on a channel strip, the way a console draws them: a comfortable lettered pill that fills
+/// with light when it is on. `implied` is the half-lit `M` of a strip silenced by somebody else's solo.
+private struct StripToggle: View {
+    let letter: String
+    let isOn: Bool
+    let implied: Bool
+    let onTint: Color
+    let ink: Color
+    var compact: Bool = false
+    let action: () -> Void
+    @State private var hovering = false
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: 5.5, style: .continuous)
+        Button(action: action) {
+            Text(letter)
+                .font(.system(size: 10, weight: .heavy, design: .rounded))
+                .foregroundStyle(isOn ? Color.black.opacity(0.88) : ink.opacity(implied ? 0.90 : 0.80))
+                .frame(width: compact ? 21 : 22, height: 18)
+                .background(shape.fill(isOn ? onTint : Color.white.opacity(implied ? 0.22 : (hovering ? 0.16 : 0.10))))
+                .overlay(shape.strokeBorder(Color.white.opacity(isOn ? 0.34 : (implied ? 0.34 : 0.26)), lineWidth: 1))
+                .contentShape(shape)
+        }
+        .buttonStyle(StagePressStyle(scale: 0.90))
+        .onHover { hovering = $0 }
+        .animation(.easeOut(duration: 0.12), value: isOn)
+        .animation(.easeOut(duration: 0.12), value: hovering)
+    }
+}
+
+/// A slim activity bar under the fader: it jumps with every note this player sends to CoreAudio and
+/// falls back, scaled by the fader — so a glance tells you who is playing and how hot. Dark when silenced.
+private struct StripActivityMeter: View {
+    let index: Int
+    let color: Color
+    let volume: Double
+    let silenced: Bool
+    let signal: StageSignal
+    var live: Bool = false
+
+    var body: some View {
+        TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: !live || silenced)) { _ in
+            Canvas { ctx, size in
+                let pulse = silenced ? 0.0 : min(1.0, max(0.0, signal.frame().pulses[index]))
+                // Fader at 100% ≈ 0.8 of full scale; the last stretch only lights above unity.
+                let level = pulse * min(1.0, 0.24 + 0.56 * volume)
+                let r = size.height / 2
+                ctx.fill(Path(roundedRect: CGRect(origin: .zero, size: size), cornerRadius: r),
+                         with: .color(Color.white.opacity(silenced ? 0.05 : 0.09)))
+                guard level > 0.02 else { return }
+                let w = max(size.height, size.width * CGFloat(level))
+                ctx.fill(Path(roundedRect: CGRect(x: 0, y: 0, width: w, height: size.height), cornerRadius: r),
+                         with: .linearGradient(
+                            Gradient(colors: [color.opacity(0.55), level > 0.80 ? Color(red: 1.0, green: 0.90, blue: 0.70) : color.opacity(0.98)]),
+                            startPoint: .zero, endPoint: CGPoint(x: w, y: 0)))
+            }
+        }
+        .accessibilityHidden(true)
     }
 }
 
 /// The player's icon button. A soft ring flashes with every note the engine sends to CoreAudio;
-/// muted players get a quiet slash through a dimmed glyph.
+/// silenced players dim, and an explicitly muted one gets a quiet slash through its glyph.
 private struct PlayerLamp: View {
     let index: Int
     let glyph: InstrumentKind
     let color: Color
     let muted: Bool
+    var slashed: Bool = false
     let signal: StageSignal
     var live: Bool = false
 
@@ -229,7 +339,7 @@ private struct PlayerLamp: View {
             }
             InstrumentGlyph(kind: glyph, color: Color.white.opacity(muted ? 0.70 : 0.96))
                 .frame(width: 18, height: 18)
-            if muted {
+            if slashed {
                 Capsule()
                     .fill(Color.white.opacity(0.80))
                     .frame(width: 30, height: 1.6)
@@ -478,8 +588,9 @@ struct SetupRow: View {
             songbookTile(theme: theme)
             tempoTile(theme: theme)
                 .frame(width: compact ? 310 : 340)
+            // One constant width whether the capo is Off or on fret 7: toggling it never reflows the row.
             keyTile(theme: theme)
-                .frame(width: 130)
+                .frame(width: compact ? 170 : 190)
             detectTile(theme: theme)
         }
         .frame(height: DeckMetrics.rowHeight)
@@ -554,15 +665,12 @@ struct SetupRow: View {
                 .help("Faster (↑)")
 
             Button { vm.tapTempo() } label: {
-                HStack(spacing: 5) {
-                    Text("Tap")
-                        .font(.system(size: 12, weight: .heavy, design: .rounded))
-                        .foregroundStyle(theme.ink)
-                        .fixedSize()
-                    Keycap(label: "T", ink: theme.ink, size: 9)
-                }
-                .padding(.horizontal, 10)
-                .frame(height: 32)
+                Text("Tap")
+                    .font(.system(size: 12, weight: .heavy, design: .rounded))
+                    .foregroundStyle(theme.ink)
+                    .fixedSize()
+                    .padding(.horizontal, 13)
+                    .frame(height: 32)
                 .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(theme.accent.opacity(0.12 + 0.45 * tapFlash)))
                 .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(theme.accent.opacity(0.50 + 0.5 * tapFlash), lineWidth: 1))
                 .contentShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
@@ -599,31 +707,47 @@ struct SetupRow: View {
         // Both forms are pickers: KEY chooses the key of the built-in changes, HOME CHORD moves a typed
         // chart to a new home (every chord follows). Same chevron, same click.
         let canPick = !fromChart || vm.homeChordRootPC != nil
-        return Button { if canPick { showKeys.toggle() } } label: {
-            HStack(spacing: 6) {
-                VStack(alignment: .leading, spacing: 0) {
-                    tileLabel(fromChart ? "HOME CHORD" : "KEY", theme: theme)
+        // The popover always opens: even a chart that cannot be transposed still takes a capo.
+        return Button { showKeys.toggle() } label: {
+            VStack(alignment: .leading, spacing: 0) {
+                // The capo is always on the label row — `· CAPO OFF` quietly, `· CAPO 2` in the venue
+                // accent — so it is discoverable before it is ever used, and it is the one place on screen
+                // that names the capo outright.
+                (Text(fromChart ? "HOME CHORD" : "KEY").foregroundStyle(theme.ink.opacity(0.76))
+                 + Text("  ·  ").foregroundStyle(theme.ink.opacity(0.46))
+                 + Text(vm.capoBadge ?? "CAPO OFF").foregroundStyle(vm.capoFret > 0 ? theme.accent : theme.ink.opacity(0.62)))
+                    .font(.system(size: compact ? 8.6 : 9.5, weight: .bold, design: .rounded))
+                    .kerning(compact ? 0.9 : 1.3)
+                    .monospacedDigit()
+                    .lineLimit(1)
+                    .fixedSize()
+                    .frame(height: 16)
+                HStack(spacing: 6) {
                     ChordGlyph(label: shown, size: 20, design: .rounded, weight: .heavy, color: theme.ink)
                         .frame(height: 25, alignment: .leading)
-                }
-                Spacer(minLength: 0)
-                if canPick {
+                    Spacer(minLength: 0)
                     Image(systemName: "chevron.up.chevron.down")
                         .font(.system(size: 10, weight: .bold))
                         .foregroundStyle(theme.ink.opacity(0.70))
                 }
             }
-            .padding(.horizontal, 12)
+            .padding(.horizontal, compact ? 10 : 12)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .stagePanel()
             .contentShape(RoundedRectangle(cornerRadius: StageTheme.radius, style: .continuous))
         }
-        .buttonStyle(StagePressStyle(scale: canPick ? 0.965 : 1.0))
-        .hoverGlow(enabled: canPick)
+        .buttonStyle(StagePressStyle(scale: 0.965))
+        .hoverGlow()
         .popover(isPresented: $showKeys, arrowEdge: .top) {
             KeyPicker(vm: vm, close: { showKeys = false })
         }
-        .help(fromChart ? "Move the whole chart to a new home chord" : "Key for the built-in \(theme.shortName.lowercased()) changes")
+        .help(keyTileHelp(fromChart: fromChart, canTranspose: canPick, theme: theme))
+    }
+
+    private func keyTileHelp(fromChart: Bool, canTranspose: Bool, theme: StageTheme) -> String {
+        let capo = vm.capoFret > 0 ? " · capo on fret \(vm.capoFret)" : " · set a capo"
+        if !fromChart { return "Key for the built-in \(theme.shortName.lowercased()) changes" + capo }
+        return (canTranspose ? "Move the whole chart to a new home chord" : "Home chord of your chart") + capo
     }
 
     // Learn Song (on-device chord detection from audio)
@@ -643,10 +767,17 @@ struct SetupRow: View {
                 .frame(width: 24)
                 VStack(alignment: .leading, spacing: 1) {
                     tileLabel("LEARN SONG", theme: theme)
-                    Text(vm.isDetectingChords ? "Listening to the file…" : "Drop audio or choose a file")
-                        .font(.system(size: 13.5, weight: .bold, design: .rounded))
-                        .foregroundStyle(theme.ink)
-                        .lineLimit(1)
+                    // Shorter wording at narrow widths — the sentence is never cut off with an ellipsis.
+                    ViewThatFits(in: .horizontal) {
+                        ForEach(vm.isDetectingChords
+                                ? ["Listening to the file…", "Listening…"]
+                                : ["Drop audio or choose a file", "Drop or choose audio", "Choose audio"], id: \.self) { line in
+                            Text(line)
+                                .font(.system(size: 13.5, weight: .bold, design: .rounded))
+                                .foregroundStyle(theme.ink)
+                                .lineLimit(1)
+                        }
+                    }
                 }
                 Spacer(minLength: 0)
                 Text("⌘O")
@@ -667,6 +798,8 @@ struct SetupRow: View {
 // MARK: - Solo Footer (the whole dock collapses to this one serene bar during Solo Glow)
 //
 // The one mic meter on screen lives here. No Couch toggle: there is no band output to guard.
+//   [Mic + live meter] | [status copy]  ···  [Rec] [Stop Solo]
+// What you see (Piano | Fretboard) is a lens choice, so it lives in the top bar beside `Solo Glow`.
 
 struct SoloFooter: View {
     @ObservedObject var vm: JamStudioViewModel
@@ -688,17 +821,20 @@ struct SoloFooter: View {
                 MicLevelBar(signal: vm.signal, width: 170, height: 6)
             }
             Rectangle().fill(StageTheme.hairline).frame(width: 1, height: 26)
-            Text(vm.recordSession
-                 ? "Recording dry acoustic take · LiveJamSessions"
-                 : "Not recording — just you and the keys")
-                .font(.system(size: 12, weight: .medium, design: .rounded))
-                .foregroundStyle(theme.ink.opacity(0.78))
-                .lineLimit(1)
-                .truncationMode(.tail)
-            Spacer(minLength: 8)
+            // The full sentence where there is room; a shorter one before it would ever truncate.
+            ViewThatFits(in: .horizontal) {
+                status(vm.recordSession
+                       ? "Saving dry take · FretPositiveSessions"
+                       : (vm.soloVisualizer == .fretboard
+                          ? "Not recording — just you and the fretboard"
+                          : "Not recording — just you and the keys"),
+                       theme: theme)
+                status(vm.recordSession ? "Saving dry take" : "Not recording", theme: theme)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
             RecPill(isOn: vm.recordSession, live: vm.isRecordingLive, ink: theme.ink, height: 30) { vm.toggleRecording() }
                 .help(vm.recordSession
-                      ? "Stop recording (saves this take to Documents/LiveJamSessions and keeps listening)"
+                      ? "Stop recording (saves this take to Documents/FretPositiveSessions and keeps listening)"
                       : "Start recording a new dry take")
             Button { vm.stopJam(reason: "solo_monitor_stop") } label: {
                 HStack(spacing: 8) {
@@ -719,6 +855,14 @@ struct SoloFooter: View {
         .frame(maxWidth: .infinity)
         .frame(height: SoloFooter.height)
         .stagePanel()
+    }
+
+    private func status(_ text: String, theme: StageTheme) -> some View {
+        Text(text)
+            .font(.system(size: 12, weight: .medium, design: .rounded))
+            .foregroundStyle(theme.ink.opacity(0.78))
+            .lineLimit(1)
+            .fixedSize()
     }
 }
 
@@ -808,11 +952,54 @@ struct KeyPicker: View {
                         .foregroundStyle(theme.ink.opacity(0.66))
                 }
                 transposeRow(theme: theme)
+                    .disabled(vm.homeChordRootPC == nil)
+                    .opacity(vm.homeChordRootPC == nil ? 0.45 : 1.0)
             }
+            capoSection(theme: theme)
         }
         .padding(14)
         .background(theme.baseTop)
         .preferredColorScheme(.dark)
+    }
+
+    /// Capo 0–7. The band never moves — it stays in concert pitch — only the grips do: they are drawn
+    /// as the shapes your hand plays above the capo.
+    private func capoSection(theme: StageTheme) -> some View {
+        let home = vm.usesBuiltInChanges ? vm.keyName : (vm.chartBars.first?.first ?? vm.keyName)
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                Text("CAPO").stageLabel(theme.ink.opacity(0.80), size: 10)
+                Text(capoHint(home: home))
+                    .font(.system(size: 10.5, weight: .medium, design: .rounded))
+                    .foregroundStyle(theme.ink.opacity(vm.capoFret > 0 ? 0.86 : 0.66))
+                    .lineLimit(1)
+            }
+            HStack(spacing: 5) {
+                ForEach(0..<8, id: \.self) { fret in
+                    let selected = vm.capoFret == fret
+                    Button { vm.capoFret = fret } label: {
+                        Text(fret == 0 ? "Off" : "\(fret)")
+                            .font(.system(size: 12, weight: .bold, design: .rounded))
+                            .monospacedDigit()
+                            .foregroundStyle(selected ? Color.black.opacity(0.88) : theme.ink.opacity(0.92))
+                            .frame(width: fret == 0 ? 52 : 40, height: 30)
+                            .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(selected ? theme.accent : Color.white.opacity(0.07)))
+                            .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    }
+                    .buttonStyle(StagePressStyle())
+                    .accessibilityLabel(Text(fret == 0 ? "No capo" : "Capo on fret \(fret)"))
+                    .accessibilityAddTraits(selected ? .isSelected : [])
+                }
+            }
+        }
+        .padding(.top, 6)
+    }
+
+    private func capoHint(home: String) -> String {
+        guard vm.capoFret > 0, let shape = vm.capoShapeCaption(for: home) else {
+            return "the band stays in concert pitch — only your grips move"
+        }
+        return "\(ChordParts(home).plain) is played as a \(shape) · the band stays in concert pitch"
     }
 
     private func transposeRow(theme: StageTheme) -> some View {

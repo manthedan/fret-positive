@@ -17,14 +17,25 @@ struct ChartLane: View {
 
     static let headerHeight: CGFloat = 22
     static let singleRowHeight: CGFloat = 44
-    static let multiRowHeight: CGFloat = 32
+    static let multiRowHeight: CGFloat = 26
     static let rowSpacing: CGFloat = 5
+    /// Rows of a phrased chart sit a little closer than the cells in a row, so each row reads as a phrase.
+    static let phraseRowSpacing: CGFloat = 4
 
-    /// A 12-bar blues reads as one line; longer charts wrap in rows of eight.
+    /// Up to eight bars read as one line. Anything longer is phrased four bars to a row — a 12-bar blues
+    /// is three rows, sixteen bars are four — so bars 1 / 5 / 9 / 13 stack in one column and no bar is
+    /// ever squeezed into a ribbon.
     static func barsPerRow(_ count: Int) -> Int {
-        if count <= 8 { return max(1, count) }
-        if count == 12 { return 12 }
-        return 8
+        count <= 8 ? max(1, count) : 4
+    }
+
+    /// Height of the bar grid for a chart of `count` bars when at most `maxRows` rows are visible.
+    static func gridHeight(barCount count: Int, maxRows: Int) -> CGFloat {
+        let perRow = barsPerRow(count)
+        let rows = Int(ceil(Double(max(1, count)) / Double(perRow)))
+        if rows == 1 { return singleRowHeight }
+        let shown = min(rows, max(1, maxRows))
+        return multiRowHeight * CGFloat(shown) + phraseRowSpacing * CGFloat(shown - 1)
     }
 
     var body: some View {
@@ -38,14 +49,14 @@ struct ChartLane: View {
         VStack(spacing: 6) {
             header(theme: theme, barCount: bars.count)
             if vm.isEditingChartText, idle {
-                textEditor(theme: theme, height: rowH * CGFloat(min(rowCount, maxVisibleRows)) + ChartLane.rowSpacing * CGFloat(min(rowCount, maxVisibleRows) - 1))
+                textEditor(theme: theme, height: ChartLane.gridHeight(barCount: bars.count, maxRows: maxVisibleRows))
                     .transition(.opacity)
             } else if rowCount > maxVisibleRows {
                 ScrollViewReader { proxy in
                     ScrollView(.vertical, showsIndicators: false) {
                         grid(theme: theme, bars: bars, perRow: perRow, rowCount: rowCount, rowH: rowH)
                     }
-                    .frame(height: rowH * CGFloat(maxVisibleRows) + ChartLane.rowSpacing * CGFloat(maxVisibleRows - 1))
+                    .frame(height: ChartLane.gridHeight(barCount: bars.count, maxRows: maxVisibleRows))
                     .onChange(of: vm.activeBarIndexInChart) { _, newValue in
                         withAnimation(.easeInOut(duration: 0.25)) { proxy.scrollTo("row-\(newValue / perRow)", anchor: .center) }
                     }
@@ -70,12 +81,10 @@ struct ChartLane: View {
 
     private func header(theme: StageTheme, barCount: Int) -> some View {
         let idle = vm.phase == .idle
-        let jamming = vm.phase == .jamming
         return HStack(spacing: 8) {
+            // `CHART · …` reads the same at rest and live.
             Text("CHART").stageLabel(theme.ink.opacity(0.84))
-            if jamming {
-                Text("·").stageLabel(theme.ink.opacity(0.50))
-            }
+            Text("·").stageLabel(theme.ink.opacity(0.50))
             Text(headerDetail(theme: theme, barCount: barCount))
                 .font(.system(size: 11.5, weight: .medium, design: .rounded))
                 .monospacedDigit()
@@ -103,16 +112,13 @@ struct ChartLane: View {
                     editingBar = last + 1
                 }
                 .help("Add a bar to the end")
-                laneButton(symbol: vm.isEditingChartText ? "checkmark" : "character.cursor.ibeam",
-                           title: vm.isEditingChartText ? "Done" : "Type", theme: theme, keycap: vm.isEditingChartText ? nil : "⌘E") {
+                laneButton(symbol: vm.isEditingChartText ? "checkmark" : "pencil",
+                           title: vm.isEditingChartText ? "Done" : "Type", theme: theme) {
                     vm.isEditingChartText.toggle()
                 }
-                .help("Type the whole progression, e.g.  C | G/B | Am7 | F G")
-            } else if jamming {
-                Text("LOOP \((vm.currentBar - 1) / max(1, barCount) + 1)")
-                    .stageLabel(theme.ink.opacity(0.78))
-                    .monospacedDigit()
+                .help("Type the whole progression, e.g.  C | G/B | Am7 | F G  (⌘E)")
             }
+            // No loop counter here: `Loop 2` is said once, beside the elapsed time in the narration strip.
         }
         .frame(height: ChartLane.headerHeight)
     }
@@ -130,14 +136,11 @@ struct ChartLane: View {
         }
     }
 
-    private func laneButton(symbol: String, title: String, theme: StageTheme, keycap: String? = nil, action: @escaping () -> Void) -> some View {
+    private func laneButton(symbol: String, title: String, theme: StageTheme, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             HStack(spacing: 5) {
                 Image(systemName: symbol).font(.system(size: 10, weight: .bold))
                 Text(title).font(.system(size: 11.5, weight: .semibold, design: .rounded))
-                if let k = keycap {
-                    Text(k).font(.system(size: 10.5, weight: .semibold, design: .rounded)).foregroundStyle(theme.ink.opacity(0.70))
-                }
             }
             .foregroundStyle(theme.ink.opacity(0.88))
             .padding(.horizontal, 10)
@@ -152,9 +155,9 @@ struct ChartLane: View {
     // MARK: Grid of stationary bar cells
 
     private func grid(theme: StageTheme, bars: [ChartBar], perRow: Int, rowCount: Int, rowH: CGFloat) -> some View {
-        VStack(spacing: ChartLane.rowSpacing) {
+        VStack(spacing: rowCount > 1 ? ChartLane.phraseRowSpacing : ChartLane.rowSpacing) {
             ForEach(0..<rowCount, id: \.self) { r in
-                HStack(spacing: 5) {
+                HStack(spacing: ChartLane.rowSpacing) {
                     ForEach(0..<perRow, id: \.self) { col in
                         let idx = r * perRow + col
                         if idx < bars.count {
@@ -176,7 +179,7 @@ struct ChartLane: View {
         let isCurrent = jamming && vm.activeBarIndexInChart == index
         let isSelected = editingBar == index
         let idle = vm.phase == .idle
-        let glyph: CGFloat = rowH >= 40 ? 21 : 16
+        let glyph: CGFloat = rowH >= 40 ? 23 : 17.5
         let radius = StageTheme.radius
         let gutter: CGFloat = rowH >= 40 ? 24 : 20
 
@@ -250,19 +253,21 @@ struct ChartLane: View {
                           bassColor: theme.accent)
             .padding(.horizontal, 5)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background(theme.accent.opacity(activeHalf ? 0.16 : 0.0))
+            .background(theme.accent.opacity(activeHalf ? 0.20 : 0.0))
             .overlay(alignment: .bottom) {
-                Rectangle().fill(theme.accent.opacity(activeHalf ? 0.90 : 0.0)).frame(height: 2)
+                Rectangle().fill(theme.accent.opacity(activeHalf ? 0.95 : 0.0)).frame(height: 2.5)
             }
             .animation(.easeOut(duration: 0.12), value: activeHalf)
     }
 
+    /// The half of a split bar that is not sounding stays fully legible (≥ 7:1): the lit half is told
+    /// apart by its accent wash, its underline and the playhead bar — never by dimming its neighbour.
     private func chordOpacity(isCurrent: Bool, half: Int, split: Bool, jamming: Bool) -> Double {
         guard jamming else { return 0.94 }
-        guard isCurrent else { return 0.76 }
+        guard isCurrent else { return 0.80 }
         guard split else { return 1.0 }
         let inSecondHalf = vm.currentBeat >= 2
-        return (half == 1) == inSecondHalf ? 1.0 : 0.46
+        return (half == 1) == inSecondHalf ? 1.0 : 0.80
     }
 
     // MARK: Whole-chart text editing (replaces the cells in place — the dock never grows)
@@ -314,7 +319,7 @@ private struct BarProgressFill: View {
                 ctx.fill(Path(CGRect(x: 0, y: 0, width: x, height: size.height)), with: .linearGradient(
                     Gradient(colors: [color.opacity(0.06), color.opacity(0.24)]),
                     startPoint: .zero, endPoint: CGPoint(x: max(1, x), y: 0)))
-                ctx.fill(Path(CGRect(x: max(0, x - 1.5), y: 0, width: 2.0, height: size.height)), with: .color(color.opacity(0.95)))
+                ctx.fill(Path(CGRect(x: max(0, x - 1.5), y: 0, width: 2.5, height: size.height)), with: .color(color.opacity(0.98)))
                 // Beat ticks along the floor of the bar
                 for b in 1..<4 {
                     let tx = size.width * CGFloat(b) / 4.0

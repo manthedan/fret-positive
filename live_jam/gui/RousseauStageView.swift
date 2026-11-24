@@ -4,7 +4,8 @@ import SwiftUI
 //
 // The guitar's notes (hybrid JIT-MPE + SuperFlux tracker) light a concert keyboard and rise as luminous
 // ribbons. Event-driven and backdated to the physical pluck, sampled by a 120 Hz Canvas — nothing here
-// is published at audio rate. Used as the `Piano Glow` lens while jamming and as the whole stage in Solo Glow.
+// is published at audio rate. Used as the `Piano` lens while jamming and as one of Solo Glow's two stages.
+// `RousseauVisualizerState` and `GlowStageHeader` are shared with the `Fretboard` lens (FretboardGlowView).
 
 struct RisingGuitarRibbon {
     let voiceID: UInt64
@@ -40,9 +41,23 @@ final class RousseauVisualizerState: ObservableObject {
     @Published private(set) var voicing: [Int] = []
     /// The most recent non-empty voicing, shown dimmed after the strings stop.
     @Published private(set) var lastVoicing: [Int] = []
+    /// The chord trail: the last few distinct chords the tracker heard, oldest first (Solo Glow shows it
+    /// as `D → A → Bm → G` with a one-click "Jam These"). Immediate repeats are folded into one entry.
+    @Published private(set) var recentChords: [String] = []
+
+    static let chordTrailLength = 8
+    /// A chord has to ring this long before it joins the trail, so a passing mis-read never does.
+    private static let chordTrailSettleSec = 0.28
 
     private var activeVoicePitches: [UInt64: Int] = [:]
     private var activeChordLabel: String? = nil
+    private var pendingTrailChord: (label: String, since: Double)? = nil
+
+    /// Design-time override (snapshot tooling / previews): when set, the canvases sample this instant
+    /// instead of the live clock, so a seeded scene renders the same frame every time.
+    var previewHostTime: Double? = nil
+    /// The clock every glow canvas draws against.
+    var hostTime: Double { previewHostTime ?? ProcessInfo.processInfo.systemUptime }
 
     /// Guitar range the tracker reports (E2 ... C6).
     static let minMidi = 40
@@ -51,12 +66,15 @@ final class RousseauVisualizerState: ObservableObject {
     static let visMinMidi = 36
     static let visMaxMidi = 96
 
-    func reset() {
+    /// `keepingChordTrail`: a Solo Glow take restart (Rec toggled mid-solo) keeps what was already heard.
+    func reset(keepingChordTrail: Bool = false) {
         ribbons.removeAll()
         particles.removeAll()
         keyState.removeAll()
         activeVoicePitches.removeAll()
         activeChordLabel = nil
+        pendingTrailChord = nil
+        if !keepingChordTrail, !recentChords.isEmpty { recentChords = [] }
         lastHorizonPulseHost = -10.0
         lastHorizonPulseStrength = 0.0
         if heroLabel != nil { heroLabel = nil }
@@ -88,7 +106,7 @@ final class RousseauVisualizerState: ObservableObject {
                 ribbons.append(RisingGuitarRibbon(voiceID: voiceID, midi: m, onsetHostSec: estOnsetHost, releaseHostSec: nil, velocity: velocity))
                 keyState[m] = (onsetHost: estOnsetHost, releaseHost: nil, velocity: velocity)
                 activeVoicePitches[voiceID] = m
-                spawnSparks(forMidi: m, count: Int(3 + velocity * 5), now: now)
+                spawnSparks(forMidi: m, count: Int(8 + velocity * 10), now: now)
                 readoutDirty = true
 
             case .noteOff(let voiceID, let midi):
@@ -106,9 +124,11 @@ final class RousseauVisualizerState: ObservableObject {
 
             case .chordUpdate(let label):
                 activeChordLabel = label
+                pendingTrailChord = label.map { (label: $0, since: now) }
                 readoutDirty = true
             }
         }
+        settleChordTrail(now: now)
 
         if readoutDirty {
             let notes = Array(Set(activeVoicePitches.values)).sorted()
@@ -128,7 +148,34 @@ final class RousseauVisualizerState: ObservableObject {
         }
     }
 
+    // MARK: Chord trail
+
+    /// Promotes the chord that has been ringing long enough into the trail (called at event and prune rate).
+    private func settleChordTrail(now: Double) {
+        guard let pending = pendingTrailChord, now - pending.since >= Self.chordTrailSettleSec else { return }
+        pendingTrailChord = nil
+        guard pending.label == activeChordLabel else { return }
+        appendToChordTrail(pending.label)
+    }
+
+    private func appendToChordTrail(_ label: String) {
+        let chord = label.trimmingCharacters(in: .whitespaces)
+        guard ChordSymbol.parse(chord) != nil, recentChords.last != chord else { return }
+        var trail = recentChords
+        trail.append(chord)
+        if trail.count > Self.chordTrailLength { trail.removeFirst(trail.count - Self.chordTrailLength) }
+        recentChords = trail
+    }
+
+    /// Design-time / snapshot helper: show a trail as if these chords had just been played in this order.
+    func seedRecentChords(_ chords: [String]) {
+        recentChords = []
+        pendingTrailChord = nil
+        for chord in chords { appendToChordTrail(chord) }
+    }
+
     func prune(now: Double) {
+        settleChordTrail(now: now)
         ribbons.removeAll { r in
             if let rel = r.releaseHostSec { return (now - rel) > 3.2 }
             return (now - r.onsetHostSec) > 9.0
@@ -141,20 +188,49 @@ final class RousseauVisualizerState: ObservableObject {
         }
     }
 
+    /// A burst of velocity sparks off the horizon: harder plucks throw more, faster, brighter embers.
     private func spawnSparks(forMidi midi: Int, count: Int, now: Double) {
         for _ in 0..<count {
             particles.append(GlowParticle(
                 midi: midi,
-                xJitter: Double.random(in: -0.30...0.30),
-                vx: Double.random(in: -14...14),
-                vy: Double.random(in: 46...120),
-                radius: Double.random(in: 1.0...2.2),
+                xJitter: Double.random(in: -0.34...0.34),
+                vx: Double.random(in: -30...30),
+                vy: Double.random(in: 58...210),
+                radius: Double.random(in: 1.1...3.0),
                 bornAt: now,
-                lifetime: Double.random(in: 0.40...0.90)
+                lifetime: Double.random(in: 0.50...1.20)
             ))
         }
-        if particles.count > 200 {
-            particles.removeFirst(particles.count - 160)
+        if particles.count > 340 {
+            particles.removeFirst(particles.count - 280)
+        }
+    }
+
+    /// Design-time / snapshot helper: the sparks every ringing note would be throwing at `now`, laid out
+    /// deterministically (no random source), so a seeded scene renders the same embers every time.
+    func seedPreviewSparks(at now: Double) {
+        particles.removeAll()
+        var seed: UInt64 = 0x9E37_79B9_7F4A_7C15
+        func unit() -> Double {
+            seed = seed &* 6364136223846793005 &+ 1442695040888963407
+            return Double((seed >> 33) & 0xFFFFFF) / Double(0xFFFFFF)
+        }
+        for r in ribbons {
+            let fresh = now - r.onsetHostSec < 1.6
+            let count = Int((fresh ? 12 : 5) + r.velocity * (fresh ? 9 : 3))
+            for _ in 0..<count {
+                let life = 0.50 + unit() * 0.70
+                let age = fresh ? min(life * 0.82, 0.04 + unit() * max(0.05, now - r.onsetHostSec)) : life * (0.10 + unit() * 0.55)
+                particles.append(GlowParticle(
+                    midi: r.midi,
+                    xJitter: (unit() - 0.5) * 0.68,
+                    vx: (unit() - 0.5) * 60.0,
+                    vy: 58.0 + unit() * 152.0,
+                    radius: 1.1 + unit() * 1.9,
+                    bornAt: now - age,
+                    lifetime: life
+                ))
+            }
         }
     }
 
@@ -207,12 +283,15 @@ final class RousseauVisualizerState: ObservableObject {
 struct RousseauCanvas: View {
     let vis: RousseauVisualizerState
     let theme: StageTheme
+    /// Solo Glow owns the whole window, so the keyboard takes a smaller share of a much taller canvas
+    /// and the top scrim also shelters the `HEARD …` pill under the header.
+    var solo: Bool = false
 
     var body: some View {
-        TimelineView(.animation(minimumInterval: 1.0 / 120.0)) { timeline in
+        TimelineView(.animation(minimumInterval: 1.0 / 120.0, paused: vis.previewHostTime != nil)) { timeline in
             Canvas { ctx, size in
                 let _ = timeline.date
-                RousseauCanvas.draw(&ctx, size: size, vis: vis, theme: theme, now: ProcessInfo.processInfo.systemUptime)
+                RousseauCanvas.draw(&ctx, size: size, vis: vis, theme: theme, now: vis.hostTime, solo: solo)
             }
         }
         .accessibilityHidden(true)
@@ -226,12 +305,14 @@ struct RousseauCanvas: View {
              style: .continuous)
     }
 
-    static func draw(_ ctx: inout GraphicsContext, size: CGSize, vis: RousseauVisualizerState, theme: StageTheme, now: Double) {
+    static func draw(_ ctx: inout GraphicsContext, size: CGSize, vis: RousseauVisualizerState, theme: StageTheme, now: Double, solo: Bool = false) {
         let W = size.width
         let H = size.height
         guard W > 40, H > 80 else { return }
 
-        let kbH = min(136, max(76, H * 0.175))
+        // Band lens: the keyboard is a real instrument, a quarter of the (short) stage. Solo Glow: ~21%
+        // of a much taller canvas — the same physical key length, more sky for the ribbons.
+        let kbH = solo ? min(168, max(104, H * 0.21)) : min(148, max(106, H * 0.255))
         let railH: CGFloat = 6
         let ledH: CGFloat = 3
         let stageH = H - kbH - railH          // the horizon: where notes are born
@@ -250,6 +331,15 @@ struct RousseauCanvas: View {
         ctx.fill(Path(CGRect(x: 0, y: 0, width: W, height: stageH)), with: .linearGradient(
             Gradient(colors: [obsidian, Color(red: 0.040, green: 0.044, blue: 0.068)]),
             startPoint: .zero, endPoint: CGPoint(x: 0, y: stageH)))
+        // A breath of the venue's own ambient colour over the obsidian, strongest at the top and along the
+        // sides, so the stage reads as a darker pool of the same room rather than a pasted black box.
+        ctx.fill(Path(CGRect(x: 0, y: 0, width: W, height: stageH)), with: .linearGradient(
+            Gradient(stops: [
+                .init(color: theme.baseTop.opacity(0.62), location: 0.0),
+                .init(color: theme.baseTop.opacity(0.26), location: 0.55),
+                .init(color: theme.baseTop.opacity(0.10), location: 1.0),
+            ]),
+            startPoint: .zero, endPoint: CGPoint(x: 0, y: stageH)))
 
         // Octave lanes (a C line per octave, a fainter F line) so the eye can follow a ribbon to its key
         for (idx, m) in whites.enumerated() {
@@ -262,64 +352,122 @@ struct RousseauCanvas: View {
             ctx.stroke(p, with: .color(Color.white.opacity(pc == 0 ? 0.050 : 0.024)), lineWidth: 1)
         }
 
-        // 2) Luminous rising ribbons (soft additive bloom, no outlines, crisp rounded caps)
+        // 2) Luminous rising ribbons + 3) velocity sparks, drawn in one layer behind an alpha mask: they
+        //    are fully lit near the keys and dissolve to nothing by `headerFloor` — the bottom of the chord
+        //    header (and of the `HEARD … Jam These →` pill in Solo Glow). A long sustain can therefore
+        //    never rise behind the type, whatever the scrim above it is doing.
+        let headerFloor = min(stageH * 0.46, GlowStageHeader.height + 2 + (solo ? SoloChordTrail.shelter : 0))
+        let fadeLen = min(110, (stageH - headerFloor) * 0.40)
         let risePerSec = Double(stageH) / 2.7
-        for r in vis.ribbons {
-            let ageStart = max(0.0, now - r.onsetHostSec)
-            let ageEnd = r.releaseHostSec.map { max(0.0, now - $0) } ?? 0.0
-            let yBottom = stageH - CGFloat(ageEnd * risePerSec)
-            guard yBottom > -8 else { continue }
-            let held = r.releaseHostSec == nil
-            let h = max(7, CGFloat((ageStart - ageEnd) * risePerSec))
-            let isBlack = RousseauVisualizerState.isBlackKey(r.midi)
-            let w = isBlack ? blackW * 0.84 : whiteW * 0.60
-            let cx = keyX(r.midi)
-            let rect = CGRect(x: cx - w / 2, y: yBottom - h, width: w, height: h)
-            let rgb = theme.ribbon(midi: r.midi)
-            let vel = 0.60 + 0.40 * min(1.0, max(0.0, r.velocity))
-            let rad = min(w / 2, 6.5)
-
-            light.fill(Path(roundedRect: rect.insetBy(dx: -10, dy: -7), cornerRadius: rad + 10), with: .color(rgb.color.opacity(0.050 * vel)))
-            light.fill(Path(roundedRect: rect.insetBy(dx: -5.5, dy: -4), cornerRadius: rad + 5.5), with: .color(rgb.color.opacity(0.085 * vel)))
-            light.fill(Path(roundedRect: rect.insetBy(dx: -2.5, dy: -1.5), cornerRadius: rad + 2.5), with: .color(rgb.color.opacity(0.15 * vel)))
-
-            let body = held
-                ? Path(roundedRect: rect, cornerRadii: RectangleCornerRadii(topLeading: rad, bottomLeading: 1.5, bottomTrailing: 1.5, topTrailing: rad), style: .continuous)
-                : Path(roundedRect: rect, cornerRadius: rad, style: .continuous)
-            ctx.fill(body, with: .linearGradient(
-                Gradient(stops: [
-                    .init(color: rgb.mix(.white, 0.42).color.opacity(0.98), location: 0.0),
-                    .init(color: rgb.color.opacity(0.94 * vel + 0.04), location: min(0.5, 26.0 / Double(h))),
-                    .init(color: rgb.mix(RGB(0.10, 0.08, 0.10), 0.16).color.opacity(0.90 * vel), location: 1.0),
-                ]),
-                startPoint: CGPoint(x: cx, y: rect.minY), endPoint: CGPoint(x: cx, y: rect.maxY)))
-            // Bright inner core down the middle
-            if h > 12 {
-                let core = rect.insetBy(dx: w * 0.34, dy: 3)
-                ctx.fill(Path(roundedRect: core, cornerRadius: core.width / 2), with: .color(Color.white.opacity(0.26 * vel)))
+        ctx.drawLayer { layer in
+            layer.clipToLayer { mask in
+                mask.fill(Path(CGRect(x: 0, y: 0, width: W, height: stageH + railH)), with: .linearGradient(
+                    Gradient(stops: [
+                        .init(color: Color.white.opacity(0.0), location: 0.0),
+                        .init(color: Color.white.opacity(0.0), location: Double(headerFloor / stageH)),
+                        .init(color: Color.white.opacity(0.30), location: Double((headerFloor + fadeLen * 0.42) / stageH)),
+                        .init(color: Color.white, location: Double((headerFloor + fadeLen) / stageH)),
+                        .init(color: Color.white, location: 1.0),
+                    ]),
+                    startPoint: .zero, endPoint: CGPoint(x: 0, y: stageH)))
             }
-            // Crisp attack cap on the leading edge (separates fast same-string re-plucks)
-            let capH = min(4.5, h * 0.5)
-            let cap = CGRect(x: rect.minX + 1.5, y: rect.minY + 1, width: max(2, rect.width - 3), height: capH)
-            ctx.fill(Path(roundedRect: cap, cornerRadius: capH / 2), with: .color(Color.white.opacity(0.86)))
+
+            struct Column {
+                let rect: CGRect
+                let cx: CGFloat
+                let rad: CGFloat
+                let rgb: RGB
+                let vel: Double
+                let held: Bool
+            }
+            let columns: [Column] = vis.ribbons.compactMap { r in
+                let ageStart = max(0.0, now - r.onsetHostSec)
+                let ageEnd = r.releaseHostSec.map { max(0.0, now - $0) } ?? 0.0
+                let yBottom = stageH - CGFloat(ageEnd * risePerSec)
+                guard yBottom > headerFloor - 8 else { return nil }
+                let h = max(7, CGFloat((ageStart - ageEnd) * risePerSec))
+                let w = RousseauVisualizerState.isBlackKey(r.midi) ? blackW * 0.84 : whiteW * 0.60
+                let cx = keyX(r.midi)
+                return Column(rect: CGRect(x: cx - w / 2, y: yBottom - h, width: w, height: h), cx: cx,
+                              rad: min(w / 2, 6.5), rgb: theme.ribbon(midi: r.midi),
+                              vel: 0.60 + 0.40 * min(1.0, max(0.0, r.velocity)), held: r.releaseHostSec == nil)
+            }
+
+            // Bloom: two soft-focus additive passes, so each column sits in continuous light — no stepped
+            // halo, no ring around it.
+            layer.drawLayer { g in
+                g.addFilter(.blur(radius: 9))
+                g.blendMode = .plusLighter
+                for c in columns {
+                    g.fill(Path(roundedRect: c.rect.insetBy(dx: -4.5, dy: -3), cornerRadius: c.rad + 4.5), with: .color(c.rgb.color.opacity(0.42 * c.vel)))
+                }
+            }
+            layer.drawLayer { g in
+                g.addFilter(.blur(radius: 2.8))
+                g.blendMode = .plusLighter
+                for c in columns {
+                    g.fill(Path(roundedRect: c.rect.insetBy(dx: -1.2, dy: -1), cornerRadius: c.rad + 1.2), with: .color(c.rgb.color.opacity(0.36 * c.vel)))
+                }
+            }
+            // The column itself: a hair of focus blur melts its edge into the bloom, and it keeps its
+            // own colour all the way down (no darkened foot), so a sustained note is one seamless beam.
+            layer.drawLayer { g in
+                g.addFilter(.blur(radius: 0.7))
+                for c in columns {
+                    let rect = c.rect
+                    let body = c.held
+                        ? Path(roundedRect: rect, cornerRadii: RectangleCornerRadii(topLeading: c.rad, bottomLeading: 1.5, bottomTrailing: 1.5, topTrailing: c.rad), style: .continuous)
+                        : Path(roundedRect: rect, cornerRadius: c.rad, style: .continuous)
+                    g.fill(body, with: .linearGradient(
+                        Gradient(stops: [
+                            .init(color: c.rgb.mix(.white, 0.46).color.opacity(0.98), location: 0.0),
+                            .init(color: c.rgb.mix(.white, 0.10).color.opacity(0.92 * c.vel + 0.05), location: min(0.5, 30.0 / Double(rect.height))),
+                            .init(color: c.rgb.color.opacity(0.88 * c.vel + 0.04), location: 1.0),
+                        ]),
+                        startPoint: CGPoint(x: c.cx, y: rect.minY), endPoint: CGPoint(x: c.cx, y: rect.maxY)))
+                }
+            }
+            var hot = layer
+            hot.blendMode = .plusLighter
+            for c in columns {
+                let rect = c.rect
+                // White-hot filament down the middle
+                if rect.height > 12 {
+                    let core = rect.insetBy(dx: rect.width * 0.33, dy: 3)
+                    hot.fill(Path(roundedRect: core, cornerRadius: core.width / 2), with: .linearGradient(
+                        Gradient(colors: [Color.white.opacity(0.46 * c.vel), Color.white.opacity(0.20 * c.vel)]),
+                        startPoint: CGPoint(x: c.cx, y: core.minY), endPoint: CGPoint(x: c.cx, y: core.maxY)))
+                }
+                // Attack cap on the leading edge (separates fast same-string re-plucks): a highlight, not a lid.
+                let capH = min(4.0, rect.height * 0.5)
+                let cap = CGRect(x: rect.minX + 2, y: rect.minY + 1.2, width: max(2, rect.width - 4), height: capH)
+                layer.fill(Path(roundedRect: cap, cornerRadius: capH / 2), with: .color(Color.white.opacity(0.74)))
+            }
+
+            // Velocity sparks: embers thrown off the horizon by every pluck (soft halo, hot core, they
+            // slow as they climb and cool from white-gold to the note's own register colour)
+            for p in vis.particles {
+                let age = now - p.bornAt
+                guard age >= 0 else { continue }
+                let frac = max(0.0, min(1.0, age / p.lifetime))
+                let alpha = (1.0 - frac) * (1.0 - frac * 0.6)
+                let px = keyX(p.midi) + CGFloat(p.xJitter) * whiteW + CGFloat(p.vx * age * (1.0 - 0.30 * frac))
+                let py = stageH - CGFloat(3.0 + p.vy * age * (1.0 - 0.38 * frac))
+                guard py >= headerFloor, py <= stageH else { continue }
+                let rad = CGFloat(p.radius * (1.0 - frac * 0.45))
+                let rgb = theme.ribbon(midi: p.midi)
+                let halo = rad * 3.4
+                hot.fill(Path(ellipseIn: CGRect(x: px - halo, y: py - halo, width: halo * 2, height: halo * 2)), with: .radialGradient(
+                    Gradient(colors: [rgb.color.opacity(0.34 * alpha), rgb.color.opacity(0.0)]),
+                    center: CGPoint(x: px, y: py), startRadius: 0, endRadius: halo))
+                hot.fill(Path(ellipseIn: CGRect(x: px - rad, y: py - rad, width: rad * 2, height: rad * 2)),
+                         with: .color(rgb.mix(.white, 0.30 + 0.45 * (1.0 - frac)).color.opacity(min(1.0, alpha * 1.05))))
+            }
         }
 
-        // 3) Subtle velocity sparks
-        for p in vis.particles {
-            let age = now - p.bornAt
-            let frac = max(0.0, min(1.0, age / p.lifetime))
-            let alpha = (1.0 - frac) * (1.0 - frac)
-            let px = keyX(p.midi) + CGFloat(p.xJitter) * whiteW + CGFloat(p.vx * age)
-            let py = stageH - CGFloat(2.0 + p.vy * age)
-            guard py >= 0, py <= stageH else { continue }
-            let rad = CGFloat(p.radius * (1.0 - frac * 0.4))
-            let rgb = theme.ribbon(midi: p.midi).mix(.white, 0.35)
-            light.fill(Path(ellipseIn: CGRect(x: px - rad, y: py - rad, width: rad * 2, height: rad * 2)), with: .color(rgb.color.opacity(alpha * 0.85)))
-        }
-
-        // 4) Top scrim (ribbons dissolve into the dark, the musical overlay keeps ≥ 12:1) + venue-tinted bloom
-        let scrimSolid = min(stageH * 0.31, 112)
-        let scrimH = min(stageH * 0.50, scrimSolid + 84)
+        // 4) Top scrim (the musical overlay keeps ≥ 12:1 on the lanes behind it) + venue-tinted bloom
+        let scrimSolid = min(stageH * 0.42, GlowStageHeader.height - 5 + (solo ? SoloChordTrail.shelter : 0))
+        let scrimH = min(stageH * 0.58, scrimSolid + 84)
         ctx.fill(Path(CGRect(x: 0, y: 0, width: W, height: scrimH)), with: .linearGradient(
             Gradient(stops: [
                 .init(color: obsidian.opacity(0.98), location: 0.0),
@@ -375,7 +523,8 @@ struct RousseauCanvas: View {
         ctx.fill(Path(CGRect(x: 0, y: stageH, width: W, height: railH)), with: .linearGradient(
             Gradient(colors: [Color(white: 0.085), Color(white: 0.015)]),
             startPoint: CGPoint(x: 0, y: stageH), endPoint: CGPoint(x: 0, y: keysY)))
-        ctx.fill(Path(CGRect(x: 0, y: keysY - 1.5, width: W, height: 1.5)), with: .color(theme.glowB.opacity(0.50)))
+        // The felt line where the fallboard meets the keys: a whisper of the venue accent, not a hard stripe.
+        ctx.fill(Path(CGRect(x: 0, y: keysY - 1.0, width: W, height: 1.0)), with: .color(theme.accent.opacity(0.20)))
         let led = CGRect(x: 0, y: stageH - ledH, width: W, height: ledH)
         ctx.fill(Path(led), with: .color(theme.accent.opacity(0.34 + 0.66 * pulse)))
         ctx.fill(Path(CGRect(x: 0, y: stageH - ledH, width: W, height: 1)), with: .color(Color.white.opacity(0.10 + 0.55 * pulse)))
@@ -385,16 +534,19 @@ struct RousseauCanvas: View {
                 startPoint: CGPoint(x: 0, y: stageH - ledH - 9), endPoint: CGPoint(x: 0, y: stageH)))
         }
 
-        // 6) White keys: ivory gradient, crisp seams, bevelled edges
-        ctx.fill(Path(CGRect(x: 0, y: keysY, width: W, height: kbH)), with: .color(Color(white: 0.035)))
+        // 6) White keys, modelled as solid ivory blocks: shaded from the fallboard's shadow at the back to
+        //    a bright playing surface, a rounded front lip that turns away from the light, crisp seams and
+        //    a bevel on both long edges.
+        ctx.fill(Path(CGRect(x: 0, y: keysY, width: W, height: kbH)), with: .color(Color(white: 0.030)))
         let ivory = Gradient(stops: [
-            .init(color: Color(red: 0.800, green: 0.792, blue: 0.770), location: 0.0),
-            .init(color: Color(red: 0.948, green: 0.942, blue: 0.922), location: 0.10),
-            .init(color: Color(red: 0.984, green: 0.980, blue: 0.964), location: 0.80),
-            .init(color: Color(red: 0.930, green: 0.924, blue: 0.904), location: 0.925),
-            .init(color: Color(red: 0.760, green: 0.752, blue: 0.730), location: 1.0),
+            .init(color: Color(red: 0.730, green: 0.722, blue: 0.700), location: 0.0),
+            .init(color: Color(red: 0.900, green: 0.894, blue: 0.872), location: 0.07),
+            .init(color: Color(red: 0.956, green: 0.951, blue: 0.931), location: 0.24),
+            .init(color: Color(red: 0.990, green: 0.986, blue: 0.970), location: 0.72),
+            .init(color: Color(red: 0.966, green: 0.960, blue: 0.940), location: 1.0),
         ])
-        let labelSize = min(10.5, whiteW * 0.30)
+        let labelSize = min(11.5, whiteW * 0.33)
+        let lipH = min(8, max(6, kbH * 0.052))
         for (idx, m) in whites.enumerated() {
             let x = CGFloat(idx) * whiteW
             let keyRect = CGRect(x: x + 0.6, y: keysY, width: max(2, whiteW - 1.2), height: kbH - 1)
@@ -402,9 +554,6 @@ struct RousseauCanvas: View {
             let top = CGPoint(x: x, y: keysY)
             let bottom = CGPoint(x: x, y: keysY + kbH)
             ctx.fill(keyPath, with: .linearGradient(ivory, startPoint: top, endPoint: bottom))
-            // Bevel: lit left edge, shaded right edge
-            ctx.fill(Path(CGRect(x: keyRect.minX, y: keysY + 2, width: 1, height: kbH - 8)), with: .color(Color.white.opacity(0.55)))
-            ctx.fill(Path(CGRect(x: keyRect.maxX - 1, y: keysY + 2, width: 1, height: kbH - 8)), with: .color(Color.black.opacity(0.10)))
 
             let g = keyGlow(m)
             if g > 0.03 {
@@ -417,53 +566,109 @@ struct RousseauCanvas: View {
                     ]), startPoint: top, endPoint: bottom))
                 ctx.fill(Path(CGRect(x: keyRect.minX, y: keysY, width: keyRect.width, height: 2)), with: .color(Color.white.opacity(0.75 * g)))
             }
+
+            // Front lip: the playing surface ends in a bright edge, then the key front falls into shade.
+            let lip = CGRect(x: keyRect.minX, y: keyRect.maxY - lipH, width: keyRect.width, height: lipH)
+            ctx.fill(roundedBottom(lip, 3.5), with: .linearGradient(
+                Gradient(stops: [
+                    .init(color: Color(red: 0.16, green: 0.13, blue: 0.10).opacity(0.13), location: 0.0),
+                    .init(color: Color(red: 0.16, green: 0.13, blue: 0.10).opacity(0.28), location: 0.55),
+                    .init(color: Color(red: 0.10, green: 0.08, blue: 0.07).opacity(0.52), location: 1.0),
+                ]), startPoint: CGPoint(x: x, y: lip.minY), endPoint: CGPoint(x: x, y: lip.maxY)))
+            ctx.fill(Path(CGRect(x: keyRect.minX + 1, y: lip.minY - 1, width: keyRect.width - 2, height: 1)), with: .color(Color.white.opacity(0.85)))
+            // Bevel down both long edges: lit on the left, in shade on the right.
+            ctx.fill(Path(CGRect(x: keyRect.minX, y: keysY + 2, width: 1, height: kbH - lipH - 4)), with: .color(Color.white.opacity(0.62)))
+            ctx.fill(Path(CGRect(x: keyRect.maxX - 1.2, y: keysY + 2, width: 1.2, height: kbH - 6)), with: .linearGradient(
+                Gradient(colors: [Color.black.opacity(0.20), Color.black.opacity(0.11)]),
+                startPoint: top, endPoint: bottom))
+
             if m % 12 == 0, whiteW >= 20 {
                 ctx.draw(
                     Text("C\(m / 12 - 1)")
-                        .font(.system(size: labelSize, weight: .semibold, design: .rounded))
-                        .foregroundStyle(Color.black.opacity(0.46)),
-                    at: CGPoint(x: x + whiteW / 2, y: keysY + kbH - labelSize - 3))
+                        .font(.system(size: labelSize, weight: .bold, design: .rounded))
+                        // Dark graphite on ivory: ≈ 8:1 (the old 0.46 was barely 3.4:1).
+                        .foregroundStyle(Color(red: 0.10, green: 0.10, blue: 0.13).opacity(0.80)),
+                    at: CGPoint(x: x + whiteW / 2, y: keysY + kbH - lipH - labelSize * 0.5 - 6))
             }
         }
-        // Shadow the fallboard casts on the key tops
-        ctx.fill(Path(CGRect(x: 0, y: keysY, width: W, height: 10)), with: .linearGradient(
-            Gradient(colors: [Color.black.opacity(0.42), Color.black.opacity(0.0)]),
-            startPoint: CGPoint(x: 0, y: keysY), endPoint: CGPoint(x: 0, y: keysY + 10)))
+        // The shadow the fallboard casts on the key tops: a crisp dark line right under the rail, then a
+        // soft penumbra — the keys visibly slide in under the fallboard.
+        let shadowH: CGFloat = 20
+        ctx.fill(Path(CGRect(x: 0, y: keysY, width: W, height: shadowH)), with: .linearGradient(
+            Gradient(stops: [
+                .init(color: Color.black.opacity(0.66), location: 0.0),
+                .init(color: Color.black.opacity(0.30), location: 0.22),
+                .init(color: Color.black.opacity(0.10), location: 0.60),
+                .init(color: Color.black.opacity(0.0), location: 1.0),
+            ]),
+            startPoint: CGPoint(x: 0, y: keysY), endPoint: CGPoint(x: 0, y: keysY + shadowH)))
+        ctx.fill(Path(CGRect(x: 0, y: keysY, width: W, height: 1.5)), with: .color(Color.black.opacity(0.55)))
 
-        // 7) Raised glossy black keys — lit state stays ebony with a luminous core + rim (never a flat pale slab)
+        // 7) Raised glossy black keys. A sounding key is a solid, luminous pressed key — a warm glowing
+        //    top face, a crisp specular rim and light pooling on the ivory below — never a hollow outline.
         for m in RousseauVisualizerState.blackKeys {
             let cx = keyX(m)
             let rect = CGRect(x: cx - blackW / 2, y: keysY, width: blackW, height: blackH)
             let top = CGPoint(x: cx, y: keysY)
             let bottom = CGPoint(x: cx, y: keysY + blackH)
-            // Cast shadow on the ivory
-            ctx.fill(roundedBottom(rect.offsetBy(dx: 1.8, dy: 2.4).insetBy(dx: -0.8, dy: 0), 3.5), with: .color(Color.black.opacity(0.36)))
+            let g = keyGlow(m)
+            let lit = g > 0.03
+            let k = min(1.0, g * 1.18)
+            let rgb = theme.ribbon(midi: m)
+            // Cast shadow on the ivory (a pressed key sits lower, so its shadow tightens and deepens)
+            ctx.fill(roundedBottom(rect.offsetBy(dx: lit ? 1.0 : 1.8, dy: lit ? 3.4 : 2.4).insetBy(dx: -0.8, dy: 0), 3.5),
+                     with: .color(Color.black.opacity(lit ? 0.36 + 0.16 * k : 0.36)))
+            if lit {
+                // Warm light spilling down onto the white keys from the glowing key front. Ivory is already
+                // near white, so this is a tint (normal blend) — additive light would only bleach it.
+                let pool = CGRect(x: cx - blackW * 1.35, y: keysY + blackH - 8, width: blackW * 2.7, height: 34)
+                ctx.fill(Path(ellipseIn: pool), with: .radialGradient(
+                    Gradient(colors: [rgb.mix(RGB(1.0, 0.62, 0.30), 0.35).color.opacity(0.40 * k), rgb.color.opacity(0.0)]),
+                    center: CGPoint(x: cx, y: pool.midY - 4), startRadius: 0, endRadius: blackW * 1.35))
+            }
             let bodyPath = roundedBottom(rect, 3)
             ctx.fill(bodyPath, with: .linearGradient(
                 Gradient(colors: [Color(red: 0.115, green: 0.115, blue: 0.130), Color(red: 0.022, green: 0.022, blue: 0.028)]),
                 startPoint: top, endPoint: bottom))
-            // Raised top face with a front bevel
             let lip = max(5, blackH * 0.11)
-            let face = CGRect(x: rect.minX + blackW * 0.13, y: keysY, width: blackW * 0.74, height: blackH - lip)
-            ctx.fill(roundedBottom(face, 2), with: .linearGradient(
-                Gradient(colors: [Color(red: 0.250, green: 0.250, blue: 0.275), Color(red: 0.085, green: 0.085, blue: 0.098)]),
-                startPoint: top, endPoint: CGPoint(x: cx, y: face.maxY)))
-            ctx.fill(Path(CGRect(x: face.minX + 1, y: face.maxY - 1, width: face.width - 2, height: 1)), with: .color(Color.white.opacity(0.16)))
-            // Gloss streak
-            ctx.fill(Path(CGRect(x: face.minX + 1.2, y: keysY + 3, width: 1.4, height: face.height * 0.62)), with: .linearGradient(
-                Gradient(colors: [Color.white.opacity(0.26), Color.white.opacity(0.0)]),
-                startPoint: CGPoint(x: 0, y: keysY + 3), endPoint: CGPoint(x: 0, y: keysY + 3 + face.height * 0.62)))
-
-            let g = keyGlow(m)
-            if g > 0.03 {
-                let rgb = theme.ribbon(midi: m)
-                let core = CGRect(x: cx - blackW * 0.19, y: keysY + 4, width: blackW * 0.38, height: face.height - 9)
-                let corePath = Path(roundedRect: core, cornerRadius: core.width / 2, style: .continuous)
-                light.fill(Path(roundedRect: core.insetBy(dx: -3, dy: -2), cornerRadius: core.width / 2 + 3), with: .color(rgb.color.opacity(0.30 * g)))
-                ctx.fill(corePath, with: .linearGradient(
-                    Gradient(colors: [rgb.mix(.white, 0.35).color.opacity(min(1.0, 1.05 * g)), rgb.color.opacity(0.62 * g)]),
-                    startPoint: top, endPoint: CGPoint(x: cx, y: core.maxY)))
-                ctx.stroke(roundedBottom(rect.insetBy(dx: 0.6, dy: 0.6), 3), with: .color(rgb.color.opacity(min(1.0, 0.95 * g))), lineWidth: 1.3)
+            let press: CGFloat = lit ? 1.6 * CGFloat(k) : 0
+            let face = CGRect(x: rect.minX + blackW * 0.13, y: keysY, width: blackW * 0.74, height: blackH - lip + press)
+            if lit {
+                // Solid glowing body: the whole key is lit from within, darker toward its sides and front lip
+                ctx.fill(bodyPath, with: .linearGradient(
+                    Gradient(stops: [
+                        .init(color: rgb.mix(RGB(0.10, 0.06, 0.05), 0.30).color.opacity(k), location: 0.0),
+                        .init(color: rgb.mix(RGB(0.10, 0.06, 0.05), 0.46).color.opacity(k), location: 0.82),
+                        .init(color: rgb.mix(RGB(0.06, 0.04, 0.04), 0.66).color.opacity(k), location: 1.0),
+                    ]), startPoint: top, endPoint: bottom))
+                // Luminous top face
+                ctx.fill(roundedBottom(face, 2), with: .linearGradient(
+                    Gradient(stops: [
+                        .init(color: rgb.mix(.white, 0.20).color.opacity(k), location: 0.0),
+                        .init(color: rgb.mix(.white, 0.44).color.opacity(k), location: 0.46),
+                        .init(color: rgb.mix(.white, 0.16).color.opacity(k), location: 1.0),
+                    ]), startPoint: top, endPoint: CGPoint(x: cx, y: face.maxY)))
+                // Crisp specular rim: bright front edge of the face, a lit left edge, a hot streak
+                ctx.fill(Path(roundedRect: CGRect(x: face.minX + 0.6, y: face.maxY - 1.6, width: face.width - 1.2, height: 1.6), cornerRadius: 0.8),
+                         with: .color(Color.white.opacity(0.92 * k)))
+                ctx.fill(Path(CGRect(x: face.minX, y: keysY + 2, width: 1.1, height: face.height - 4)), with: .color(Color.white.opacity(0.62 * k)))
+                ctx.fill(Path(CGRect(x: face.maxX - 1.1, y: keysY + 2, width: 1.1, height: face.height - 4)), with: .color(Color.white.opacity(0.26 * k)))
+                ctx.fill(Path(roundedRect: CGRect(x: cx - face.width * 0.16, y: keysY + 5, width: face.width * 0.32, height: face.height * 0.54), cornerRadius: face.width * 0.16),
+                         with: .linearGradient(Gradient(colors: [Color.white.opacity(0.50 * k), Color.white.opacity(0.0)]),
+                                               startPoint: CGPoint(x: cx, y: keysY + 5), endPoint: CGPoint(x: cx, y: keysY + 5 + face.height * 0.54)))
+                ctx.stroke(roundedBottom(rect.insetBy(dx: 0.5, dy: 0.5), 3), with: .color(rgb.mix(.white, 0.30).color.opacity(0.80 * k)), lineWidth: 1.0)
+                // Bloom around the key
+                light.fill(Path(roundedRect: rect.insetBy(dx: -4.5, dy: -3), cornerRadius: 7), with: .color(rgb.color.opacity(0.20 * k)))
+            } else {
+                // Raised top face with a front bevel
+                ctx.fill(roundedBottom(face, 2), with: .linearGradient(
+                    Gradient(colors: [Color(red: 0.250, green: 0.250, blue: 0.275), Color(red: 0.085, green: 0.085, blue: 0.098)]),
+                    startPoint: top, endPoint: CGPoint(x: cx, y: face.maxY)))
+                ctx.fill(Path(CGRect(x: face.minX + 1, y: face.maxY - 1, width: face.width - 2, height: 1)), with: .color(Color.white.opacity(0.16)))
+                // Gloss streak
+                ctx.fill(Path(CGRect(x: face.minX + 1.2, y: keysY + 3, width: 1.4, height: face.height * 0.62)), with: .linearGradient(
+                    Gradient(colors: [Color.white.opacity(0.26), Color.white.opacity(0.0)]),
+                    startPoint: CGPoint(x: 0, y: keysY + 3), endPoint: CGPoint(x: 0, y: keysY + 3 + face.height * 0.62)))
             }
         }
     }
@@ -493,7 +698,8 @@ struct BeatPips: View {
     static func draw(_ ctx: inout GraphicsContext, center: CGPoint, radius: CGFloat, spacing: CGFloat, theme: StageTheme, f: StageSignal.Frame) {
         let locked = f.clock == .live || f.clock == .steps
         let running = locked || f.clock == .idle
-        let current = f.clock == .steps ? (f.stepIndex % 4) : f.beatIndex
+        // Idle rests on beat 1: the pips never walk a bar the band is not playing.
+        let current = f.clock == .steps ? (f.stepIndex % 4) : (f.clock == .idle ? 0 : f.beatIndex)
         var light = ctx
         light.blendMode = .plusLighter
         for i in 0..<4 {
@@ -507,52 +713,101 @@ struct BeatPips: View {
                         Gradient(colors: [theme.accent.opacity(0.55 * (0.35 + 0.65 * f.beatPulse)), theme.accent.opacity(0.0)]),
                         center: c, startRadius: r * 0.6, endRadius: gr))
                 }
-                ctx.fill(dot, with: .color(locked ? theme.accent : theme.ink.opacity(0.74)))
+                ctx.fill(dot, with: .color(locked ? theme.accent : theme.ink.opacity(0.90)))
             } else {
-                let ring = Path(ellipseIn: CGRect(x: c.x - r + 0.9, y: c.y - r + 0.9, width: r * 2 - 1.8, height: r * 2 - 1.8))
-                ctx.stroke(ring, with: .color(theme.ink.opacity(locked ? 0.74 : 0.60)), lineWidth: max(1.6, r * 0.30))
+                // Open rings are drawn crisp and bright over a dark under-stroke, so they keep their edge
+                // against ribbons, wood or a lit soundhole alike.
+                let lw = max(1.8, r * 0.28)
+                let ring = Path(ellipseIn: CGRect(x: c.x - r + lw / 2, y: c.y - r + lw / 2, width: r * 2 - lw, height: r * 2 - lw))
+                ctx.stroke(ring, with: .color(Color.black.opacity(0.42)), lineWidth: lw + 1.6)
+                ctx.stroke(ring, with: .color(theme.ink.opacity(locked ? 0.94 : 0.82)), lineWidth: lw)
             }
         }
     }
 }
 
-// MARK: - Piano Glow stage (canvas + one centred musical header)
+// MARK: - Glow stage chrome (shared by the Piano and Fretboard lenses)
+
+extension View {
+    /// The one stage container both glow lenses wear: 12 pt continuous corners and a 1 px hairline, so
+    /// switching Stage / Piano / Fretboard never moves or resizes anything.
+    /// The top edge has no hard line: the hairline fades out toward it, so the stage melts into the venue.
+    func glowStageFrame() -> some View {
+        self
+            .clipShape(RoundedRectangle(cornerRadius: StageTheme.radius, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: StageTheme.radius, style: .continuous)
+                    .strokeBorder(
+                        LinearGradient(stops: [
+                            .init(color: Color.white.opacity(0.0), location: 0.0),
+                            .init(color: Color.white.opacity(0.035), location: 0.14),
+                            .init(color: Color.white.opacity(0.10), location: 0.34),
+                            .init(color: Color.white.opacity(0.10), location: 1.0),
+                        ], startPoint: .top, endPoint: .bottom),
+                        lineWidth: 1)
+            )
+    }
+
+    /// Worn by the glow canvases (never by the header text above them): the top of the obsidian stage
+    /// dissolves into the venue's ambient light instead of ending in a black box.
+    func glowStageTopBlend() -> some View {
+        self.mask(
+            VStack(spacing: 0) {
+                LinearGradient(stops: [
+                    .init(color: Color.black.opacity(0.10), location: 0.0),
+                    .init(color: Color.black.opacity(0.46), location: 0.34),
+                    .init(color: Color.black.opacity(0.84), location: 0.70),
+                    .init(color: Color.black, location: 1.0),
+                ], startPoint: .top, endPoint: .bottom)
+                .frame(height: GlowStageHeader.height * 0.92)
+                Color.black
+            }
+        )
+    }
+}
+
+// MARK: - The centred musical header
 //
 // Everything you read while playing sits in a single strip at the top centre, sized for a music stand
 // three metres away:   BAR 6 · 2 OF 2            NEXT →
 //                                 D7   ● ○ ○ ○   Am7
 // Now on the left, the countable beat in the middle, what is coming on the right — one glance, no corners.
+// In Solo Glow the same strip simply names what your guitar is sounding. Below it, one quiet line spells
+// the voicing (and, on the fretboard, where on the neck it sits).
 
-struct RousseauStageView: View {
+struct GlowStageHeader: View {
     @ObservedObject var vm: JamStudioViewModel
     @ObservedObject var vis: RousseauVisualizerState
+    var instrument: SoloVisualizerMode = .piano
+    /// Fretboard only: the neck zone of the shape that is sounding (or, dimmed, the last one that was).
+    /// Read whenever the voicing changes — event rate, never per frame.
+    var neckZone: (() -> (label: String, sounding: Bool)?)? = nil
 
-    private static let heroSize: CGFloat = 58
-    private static let nextSize: CGFloat = 34
-    private static let cellWidth: CGFloat = 300
-    private static let gap: CGFloat = 26
+    /// 12 pt inset + captions (20) + chords (88) + 3 + voicing line (24): sized to read from three metres —
+    /// a 76 pt hero and a 54 pt NEXT chord whose quality suffix (`m7`, `♯11`, `♭5`) is heavy enough to carry.
+    static let height: CGFloat = 147
+
+    private static let heroSize: CGFloat = 76
+    private static let nextSize: CGFloat = 54
+    private static let cellWidth: CGFloat = 320
+    private static let gap: CGFloat = 28
+    private static let captionSize: CGFloat = 13
+    private static let captionHeight: CGFloat = 20
+    private static let chordHeight: CGFloat = 88
 
     var body: some View {
         let theme = vm.theme
-        ZStack(alignment: .top) {
-            RousseauCanvas(vis: vis, theme: theme)
-            VStack(spacing: 3) {
-                if solo {
-                    soloHeader(theme: theme)
-                } else {
-                    lockup(theme: theme)
-                }
-                voicingLine(theme: theme)
-                    .frame(height: 22)
+        VStack(spacing: 3) {
+            if solo {
+                soloHeader(theme: theme)
+            } else {
+                lockup(theme: theme)
             }
-            .padding(.horizontal, 22)
-            .padding(.top, 12)
+            voicingLine(theme: theme)
+                .frame(height: 24)
         }
-        .clipShape(RoundedRectangle(cornerRadius: StageTheme.radius, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: StageTheme.radius, style: .continuous)
-                .strokeBorder(StageTheme.hairline, lineWidth: 1)
-        )
+        .padding(.horizontal, 22)
+        .padding(.top, 12)
     }
 
     private var solo: Bool { vm.phase == .soloMonitor }
@@ -564,9 +819,7 @@ struct RousseauStageView: View {
 
     private var heroCaption: String {
         switch vm.phase {
-        case .jamming:
-            let n = max(1, vm.chartBars.count)
-            return "BAR \(vm.currentBar)  ·  \(vm.activeBarIndexInChart + 1) OF \(n)"
+        case .jamming: return vm.barPositionCaption      // `BAR 1 OF 4` — the loop count lives in the narration strip
         case .countingIn: return "COUNT-IN"
         default: return "NOW"
         }
@@ -576,56 +829,86 @@ struct RousseauStageView: View {
 
     private func lockup(theme: StageTheme) -> some View {
         let anticipating = vm.isAnticipatingChange
-        let cueColor: Color = anticipating ? theme.accent : theme.ink.opacity(0.84)
-        let pips = BeatPips(signal: vm.signal, theme: theme, radius: 6, spacing: 20, lively: vm.phase != .idle)
+        let ahead = vm.lookahead
+        let cueColor: Color = anticipating ? theme.accent : theme.ink.opacity(ahead.isHold ? 0.80 : 0.90)
+        let pips = BeatPips(signal: vm.signal, theme: theme, radius: 8.5, spacing: 27, lively: vm.phase != .idle)
+        // Count-in: the right cell names the chord you enter on. Otherwise: the next *different* chord.
+        let cueTitle = isCountIn ? "ENTRY" : ahead.title
+        // `HOLD · 3 BARS` rides quietly in front of the arrival cue (`A7 AT BAR 5 →`) where it fits.
+        let cueDetail = isCountIn ? nil : ahead.detail
+        let cueChord = isCountIn ? vm.currentChord : (ahead.chord ?? vm.currentChord)
+        let cueArrow = isCountIn || ahead.chord != nil
+        let cueOpacity = isCountIn || anticipating ? 1.0 : (ahead.chord == nil ? 0.46 : (ahead.isHold ? 0.88 : 0.96))
         return VStack(spacing: 0) {
             // Captions share one line…
-            HStack(spacing: RousseauStageView.gap) {
+            HStack(spacing: GlowStageHeader.gap) {
                 Text(heroCaption)
-                    .stageLabel(vm.phase == .jamming ? theme.accent : theme.ink.opacity(0.84), size: 11)
+                    .stageLabel(vm.phase == .jamming ? theme.accent : theme.ink.opacity(0.92), size: GlowStageHeader.captionSize)
                     .monospacedDigit()
                     .lineLimit(1)
-                    .frame(width: RousseauStageView.cellWidth, alignment: .trailing)
+                    .shadow(color: .black.opacity(0.55), radius: 3, y: 1)
+                    .frame(width: GlowStageHeader.cellWidth, alignment: .trailing)
                 pips.hidden().frame(height: 1)
-                HStack(spacing: 6) {
-                    Text(isCountIn ? "FIRST" : "NEXT").stageLabel(cueColor, size: 11)
-                    Image(systemName: "arrow.right")
-                        .font(.system(size: 10.5, weight: .heavy))
-                        .foregroundStyle(cueColor)
+                ViewThatFits(in: .horizontal) {
+                    cueCaption(title: cueTitle, detail: cueDetail, arrow: cueArrow, color: cueColor, theme: theme)
+                    cueCaption(title: cueTitle, detail: nil, arrow: cueArrow, color: cueColor, theme: theme)
                 }
-                .frame(width: RousseauStageView.cellWidth, alignment: .leading)
+                .shadow(color: .black.opacity(0.55), radius: 3, y: 1)
+                .frame(width: GlowStageHeader.cellWidth, alignment: .leading)
             }
-            .frame(height: 16)
+            .frame(height: GlowStageHeader.captionHeight)
             // …and the two chords share one baseline, with the beat counted between them.
-            HStack(alignment: .firstTextBaseline, spacing: RousseauStageView.gap) {
+            HStack(alignment: .firstTextBaseline, spacing: GlowStageHeader.gap) {
                 Group {
                     if case .countingIn(let beat, _) = vm.phase {
                         Text("\(beat)")
-                            .font(.system(size: RousseauStageView.heroSize, weight: theme.heroWeight, design: theme.heroDesign))
+                            .font(.system(size: GlowStageHeader.heroSize, weight: theme.heroWeight, design: theme.heroDesign))
                             .monospacedDigit()
                             .foregroundStyle(beat == 1 ? theme.accent : Color.white)
                     } else {
-                        ChordGlyph(label: vm.currentChord, size: RousseauStageView.heroSize, design: theme.heroDesign, weight: theme.heroWeight,
+                        ChordGlyph(label: vm.currentChord, size: GlowStageHeader.heroSize, design: theme.heroDesign, weight: theme.heroWeight,
                                    color: .white, bassColor: theme.accent, minScale: 0.55)
                             .id(vm.currentChord)
                             .transition(.opacity)
                     }
                 }
-                .frame(width: RousseauStageView.cellWidth, alignment: .trailing)
+                .shadow(color: .black.opacity(0.50), radius: 6, y: 2)
+                .frame(width: GlowStageHeader.cellWidth, alignment: .trailing)
                 pips
-                    .alignmentGuide(.firstTextBaseline) { d in d[VerticalAlignment.center] + RousseauStageView.heroSize * 0.34 }
-                ChordGlyph(label: isCountIn ? vm.currentChord : vm.nextChord, size: RousseauStageView.nextSize,
+                    .alignmentGuide(.firstTextBaseline) { d in d[VerticalAlignment.center] + GlowStageHeader.heroSize * 0.34 }
+                ChordGlyph(label: cueChord, size: GlowStageHeader.nextSize,
                            design: theme.heroDesign, weight: theme.heroWeight,
-                           color: Color.white.opacity(anticipating ? 1.0 : 0.90), bassColor: theme.accent, minScale: 0.55)
-                    .id(isCountIn ? vm.currentChord : vm.nextChord)
+                           color: Color.white.opacity(cueOpacity), bassColor: theme.accent, minScale: 0.55)
+                    .id(cueChord)
                     .transition(.opacity)
-                    .frame(width: RousseauStageView.cellWidth, alignment: .leading)
+                    .shadow(color: .black.opacity(0.50), radius: 5, y: 2)
+                    .frame(width: GlowStageHeader.cellWidth, alignment: .leading)
             }
-            .frame(height: 64)
+            .frame(height: GlowStageHeader.chordHeight)
         }
         .animation(.easeOut(duration: 0.14), value: vm.currentChord)
-        .animation(.easeOut(duration: 0.16), value: vm.nextChord)
+        .animation(.easeOut(duration: 0.16), value: cueChord)
         .animation(.easeOut(duration: 0.16), value: anticipating)
+    }
+
+    private func cueCaption(title: String, detail: String?, arrow: Bool, color: Color, theme: StageTheme) -> some View {
+        HStack(spacing: 7) {
+            if let detail = detail {
+                Text(detail).stageLabel(theme.ink.opacity(0.66), size: GlowStageHeader.captionSize * 0.90)
+                    .monospacedDigit()
+                    .lineLimit(1)
+                Circle().fill(theme.ink.opacity(0.36)).frame(width: 3, height: 3)
+            }
+            Text(title).stageLabel(color, size: GlowStageHeader.captionSize)
+                .monospacedDigit()
+                .lineLimit(1)
+            if arrow {
+                Image(systemName: "arrow.right")
+                    .font(.system(size: 12, weight: .heavy))
+                    .foregroundStyle(color)
+            }
+        }
+        .fixedSize()
     }
 
     // MARK: Solo header: just what your guitar is sounding
@@ -633,22 +916,26 @@ struct RousseauStageView: View {
     private func soloHeader(theme: StageTheme) -> some View {
         VStack(spacing: 0) {
             Text("YOU'RE PLAYING")
-                .stageLabel(theme.ink.opacity(0.84), size: 11)
-                .frame(height: 16)
+                .stageLabel(theme.ink.opacity(0.90), size: GlowStageHeader.captionSize)
+                .shadow(color: .black.opacity(0.55), radius: 3, y: 1)
+                .frame(height: GlowStageHeader.captionHeight)
             Group {
                 if let hero = vis.heroLabel {
-                    ChordGlyph(label: hero, size: RousseauStageView.heroSize, design: theme.heroDesign, weight: theme.heroWeight,
+                    ChordGlyph(label: hero, size: GlowStageHeader.heroSize, design: theme.heroDesign, weight: theme.heroWeight,
                                color: .white, bassColor: theme.accent, minScale: 0.55)
                 } else {
                     Text("Listening…")
-                        .font(.system(size: 38, weight: .bold, design: theme.heroDesign))
+                        .font(.system(size: 44, weight: .bold, design: theme.heroDesign))
                         .foregroundStyle(Color.white.opacity(0.92))
                 }
             }
-            .frame(height: 64)
-            .frame(maxWidth: 520)
+            .shadow(color: .black.opacity(0.50), radius: 6, y: 2)
+            .frame(height: GlowStageHeader.chordHeight)
+            .frame(maxWidth: 560)
         }
     }
+
+    // MARK: Voicing line: the notes ringing now (+ where on the neck)
 
     @ViewBuilder
     private func voicingLine(theme: StageTheme) -> some View {
@@ -656,29 +943,149 @@ struct RousseauStageView: View {
         let shown = sounding.isEmpty ? vis.lastVoicing : sounding
         if !shown.isEmpty, vm.phase == .jamming || solo {
             HStack(spacing: 7) {
-                Image(systemName: "guitars.fill")
-                    .font(.system(size: 11, weight: .bold))
+                Image(systemName: "music.note")
+                    .font(.system(size: 11.5, weight: .bold))
                     .foregroundStyle(theme.accent.opacity(sounding.isEmpty ? 0.70 : 1.0))
                 Text(shown.map { RousseauVisualizerState.prettyNoteName($0) }.joined(separator: "  •  "))
-                    .font(.system(size: 14, weight: .semibold, design: .rounded))
+                    .font(.system(size: 15, weight: .semibold, design: .rounded))
                     .monospacedDigit()
-                    .foregroundStyle(Color.white.opacity(sounding.isEmpty ? 0.72 : 0.92))
+                    .foregroundStyle(Color.white.opacity(sounding.isEmpty ? 0.74 : 0.95))
                     .lineLimit(1)
+                if let zone = neckZone?() {
+                    neckPill(zone.label, lit: zone.sounding && !sounding.isEmpty, theme: theme)
+                        .padding(.leading, 5)
+                }
             }
         } else {
             Text(voicingHint)
-                .font(.system(size: 13, weight: .medium, design: .rounded))
-                .foregroundStyle(theme.ink.opacity(0.80))
+                .font(.system(size: 13.5, weight: .medium, design: .rounded))
+                .foregroundStyle(theme.ink.opacity(0.84))
                 .lineLimit(1)
         }
     }
 
+    /// `OPEN POSITION` / `FRETS 5–8`: a quiet capsule in the venue accent, never louder than the notes.
+    private func neckPill(_ label: String, lit: Bool, theme: StageTheme) -> some View {
+        HStack(spacing: 5) {
+            Circle()
+                .fill(theme.accent.opacity(lit ? 0.95 : 0.60))
+                .frame(width: 4.5, height: 4.5)
+            Text(label.uppercased())
+                .stageLabel(theme.ink.opacity(lit ? 0.90 : 0.72), size: 9.5)
+                .monospacedDigit()
+                .lineLimit(1)
+                .fixedSize()
+        }
+        .padding(.horizontal, 8)
+        .frame(height: 18)
+        .background(Capsule().fill(theme.accent.opacity(lit ? 0.13 : 0.07)))
+        .overlay(Capsule().strokeBorder(theme.accent.opacity(lit ? 0.34 : 0.20), lineWidth: 1))
+        .accessibilityLabel(Text("Neck position: \(label)"))
+    }
+
     private var voicingHint: String {
+        let fretboard = instrument == .fretboard
         switch vm.phase {
-        case .soloMonitor: return "Pluck a string or strum a chord — every note lights its key"
+        case .soloMonitor:
+            return fretboard
+                ? "Pluck a string or strum a chord — every note lights its fret"
+                : "Pluck a string or strum a chord — every note lights its key"
         case .jamming:     return "Play along — the notes you sound appear here"
         case .countingIn:  return "Four clicks, then you're in"
-        default:           return "Press Space to jam, and your guitar lights up the keys"
+        default:
+            guard fretboard else { return "Press Space to jam, and your guitar lights up the keys" }
+            let chord = ChordParts(vm.currentChord).plain
+            if let shape = vm.capoShapeCaption(for: vm.currentChord) {
+                return "\(chord) waits on the neck as a \(shape) above the capo — press Space to light it up"
+            }
+            return "\(chord) waits on the neck — press Space to jam and light it up"
         }
+    }
+}
+
+// MARK: - Solo Glow chord trail  ·  HEARD  D → A → Bm → G  [ Jam These → ]
+//
+// A dark frosted capsule docked directly under the header band: the last few chords your guitar sounded,
+// and one click that turns them into the chart and hands you to the band. It is nearly opaque (0.94) with
+// a crisp hairline, and both glow canvases extend their top scrim beneath it (`shelter`), so a rising
+// ribbon can never tangle with its text.
+
+struct SoloChordTrail: View {
+    @ObservedObject var vm: JamStudioViewModel
+    @ObservedObject var vis: RousseauVisualizerState
+
+    static let height: CGFloat = 36
+    /// Extra top scrim the glow canvases keep solid in Solo Glow: the pill plus its breathing room.
+    static let shelter: CGFloat = height + 14
+
+    var body: some View {
+        let theme = vm.theme
+        let chords = vis.recentChords
+        Group {
+            if vm.phase == .soloMonitor, !chords.isEmpty {
+                HStack(spacing: 12) {
+                    Text("HEARD")
+                        .stageLabel(theme.ink.opacity(0.80), size: 10)
+                    HStack(spacing: 8) {
+                        ForEach(Array(chords.enumerated()), id: \.offset) { idx, chord in
+                            if idx > 0 {
+                                Image(systemName: "arrow.right")
+                                    .font(.system(size: 8.5, weight: .heavy))
+                                    .foregroundStyle(theme.ink.opacity(0.56))
+                            }
+                            Text(ChordParts(chord).plain)
+                                .font(.system(size: 15.5, weight: .bold, design: .rounded))
+                                .foregroundStyle(idx == chords.count - 1 ? theme.accent : Color.white.opacity(0.94))
+                                .lineLimit(1)
+                                .fixedSize()
+                        }
+                    }
+                    Button { vm.jamFromSoloChordTrail() } label: {
+                        HStack(spacing: 5) {
+                            Text("Jam These")
+                                .font(.system(size: 12, weight: .heavy, design: .rounded))
+                            Image(systemName: "arrow.right")
+                                .font(.system(size: 10, weight: .heavy))
+                        }
+                        .foregroundStyle(Color.black.opacity(0.86))
+                        .padding(.horizontal, 12)
+                        .frame(height: 24)
+                        .background(Capsule().fill(theme.accent.opacity(0.94)))
+                        .contentShape(Capsule())
+                    }
+                    .buttonStyle(StagePressStyle(scale: 0.95))
+                    .help("Use these chords as the chart, close Solo Glow and land on the Stage — then press Space")
+                    .accessibilityLabel(Text("Jam on these chords"))
+                }
+                .padding(.leading, 16)
+                .padding(.trailing, 6)
+                .frame(height: SoloChordTrail.height)
+                .background(Capsule().fill(Color.white.opacity(0.045)))
+                .background(Capsule().fill(Color(red: 0.035, green: 0.038, blue: 0.055).opacity(0.94)))
+                .overlay(Capsule().strokeBorder(Color.white.opacity(0.20), lineWidth: 1))
+                .shadow(color: .black.opacity(0.45), radius: 9, y: 3)
+                .fixedSize()
+                .transition(.opacity.combined(with: .offset(y: -6)))
+            }
+        }
+        .animation(.easeOut(duration: 0.22), value: chords)
+        .padding(.top, GlowStageHeader.height + 5)
+    }
+}
+
+// MARK: - Piano stage (canvas + the shared header)
+
+struct RousseauStageView: View {
+    @ObservedObject var vm: JamStudioViewModel
+    @ObservedObject var vis: RousseauVisualizerState
+
+    var body: some View {
+        ZStack(alignment: .top) {
+            RousseauCanvas(vis: vis, theme: vm.theme, solo: vm.phase == .soloMonitor)
+                .glowStageTopBlend()
+            GlowStageHeader(vm: vm, vis: vis, instrument: .piano)
+            SoloChordTrail(vm: vm, vis: vis)
+        }
+        .glowStageFrame()
     }
 }

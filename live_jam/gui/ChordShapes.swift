@@ -76,8 +76,11 @@ struct ChordGlyph: View {
 
     var body: some View {
         let p = ChordParts(label)
-        // Small glyphs (chart pills) need proportionally larger suffixes to stay readable.
+        // Small glyphs (chart pills) need proportionally larger suffixes to stay readable, and the
+        // mid-size NEXT chords carry a heavier, slightly larger quality than the hero so "m7" / "♯11"
+        // still reads from three metres: `A` and `Am` must never be confused.
         let small = size < 30
+        let suffixScale: CGFloat = small ? 0.70 : (size < 66 ? 0.50 : 0.45)
         let hasAcc = !p.accidental.isEmpty
         let suffixDesign: Font.Design = (p.suffix.contains("♭") || p.suffix.contains("♯")) ? .rounded : design
         // Lead-sheet engraving: the accidental hugs the root at 0.62× and rides a moderate ~0.22× above the
@@ -91,10 +94,10 @@ struct ChordGlyph: View {
             .baselineOffset(size * (small ? 0.20 : 0.215))
             .kerning(p.suffix.isEmpty && p.bass.isEmpty ? 0 : -size * (small ? 0.03 : 0.045))
         let suffixText = Text(p.suffix)
-            .font(.system(size: size * (small ? 0.62 : 0.42), weight: .semibold, design: suffixDesign))
-            .foregroundStyle(color.opacity(0.90))
+            .font(.system(size: size * suffixScale, weight: .bold, design: suffixDesign))
+            .foregroundStyle(color.opacity(0.95))
         let bassText = Text(p.bass.isEmpty ? "" : "/\(p.bass)")
-            .font(.system(size: size * (small ? 0.62 : 0.40), weight: .semibold, design: .rounded))
+            .font(.system(size: size * (small ? 0.66 : 0.42), weight: .semibold, design: .rounded))
             .foregroundStyle((bassColor ?? color).opacity(0.92))
         return Text("\(rootText)\(accText)\(suffixText)\(bassText)")
             .foregroundStyle(color)
@@ -130,14 +133,6 @@ struct GuitarShape: Equatable {
         guard idx.count >= 2, let lo = idx.first, let hi = idx.last, hi - lo >= 3 else { return nil }
         for s in lo...hi where frets[s] < m { return nil }
         return (m, lo, hi)
-    }
-
-    var pitchClasses: [Int] {
-        frets.indices.compactMap { frets[$0] >= 0 ? (GuitarShape.openStringMidi[$0] + frets[$0]) % 12 : nil }
-    }
-
-    var lowestPitchClass: Int? {
-        frets.indices.first(where: { frets[$0] >= 0 }).map { (GuitarShape.openStringMidi[$0] + frets[$0]) % 12 }
     }
 }
 
@@ -199,25 +194,6 @@ enum GuitarShapes {
 
     private static func key(_ sym: ChordSymbol) -> String {
         "\(sym.rootPC):\(kind(for: sym).rawValue):\(sym.bassPC)"
-    }
-
-    /// Chord tones (as pitch classes relative to the root) each kind may contain.
-    static func allowedIntervals(_ k: Kind) -> Set<Int> {
-        switch k {
-        case .major:   return [0, 4, 7]
-        case .minor:   return [0, 3, 7]
-        case .dom7:    return [0, 4, 7, 10]
-        case .maj7:    return [0, 4, 7, 11]
-        case .min7:    return [0, 3, 7, 10]
-        case .sus2:    return [0, 2, 7]
-        case .sus4:    return [0, 5, 7]
-        case .dim:     return [0, 3, 6, 9]
-        case .halfDim: return [0, 3, 6, 10]
-        case .aug:     return [0, 4, 8]
-        case .power:   return [0, 7]
-        case .dom9:    return [0, 2, 4, 7, 10]
-        case .min9:    return [0, 2, 3, 7, 10]
-        }
     }
 
     /// Movable shapes rooted on the 6th (E), 5th (A) or 4th (D) string at fret `f`.
@@ -307,7 +283,9 @@ struct ChordDiagramView: View {
     let shape: GuitarShape
     var ink: Color = .white
     var accent: Color = .orange
-    var emphasis: Double = 1.0
+    /// Capo fret (0 = none). The shape is already the one played behind the capo; the nut is simply
+    /// drawn as the capo itself, so "fret 1" of the diagram reads as the first fret above it.
+    var capo: Int = 0
 
     var body: some View {
         Canvas { ctx, size in
@@ -323,7 +301,7 @@ struct ChordDiagramView: View {
             let colW = gridW / 5.0
             let rowH = gridH / CGFloat(rows)
             let base = shape.baseFret
-            let lineInk = ink.opacity(0.42 * emphasis)
+            let lineInk = ink.opacity(0.42)
 
             // Frets
             for r in 0...rows {
@@ -332,7 +310,16 @@ struct ChordDiagramView: View {
                 p.move(to: CGPoint(x: left, y: y))
                 p.addLine(to: CGPoint(x: right, y: y))
                 let isNut = (r == 0 && base == 1)
-                ctx.stroke(p, with: .color(isNut ? ink.opacity(0.9 * emphasis) : lineInk),
+                if isNut, capo > 0 {
+                    // The capo: a rounded accent bar clamped across all six strings where the nut would be.
+                    let barH = max(4.5, w * 0.058)
+                    let bar = CGRect(x: left - colW * 0.34, y: y - barH * 0.62, width: gridW + colW * 0.68, height: barH)
+                    ctx.fill(Path(roundedRect: bar, cornerRadius: barH / 2), with: .color(accent.opacity(0.92)))
+                    ctx.stroke(Path(roundedRect: bar.insetBy(dx: 0.5, dy: 0.5), cornerRadius: barH / 2),
+                               with: .color(Color.white.opacity(0.30)), lineWidth: 0.8)
+                    continue
+                }
+                ctx.stroke(p, with: .color(isNut ? ink.opacity(0.9) : lineInk),
                            style: StrokeStyle(lineWidth: isNut ? max(2.5, w * 0.035) : 1, lineCap: .round))
             }
             // Strings
@@ -343,11 +330,23 @@ struct ChordDiagramView: View {
                 p.addLine(to: CGPoint(x: xPos, y: bottom))
                 ctx.stroke(p, with: .color(lineInk), lineWidth: 1)
             }
-            // Position marker ("5fr")
+            // Position marker: a small "fr" over the PHYSICAL fret of the first row — with a capo on 2,
+            // a shape three frets above it reads "fr 5", the fret the hand actually finds on the neck.
             if base > 1 {
+                // Right-aligned a clear gap left of the first string, so neither a barre dot nor a
+                // two-digit fret ever touches it.
+                let physical = base + capo
+                let edge = left - w * 0.080
+                let cy = top + rowH * 0.5
                 ctx.draw(
-                    Text("\(base)").font(.system(size: w * 0.115, weight: .bold, design: .rounded)).monospacedDigit().foregroundStyle(ink.opacity(0.8 * emphasis)),
-                    at: CGPoint(x: left - w * 0.095, y: top + rowH * 0.5)
+                    Text("fr").font(.system(size: w * 0.074, weight: .heavy, design: .rounded))
+                        .foregroundStyle((capo > 0 ? accent : ink).opacity(0.80)),
+                    at: CGPoint(x: edge, y: cy - w * 0.068), anchor: .trailing
+                )
+                ctx.draw(
+                    Text("\(physical)").font(.system(size: w * (physical >= 10 ? 0.078 : 0.118), weight: .bold, design: .rounded)).monospacedDigit()
+                        .foregroundStyle((capo > 0 ? accent : ink).opacity(0.94)),
+                    at: CGPoint(x: edge, y: cy + w * 0.034), anchor: .trailing
                 )
             }
 
@@ -359,7 +358,7 @@ struct ChordDiagramView: View {
                 let x0 = left + CGFloat(b.from) * colW
                 let x1 = left + CGFloat(b.to) * colW
                 let rect = CGRect(x: x0 - dotR, y: y - dotR * 0.82, width: (x1 - x0) + dotR * 2, height: dotR * 1.64)
-                ctx.fill(Path(roundedRect: rect, cornerRadius: dotR * 0.82), with: .color(ink.opacity(0.88 * emphasis)))
+                ctx.fill(Path(roundedRect: rect, cornerRadius: dotR * 0.82), with: .color(ink.opacity(0.88)))
             }
 
             // Fingers, open and muted strings
@@ -373,17 +372,17 @@ struct ChordDiagramView: View {
                     var p = Path()
                     p.move(to: CGPoint(x: c.x - d, y: c.y - d)); p.addLine(to: CGPoint(x: c.x + d, y: c.y + d))
                     p.move(to: CGPoint(x: c.x + d, y: c.y - d)); p.addLine(to: CGPoint(x: c.x - d, y: c.y + d))
-                    ctx.stroke(p, with: .color(ink.opacity(0.66 * emphasis)), style: StrokeStyle(lineWidth: 1.4, lineCap: .round))
+                    ctx.stroke(p, with: .color(ink.opacity(0.66)), style: StrokeStyle(lineWidth: 1.4, lineCap: .round))
                 } else if fret == 0 {
                     let rr = w * 0.036
                     let rect = CGRect(x: xPos - rr, y: top - h * 0.095 - rr, width: rr * 2, height: rr * 2)
-                    ctx.stroke(Path(ellipseIn: rect), with: .color(isRoot ? accent.opacity(emphasis) : ink.opacity(0.75 * emphasis)), lineWidth: 1.5)
+                    ctx.stroke(Path(ellipseIn: rect), with: .color(isRoot ? accent : ink.opacity(0.75)), lineWidth: 1.5)
                 } else {
                     let row = fret - base
                     guard row >= 0, row < rows else { continue }
                     let c = CGPoint(x: xPos, y: top + (CGFloat(row) + 0.5) * rowH)
                     let rect = CGRect(x: c.x - dotR, y: c.y - dotR, width: dotR * 2, height: dotR * 2)
-                    ctx.fill(Path(ellipseIn: rect), with: .color(isRoot ? accent.opacity(emphasis) : ink.opacity(0.92 * emphasis)))
+                    ctx.fill(Path(ellipseIn: rect), with: .color(isRoot ? accent : ink.opacity(0.92)))
                 }
             }
         }
@@ -397,12 +396,11 @@ struct ChordGripView: View {
     let label: String
     let theme: StageTheme
     var width: CGFloat = 96
-    var emphasis: Double = 1.0
 
     var body: some View {
         VStack(spacing: 4) {
             if let shape = GuitarShapes.shape(for: label) {
-                ChordDiagramView(shape: shape, ink: theme.ink, accent: theme.accent, emphasis: emphasis)
+                ChordDiagramView(shape: shape, ink: theme.ink, accent: theme.accent)
                     .frame(width: width)
                 if let bass = shape.bassNote {
                     Text("bass \(bass)")
