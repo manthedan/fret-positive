@@ -1,0 +1,602 @@
+{
+  "passed": 10,
+  "total": 10,
+  "results": [
+    {
+      "name": "Real Funk Comp+Lead+Space (120 BPM Cm)",
+      "pass": true,
+      "metrics": {
+        "bars": [
+          {
+            "bar": 1,
+            "role": "comping",
+            "onsets": 14,
+            "sim": 0.0,
+            "tier": 1,
+            "mode": "groove"
+          },
+          {
+            "bar": 2,
+            "role": "comping",
+            "onsets": 13,
+            "sim": 0.93,
+            "tier": 1,
+            "mode": "groove"
+          },
+          {
+            "bar": 3,
+            "role": "comping",
+            "onsets": 14,
+            "sim": 0.94,
+            "tier": 2,
+            "mode": "groove"
+          },
+          {
+            "bar": 4,
+            "role": "comping",
+            "onsets": 14,
+            "sim": 0.92,
+            "tier": 2,
+            "mode": "groove"
+          },
+          {
+            "bar": 5,
+            "role": "silent",
+            "onsets": 0,
+            "sim": 0.0,
+            "tier": 2,
+            "mode": "riff_quote"
+          },
+          {
+            "bar": 6,
+            "role": "comping",
+            "onsets": 14,
+            "sim": 0.0,
+            "tier": 2,
+            "mode": "groove"
+          },
+          {
+            "bar": 7,
+            "role": "lead",
+            "onsets": 15,
+            "sim": 0.72,
+            "tier": 3,
+            "mode": "slam_in"
+          },
+          {
+            "bar": 8,
+            "role": "lead",
+            "onsets": 13,
+            "sim": 0.92,
+            "tier": 3,
+            "mode": "groove"
+          },
+          {
+            "bar": 9,
+            "role": "silent",
+            "onsets": 0,
+            "sim": 0.0,
+            "tier": 3,
+            "mode": "lick_answer"
+          },
+          {
+            "bar": 10,
+            "role": "silent",
+            "onsets": 0,
+            "sim": 0.0,
+            "tier": 0,
+            "mode": "breakdown"
+          },
+          {
+            "bar": 11,
+            "role": "comping",
+            "onsets": 15,
+            "sim": 0.0,
+            "tier": 3,
+            "mode": "slam_in"
+          },
+          {
+            "bar": 12,
+            "role": "comping",
+            "onsets": 13,
+            "sim": 0.95,
+            "tier": 3,
+            "mode": "groove"
+          },
+          {
+            "bar": 13,
+            "role": "lead",
+            "onsets": 15,
+            "sim": 0.7,
+            "tier": 2,
+            "mode": "groove"
+          },
+          {
+            "bar": 14,
+            "role": "lead",
+            "onsets": 17,
+            "sim": 0.81,
+            "tier": 2,
+            "mode": "groove"
+          },
+          {
+            "bar": 15,
+            "role": "silent",
+            "onsets": 0,
+            "sim": 0.0,
+            "tier": 3,
+            "mode": "lick_answer"
+          },
+          {
+            "bar": 16,
+            "role": "lead",
+            "onsets": 3,
+            "sim": 0.0,
+            "tier": 3,
+            "mode": "ending"
+          }
+        ],
+        "total_onsets": 160,
+        "median_offset_ms": 11.3,
+        "comping_bars": 7,
+        "lead_bars": 5,
+        "space_bars": 4,
+        "answers": 3,
+        "breakdowns": 1,
+        "ending": true,
+        "mean_hop_ms": 0.014,
+        "p99_hop_ms": 0.035
+      }
+    },
+    {
+      "name": "Real Dry Acoustic Chords (100 BPM Bm)",
+      "pass": true,
+      "metrics": {
+        "bars": [
+          {
+            "bar": 1,
+            "role": "comping",
+            "onsets": 7,
+            "sim": 0.0,
+            "tier": 1,
+            "mode": "groove"
+          },
+          {
+            "bar": 2,
+            "role": "comping",
+            "onsets": 10,
+            "sim": 0.83,
+            "tier": 1,
+            "mode": "groove"
+          },
+          {
+            "bar": 3,
+            "role": "comping",
+            "onsets": 9,
+            "sim": 0.88,
+            "tier": 3,
+            "mode": "groove"
+          },
+          {
+            "bar": 4,
+            "role": "comping",
+            "onsets": 10,
+            "sim": 0.88,
+            "tier": 3,
+            "mode": "groove"
+          }
+        ],
+        "total_onsets": 36,
+        "median_offset_ms": 14.7,
+        "comping_bars": 4,
+        "lead_bars": 0,
+        "space_bars": 0,
+        "answers": 0,
+        "breakdowns": 0,
+        "ending": false,
+        "mean_hop_ms": 0.02,
+        "p99_hop_ms": 0.04
+      }
+    },
+    {
+      "name": "Real Dry Acoustic Contrails (110 BPM Bm)",
+      "pass": true,
+      "metrics": {
+        "bars": [
+          {
+            "bar": 1,
+            "role": "comping",
+            "onsets": 3,
+            "sim": 0.0,
+            "tier": 1,
+            "mode": "groove"
+          },
+          {
+            "bar": 2,
+            "role": "comping",
+            "onsets": 6,
+            "sim": 0.9,
+            "tier": 1,
+            "mode": "groove"
+          },
+          {
+            "bar": 3,
+            "role": "comping",
+            "onsets": 8,
+            "sim": 0.9,
+            "tier": 3,
+            "mode": "groove"
+          },
+          {
+            "bar": 4,
+            "role": "comping",
+            "onsets": 6,
+            "sim": 0.95,
+            "tier": 3,
+            "mode": "groove"
+          }
+        ],
+        "total_onsets": 23,
+        "median_offset_ms": 12.8,
+        "comping_bars": 4,
+        "lead_bars": 0,
+        "space_bars": 0,
+        "answers": 0,
+        "breakdowns": 0,
+        "ending": false,
+        "mean_hop_ms": 0.018,
+        "p99_hop_ms": 0.031
+      }
+    },
+    {
+      "name": "Real Blues Rhythm (80 BPM E Shuffle)",
+      "pass": true,
+      "metrics": {
+        "bars": [
+          {
+            "bar": 1,
+            "role": "comping",
+            "onsets": 17,
+            "sim": 0.0,
+            "tier": 1,
+            "mode": "groove"
+          },
+          {
+            "bar": 2,
+            "role": "comping",
+            "onsets": 19,
+            "sim": 0.89,
+            "tier": 1,
+            "mode": "groove"
+          },
+          {
+            "bar": 3,
+            "role": "comping",
+            "onsets": 16,
+            "sim": 0.93,
+            "tier": 3,
+            "mode": "groove"
+          },
+          {
+            "bar": 4,
+            "role": "comping",
+            "onsets": 14,
+            "sim": 0.69,
+            "tier": 3,
+            "mode": "groove"
+          }
+        ],
+        "total_onsets": 66,
+        "median_offset_ms": 10.3,
+        "comping_bars": 4,
+        "lead_bars": 0,
+        "space_bars": 0,
+        "answers": 0,
+        "breakdowns": 0,
+        "ending": false,
+        "mean_hop_ms": 0.018,
+        "p99_hop_ms": 0.028
+      }
+    },
+    {
+      "name": "Real Blues Lead Solo (80 BPM E Shuffle)",
+      "pass": true,
+      "metrics": {
+        "bars": [
+          {
+            "bar": 1,
+            "role": "lead",
+            "onsets": 18,
+            "sim": 0.0,
+            "tier": 1,
+            "mode": "groove"
+          },
+          {
+            "bar": 2,
+            "role": "lead",
+            "onsets": 17,
+            "sim": 0.97,
+            "tier": 1,
+            "mode": "groove"
+          },
+          {
+            "bar": 3,
+            "role": "lead",
+            "onsets": 17,
+            "sim": 0.98,
+            "tier": 3,
+            "mode": "groove"
+          },
+          {
+            "bar": 4,
+            "role": "comping",
+            "onsets": 15,
+            "sim": 0.9,
+            "tier": 3,
+            "mode": "groove"
+          }
+        ],
+        "total_onsets": 67,
+        "median_offset_ms": -26.0,
+        "comping_bars": 1,
+        "lead_bars": 3,
+        "space_bars": 0,
+        "answers": 0,
+        "breakdowns": 0,
+        "ending": false,
+        "mean_hop_ms": 0.023,
+        "p99_hop_ms": 0.072
+      }
+    },
+    {
+      "name": "Neg Control: Room Noise (-50 dBFS)",
+      "pass": true,
+      "metrics": {
+        "bars": [
+          {
+            "bar": 1,
+            "role": "silent",
+            "onsets": 0,
+            "sim": 0.0,
+            "tier": 1,
+            "mode": "groove"
+          },
+          {
+            "bar": 2,
+            "role": "silent",
+            "onsets": 0,
+            "sim": 0.0,
+            "tier": 0,
+            "mode": "breakdown"
+          },
+          {
+            "bar": 3,
+            "role": "silent",
+            "onsets": 0,
+            "sim": 0.0,
+            "tier": 0,
+            "mode": "breakdown"
+          },
+          {
+            "bar": 4,
+            "role": "silent",
+            "onsets": 0,
+            "sim": 0.0,
+            "tier": 0,
+            "mode": "breakdown"
+          }
+        ],
+        "total_onsets": 0,
+        "median_offset_ms": null,
+        "comping_bars": 0,
+        "lead_bars": 0,
+        "space_bars": 4,
+        "answers": 0,
+        "breakdowns": 3,
+        "ending": false,
+        "mean_hop_ms": 0.01,
+        "p99_hop_ms": 0.027
+      }
+    },
+    {
+      "name": "Neg Control: Sub-70Hz Hum (HPF Check)",
+      "pass": true,
+      "metrics": {
+        "bars": [
+          {
+            "bar": 1,
+            "role": "comping",
+            "onsets": 0,
+            "sim": 0.0,
+            "tier": 1,
+            "mode": "groove"
+          },
+          {
+            "bar": 2,
+            "role": "comping",
+            "onsets": 0,
+            "sim": 0.0,
+            "tier": 1,
+            "mode": "groove"
+          },
+          {
+            "bar": 3,
+            "role": "comping",
+            "onsets": 0,
+            "sim": 0.0,
+            "tier": 1,
+            "mode": "groove"
+          },
+          {
+            "bar": 4,
+            "role": "comping",
+            "onsets": 0,
+            "sim": 0.0,
+            "tier": 1,
+            "mode": "ending"
+          }
+        ],
+        "total_onsets": 0,
+        "median_offset_ms": null,
+        "comping_bars": 4,
+        "lead_bars": 0,
+        "space_bars": 0,
+        "answers": 0,
+        "breakdowns": 0,
+        "ending": true,
+        "mean_hop_ms": 0.019,
+        "p99_hop_ms": 0.08
+      }
+    },
+    {
+      "name": "Adversarial: E2+E3 Octave Dyad (Not Lead)",
+      "pass": true,
+      "metrics": {
+        "bars": [
+          {
+            "bar": 1,
+            "role": "comping",
+            "onsets": 7,
+            "sim": 0.0,
+            "tier": 1,
+            "mode": "groove"
+          },
+          {
+            "bar": 2,
+            "role": "comping",
+            "onsets": 8,
+            "sim": 0.89,
+            "tier": 1,
+            "mode": "groove"
+          },
+          {
+            "bar": 3,
+            "role": "comping",
+            "onsets": 8,
+            "sim": 0.89,
+            "tier": 3,
+            "mode": "groove"
+          },
+          {
+            "bar": 4,
+            "role": "comping",
+            "onsets": 8,
+            "sim": 0.89,
+            "tier": 3,
+            "mode": "groove"
+          }
+        ],
+        "total_onsets": 31,
+        "median_offset_ms": -36.0,
+        "comping_bars": 4,
+        "lead_bars": 0,
+        "space_bars": 0,
+        "answers": 0,
+        "breakdowns": 0,
+        "ending": false,
+        "mean_hop_ms": 0.019,
+        "p99_hop_ms": 0.039
+      }
+    },
+    {
+      "name": "GT Plucks (120 BPM, 16 Exact Hits)",
+      "pass": true,
+      "metrics": {
+        "bars": [
+          {
+            "bar": 1,
+            "role": "lead",
+            "onsets": 3,
+            "sim": 0.0,
+            "tier": 1,
+            "mode": "groove"
+          },
+          {
+            "bar": 2,
+            "role": "lead",
+            "onsets": 4,
+            "sim": 0.75,
+            "tier": 1,
+            "mode": "groove"
+          },
+          {
+            "bar": 3,
+            "role": "lead",
+            "onsets": 4,
+            "sim": 0.91,
+            "tier": 3,
+            "mode": "groove"
+          },
+          {
+            "bar": 4,
+            "role": "lead",
+            "onsets": 4,
+            "sim": 0.91,
+            "tier": 3,
+            "mode": "ending"
+          }
+        ],
+        "total_onsets": 15,
+        "median_offset_ms": 5.3,
+        "comping_bars": 0,
+        "lead_bars": 4,
+        "space_bars": 0,
+        "answers": 0,
+        "breakdowns": 0,
+        "ending": true,
+        "mean_hop_ms": 0.015,
+        "p99_hop_ms": 0.034
+      }
+    },
+    {
+      "name": "GT Blues Shuffle (80 BPM, 32 Triplet Hits)",
+      "pass": true,
+      "metrics": {
+        "bars": [
+          {
+            "bar": 1,
+            "role": "lead",
+            "onsets": 7,
+            "sim": 0.0,
+            "tier": 1,
+            "mode": "groove"
+          },
+          {
+            "bar": 2,
+            "role": "lead",
+            "onsets": 8,
+            "sim": 0.73,
+            "tier": 1,
+            "mode": "groove"
+          },
+          {
+            "bar": 3,
+            "role": "lead",
+            "onsets": 8,
+            "sim": 0.83,
+            "tier": 3,
+            "mode": "groove"
+          },
+          {
+            "bar": 4,
+            "role": "lead",
+            "onsets": 8,
+            "sim": 0.75,
+            "tier": 3,
+            "mode": "groove"
+          }
+        ],
+        "total_onsets": 31,
+        "median_offset_ms": 8.0,
+        "comping_bars": 0,
+        "lead_bars": 4,
+        "space_bars": 0,
+        "answers": 0,
+        "breakdowns": 0,
+        "ending": false,
+        "mean_hop_ms": 0.013,
+        "p99_hop_ms": 0.027
+      }
+    }
+  ]
+}

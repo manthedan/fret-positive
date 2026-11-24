@@ -1,0 +1,1111 @@
+import Foundation
+
+// MARK: - MIDI Constants & Musical Scales
+
+enum GMDrum {
+    static let kick: UInt8 = 36
+    static let rim: UInt8 = 37
+    static let snare: UInt8 = 38
+    static let lowTom: UInt8 = 43
+    static let closedHat: UInt8 = 42
+    static let pedalHat: UInt8 = 44
+    static let openHat: UInt8 = 46
+    static let midTom: UInt8 = 47
+    static let crash: UInt8 = 49
+    static let hiTom: UInt8 = 50
+    static let ride: UInt8 = 51
+}
+
+enum JamStyle: String, Codable {
+    case funk      // i7 -> IV7 Dorian funk vamp
+    case blues     // 12-bar dominant blues shuffle (I7-IV7-V7)
+    case neosoul   // Laid-back i9 -> IV9 groove
+    case orchestra // Full symphonic orchestra: I -> v -> bVII -> IV (Sufjan Stevens 'Chicago' D-Am-C-G!)
+}
+
+struct ScheduledMIDIEvent: Codable {
+    let track: String     // "drums" | "bass" | "keys"
+    let barIdx: Int       // Logical bar owner (for clean slot replacement regardless of micro-timing nudge!)
+    let logicalSlot: Int  // Logical 16-slot index 0..15 (or 99 for ending)
+    let timeSec: Double
+    let note: UInt8
+    let vel: UInt8
+    let durSec: Double
+}
+
+struct BandDecision: Codable {
+    let barIdx: Int
+    var tier: Int
+    var mode: String
+    var reason: String
+    let phaseNudgeMs: Double
+    var quotedSlots: [Int]
+    var quotedLick: [Int]
+}
+
+func parseKeyName(_ key: String) -> (rootMidi: Int, keyName: String, recognized: Bool) {
+    let norm = key.trimmingCharacters(in: .whitespacesAndNewlines)
+    let map: [String: Int] = [
+        "C": 36, "Cm": 36, "C#": 37, "C#m": 37, "Db": 37, "Dbm": 37,
+        "D": 38, "Dm": 38, "D#": 39, "Eb": 39, "Ebm": 39,
+        "E": 40, "Em": 40, "F": 41, "Fm": 41, "F#": 42, "F#m": 42, "Gb": 42,
+        "G": 43, "Gm": 43, "G#": 44, "Ab": 44, "Abm": 44,
+        "A": 45, "Am": 45, "A#": 46, "Bb": 46, "Bbm": 46, "B": 47, "Bm": 47,
+    ]
+    if let root = map[norm] { return (root, norm, true) }
+    return (45, "Am", false)
+}
+
+func scalePitchClasses(rootMidi: Int, style: JamStyle, chordDegreeSemitones: Int = 0) -> [Int] {
+    let r = (rootMidi + chordDegreeSemitones) % 12
+    switch style {
+    case .blues:
+        return [0, 2, 3, 4, 5, 7, 9, 10].map { (r + $0) % 12 }
+    case .orchestra:
+        // Mixolydian (1, 2, 3, 4, 5, 6, b7) -> exact scale of D - Am - C - G (Sufjan's Chicago!)
+        let tonic = rootMidi % 12
+        return [0, 2, 4, 5, 7, 9, 10].map { (tonic + $0) % 12 }
+    case .funk, .neosoul:
+        let tonic = rootMidi % 12
+        return [0, 2, 3, 5, 7, 9, 10].map { (tonic + $0) % 12 }
+    }
+}
+
+func quantizeToChordAwareScale(_ note: Int, scalePCs: [Int], chordPCs: [Int], preferChordTone: Bool) -> Int {
+    let pool = preferChordTone ? chordPCs : scalePCs
+    var best = note
+    var bestDist = 99
+    for d in -3...3 {
+        let cand = note + d
+        if pool.contains((cand % 12 + 12) % 12) && abs(d) < bestDist {
+            best = cand
+            bestDist = abs(d)
+        }
+    }
+    if bestDist < 99 { return best }
+    for d in -2...2 {
+        let cand = note + d
+        if scalePCs.contains((cand % 12 + 12) % 12) && abs(d) < bestDist {
+            best = cand
+            bestDist = abs(d)
+        }
+    }
+    return best
+}
+
+// MARK: - Live Reactive Band Brain (Explicit ArrangementFSM + BarPhaseFSM)
+
+final class LiveBandBrain {
+    let grid: GrooveGrid
+    var bpm: Double { grid.bpm }
+    var style: JamStyle { grid.style }
+    let rootMidi: Int
+    let keyName: String
+    let keysRoot: Int
+    let chordChart: ChordChart?
+    var keysMuted: Bool = false
+    var hornsMuted: Bool = false
+    var windsMuted: Bool = false
+
+    var beatSec: Double { grid.beatSec }
+    var barSec: Double { grid.barSec }
+    var slot16Sec: Double { grid.slot16Sec }
+
+    // Explicit FSM 3: Arrangement State
+    private(set) var mode: BandMode = .opening
+    private(set) var prevTier: Int = 1
+    private var consecutiveHighBars: Int = 0
+    private(set) var phaseNudgeMs: Double = 0.0
+
+    // Explicit FSM 4: Per-Bar Scheduling Phase
+    private(set) var barPhase: BarSchedulePhase = .unscheduled
+    private(set) var highestScheduledBar: Int = -1
+    private var lastFrameBarIdx: Int = -1
+    private var barStartedSilentFrames: Int = 0
+    private var barActiveFrames: Int = 0
+    private var barEarlyOnsets: Int = 0
+
+    // Cue targeting with explicit bar ownership & evidence tracking (fixes Codex stale breakdown/slam_in!)
+    private var pendingNodTargetBar: Int? = nil
+    private var pendingBreakdownTargetBar: Int? = nil
+    private var activeManualBreakdownBar: Int? = nil
+    private var breakdownEnteredAtBar: Int? = nil
+    private var latestCompletedSummary: BarSummary? = nil
+
+    // Player memory
+    private(set) var rememberedRiff: [Double]? = nil
+    private(set) var riffConfirmed: Bool = false
+    private var riffBarsAgo: Int = 99
+    private(set) var lastLeadLick: [LickNote] = []
+    private var lickBarsAgo: Int = 99
+
+    // Ending state
+    var endingCompleted: Bool {
+        if case .ending = mode { return true }
+        return false
+    }
+    var endingStopTimeSec: Double? {
+        if case .ending(_, let stopSec) = mode { return stopSec }
+        return nil
+    }
+
+    // Full AX/DX observability history
+    private(set) var decisions: [BandDecision] = []
+    private(set) var allScheduledEvents: [ScheduledMIDIEvent] = []
+    private(set) var transitions: [StateTransitionRecord] = []
+
+    /// Callbacks wired by AudioEngine
+    var onEmitEvents: (([ScheduledMIDIEvent]) -> Void)?
+    /// Logical bar+slot replacement (removes all scheduled noteOns for `barIdx` with `logicalSlot >= fromSlot`
+    /// REGARDLESS of ±10ms micro-timing nudge!)
+    var onCancelBarSlice: ((Int, Int) -> Void)?
+    var onCancelEventsAfterTime: ((Double) -> Void)?
+
+    init(bpm: Double, style: JamStyle, rootMidi: Int, keyName: String, chordChart: ChordChart? = nil) {
+        self.grid = GrooveGrid(style: style, bpm: bpm)
+        self.chordChart = chordChart
+        if let firstChord = chordChart?.bar(at: 0).first {
+            self.rootMidi = firstChord.bassRootMidi
+            self.keyName = firstChord.displayName
+        } else {
+            self.rootMidi = rootMidi
+            self.keyName = keyName
+        }
+        var kr = 60 + (self.rootMidi % 12)
+        if kr > 66 { kr -= 12 }
+        self.keysRoot = kr
+    }
+
+    func activeChordLabel(barIdx: Int, beatInBar: Double = 0.0) -> String {
+        if let chart = chordChart {
+            let slot = beatInBar >= 2.0 ? 8 : 0
+            return chart.chord(at: barIdx, slot: slot).displayName
+        }
+        let (_, deg, _, _, isMaj) = chordContextForBar(barIdx)
+        let pc = ((rootMidi + deg) % 12 + 12) % 12
+        let rootName = ChordSymbol.noteNames[pc]
+        switch style {
+        case .orchestra: return isMaj ? rootName : "\(rootName)m"
+        case .blues:     return "\(rootName)7"
+        case .neosoul:   return isMaj ? "\(rootName)9" : "\(rootName)m9"
+        case .funk:      return isMaj ? "\(rootName)7" : "\(rootName)m7"
+        }
+    }
+
+    func nextBarChordLabel(barIdx: Int) -> String {
+        return activeChordLabel(barIdx: barIdx + 1, beatInBar: 0.0)
+    }
+
+    private func recordTransition(machine: String, from: String, to: String, event: String, atSec: Double, barIdx: Int?, detail: String = "") {
+        transitions.append(StateTransitionRecord(
+            machine: machine, from: from, to: to, event: event, atSec: atSec, barIdx: barIdx, detail: detail
+        ))
+    }
+
+    private func setMode(_ newMode: BandMode, event: String, atSec: Double, barIdx: Int, detail: String = "") {
+        let old = mode
+        mode = newMode
+        recordTransition(machine: "ArrangementFSM", from: "\(old.modeName)(T\(old.tier))", to: "\(newMode.modeName)(T\(newMode.tier))", event: event, atSec: atSec, barIdx: barIdx, detail: detail)
+    }
+
+    // MARK: - Explicit Cue Commands (Exact Target Bar Reporting!)
+
+    func requestNodAnswer(nowJamSec: Double) -> String {
+        let curBar = max(0, Int(floor(nowJamSec / barSec)))
+        let beat = (nowJamSec - Double(curBar) * barSec) / beatSec
+        let canAnswerThisBar = (curBar > 0 && beat < 0.55 && barPhase == .baselineScheduled(barIdx: curBar))
+        let targetBar = canAnswerThisBar ? curBar : max(curBar + 1, highestScheduledBar)
+        pendingNodTargetBar = targetBar
+        recordTransition(machine: "ArrangementFSM", from: mode.modeName, to: mode.modeName, event: "cue_nod", atSec: nowJamSec, barIdx: targetBar, detail: "target Bar \(targetBar + 1)")
+        return "Nod locked -> band will answer on Bar \(targetBar + 1)"
+    }
+
+    func requestBreakdown(nowJamSec: Double) -> String {
+        // Target the exact next bar that has NOT yet had its baseline scheduled!
+        let targetBar = max(1, highestScheduledBar + 1)
+        pendingBreakdownTargetBar = targetBar
+        recordTransition(machine: "ArrangementFSM", from: mode.modeName, to: mode.modeName, event: "cue_breakdown", atSec: nowJamSec, barIdx: targetBar, detail: "target Bar \(targetBar + 1)")
+        return "Breakdown locked -> Bar \(targetBar + 1) will thin to hi-hat"
+    }
+
+    func requestEnding(nowJamSec: Double) -> String {
+        guard !endingCompleted else { return "Ending already scheduled" }
+        triggerSharedEndingAtNextSafeGrid(nowJamSec: nowJamSec, reason: "Manual 'E' cue -> shared \(keyName)9 band ending!")
+        return "Shared \(keyName)9 ending locked on next beat!"
+    }
+
+    func resetRiffMemory() {
+        rememberedRiff = nil
+        riffConfirmed = false
+        riffBarsAgo = 99
+        lastLeadLick.removeAll()
+        lickBarsAgo = 99
+    }
+
+    // MARK: - Event Emission & Logical Slot Replacement
+
+    private func emit(_ batch: [ScheduledMIDIEvent]) {
+        guard !batch.isEmpty else { return }
+        allScheduledEvents.append(contentsOf: batch)
+        onEmitEvents?(batch)
+    }
+
+    /// Replace beats 2..4 (`logicalSlot >= fromSlot`) of `barIdx` cleanly regardless of ±10ms micro-timing nudge!
+    private func replaceBarSlice(barIdx: Int, fromSlot: Int, with batch: [ScheduledMIDIEvent]) {
+        allScheduledEvents.removeAll { $0.barIdx == barIdx && $0.logicalSlot >= fromSlot }
+        onCancelBarSlice?(barIdx, fromSlot)
+        emit(batch)
+    }
+
+    private func makeEvent(
+        _ track: String,
+        barIdx: Int,
+        slot: Int,
+        timeSec: Double,
+        note: UInt8,
+        vel: Int,
+        durSec: Double,
+        nudgeMs: Double = 0.0
+    ) -> ScheduledMIDIEvent {
+        let t = max(0.0, timeSec + nudgeMs / 1000.0)
+        let v = UInt8(min(127, max(15, vel)))
+        return ScheduledMIDIEvent(track: track, barIdx: barIdx, logicalSlot: slot, timeSec: t, note: note, vel: v, durSec: max(0.04, durSec))
+    }
+
+    // MARK: - Unified Lookahead Baseline Scheduler (Used Identically by Live AND Replay!)
+
+    func scheduleOpeningBar() {
+        highestScheduledBar = 0
+        setMode(.opening, event: "start_jam", atSec: 0.0, barIdx: 0)
+        barPhase = .baselineScheduled(barIdx: 0)
+        emitFullBarBaseline(barIdx: 0, mode: .opening, reason: "Opening pocket (Band owns clock)")
+    }
+
+    /// Ensures bars up to `nowJamSec + lookaheadSec` have baseline grooves scheduled ahead of time.
+    /// `maxBars` prevents replay from opening a phantom extra bar at exact EOF!
+    func ensureBarScheduledAhead(forNowJamSec nowJamSec: Double, lookaheadSec: Double = 0.16, maxBars: Int? = nil) {
+        guard !endingCompleted else { return }
+        var targetBar = Int(floor((nowJamSec + lookaheadSec) / barSec))
+        if let limit = maxBars {
+            targetBar = min(targetBar, limit - 1)
+        }
+        while highestScheduledBar < targetBar {
+            let nextBar = highestScheduledBar + 1
+            scheduleNextBarFromLatestState(nextBarIdx: nextBar, atSec: nowJamSec)
+        }
+    }
+
+    func onBarComplete(_ summary: BarSummary) {
+        guard !endingCompleted else { return }
+        latestCompletedSummary = summary
+
+        if summary.onsetCount >= 3 && summary.dominantRole != "silent" {
+            let target = min(10.0, max(-10.0, summary.meanOffsetMs * 0.25))
+            phaseNudgeMs = 0.5 * phaseNudgeMs + 0.5 * target
+        } else {
+            phaseNudgeMs *= 0.6
+        }
+
+        riffBarsAgo += 1
+        lickBarsAgo += 1
+        let strongSlots = summary.accents.enumerated().filter { $0.element >= 0.30 }.map { $0.offset }
+        if summary.dominantRole != "silent" && strongSlots.count >= 3 && strongSlots.count <= 13 {
+            if summary.riffSimilarityPrev >= 0.62 {
+                rememberedRiff = summary.accents
+                riffConfirmed = true
+                riffBarsAgo = 0
+            } else if rememberedRiff == nil || riffBarsAgo >= 3 {
+                rememberedRiff = summary.accents
+                riffConfirmed = false
+                riffBarsAgo = 0
+            }
+        }
+        if summary.dominantRole == "lead" && summary.lickNotes.count >= 2 {
+            lastLeadLick = summary.lickNotes
+            lickBarsAgo = 0
+        }
+    }
+
+    private func scheduleNextBarFromLatestState(nextBarIdx: Int, atSec: Double) {
+        highestScheduledBar = nextBarIdx
+        prevTier = mode.tier
+
+        let nextMode: BandMode
+        let reason: String
+
+        if let bTarget = pendingBreakdownTargetBar, nextBarIdx >= bTarget {
+            pendingBreakdownTargetBar = nil
+            activeManualBreakdownBar = nextBarIdx
+            breakdownEnteredAtBar = nextBarIdx
+            consecutiveHighBars = 0
+            nextMode = .breakdown(manual: true, targetBar: nextBarIdx)
+            reason = "Manual breakdown cue -> Bar \(nextBarIdx + 1) hi-hat only"
+        } else if let summary = latestCompletedSummary {
+            // Check whether we are currently in a breakdown and whether summary is FRESH post-breakdown evidence!
+            let isCurrentlyBreakdown: Bool
+            if case .breakdown = mode { isCurrentlyBreakdown = true } else { isCurrentlyBreakdown = false }
+            let hasFreshPostBreakdownEvidence = breakdownEnteredAtBar.map { summary.barIdx >= $0 } ?? true
+
+            if isCurrentlyBreakdown && !hasFreshPostBreakdownEvidence {
+                // Stay cleanly in breakdown rather than inventing a bogus slam_in from pre-breakdown audio!
+                nextMode = .breakdown(manual: false, targetBar: nextBarIdx)
+                reason = "Holding breakdown awaiting post-breakdown evidence"
+            } else if case .slamIn(let slamTier) = mode, summary.barIdx < nextBarIdx - 1 {
+                // Bar (nextBarIdx - 1) already slammed back in mid-bar; don't relapse to breakdown from older silent summary!
+                nextMode = .groove(tier: slamTier)
+                reason = "Carrying post-slam momentum into Tier \(slamTier) groove"
+            } else if summary.dominantRole == "silent" {
+                breakdownEnteredAtBar = breakdownEnteredAtBar ?? nextBarIdx
+                consecutiveHighBars = 0
+                nextMode = .breakdown(manual: false, targetBar: nextBarIdx)
+                reason = style == .orchestra ? "Guitar dropped out -> subito piano orchestral string whisper" : "Guitar dropped out -> hi-hat breakdown"
+            } else if isCurrentlyBreakdown {
+                breakdownEnteredAtBar = nil
+                let slamTier = summary.meanEnergy > 0.085 ? 3 : 2
+                nextMode = .slamIn(tier: slamTier)
+                reason = "Guitar re-entered after breakdown -> Beat-1 slam back in!"
+            } else if summary.dominantRole == "lead" || summary.meanEnergy > 0.095 {
+                consecutiveHighBars += 1
+                if consecutiveHighBars >= 4 {
+                    consecutiveHighBars = 0
+                    nextMode = .groove(tier: 2)
+                    reason = "Anti-ratchet arc: pulling back to Tier 2 for breathing room"
+                } else {
+                    nextMode = .groove(tier: 3)
+                    reason = "Lead solo / high energy -> Tier 3 driving support"
+                }
+            } else if summary.meanEnergy > 0.045 || summary.onsetCount >= 5 {
+                consecutiveHighBars = 0
+                nextMode = .groove(tier: 2)
+                reason = "Active comping -> Tier 2 full pocket"
+            } else {
+                consecutiveHighBars = 0
+                nextMode = .groove(tier: 1)
+                reason = "Gentle comping -> Tier 1 sparse pocket"
+            }
+        } else {
+            nextMode = .groove(tier: 1)
+            reason = "Steady opening pocket"
+        }
+
+        setMode(nextMode, event: "schedule_bar_baseline", atSec: atSec, barIdx: nextBarIdx, detail: reason)
+        barPhase = .baselineScheduled(barIdx: nextBarIdx)
+        emitFullBarBaseline(barIdx: nextBarIdx, mode: nextMode, reason: reason)
+    }
+
+    // MARK: - Intra-Bar Reactive Overlay (Explicit BarPhaseFSM + Logical Slot Replacement)
+
+    func onFrame(_ ef: EarFrame, nowJamSec: Double, isFinalBarHint: Bool = false) {
+        guard !endingCompleted else { return }
+        let barIdx = ef.barIdx
+
+        // Reset per-bar accumulators strictly ONCE when entering a new bar ID!
+        if barIdx != lastFrameBarIdx {
+            lastFrameBarIdx = barIdx
+            barStartedSilentFrames = 0
+            barActiveFrames = 0
+            barEarlyOnsets = 0
+        }
+
+        if ef.isSilent { barStartedSilentFrames += 1 } else { barActiveFrames += 1 }
+        if ef.onset && ef.beatInBar < 0.75 { barEarlyOnsets += 1 }
+
+        // A) Final bar natural held-chord ending
+        if isFinalBarHint && ef.beatInBar >= 1.35 && ef.beatInBar <= 2.25 && ef.isHeldSustain {
+            let endReason = style == .orchestra
+                ? "Held final chord sustain -> shared \(keyName)add9 full-orchestra finale!"
+                : "Held final chord sustain -> shared \(keyName)9 band ending!"
+            triggerSharedEndingAtNextSafeGrid(nowJamSec: nowJamSec, reason: endReason)
+            return
+        }
+
+        guard barIdx > 0 else { return }
+        guard barPhase == .baselineScheduled(barIdx: barIdx) else { return }
+        guard let decIdx = decisions.lastIndex(where: { $0.barIdx == barIdx }) else { return }
+
+        let beat2Time = grid.slotTime(barIdx: barIdx, slot: 4)
+        // Strict headroom guard (>= 65ms) > MIDI leadWindow (45ms) + maxNudge (12ms) -> ZERO ghost hits!
+        let hasBeat2Headroom = (beat2Time - nowJamSec) >= 0.065
+        let isStickyManualBreakdown = (activeManualBreakdownBar == barIdx)
+
+        // B) Early Re-entry Slam from non-manual Breakdown
+        if !isStickyManualBreakdown, case .breakdown = mode,
+           ef.onset, ef.beatInBar < 0.45, hasBeat2Headroom {
+            breakdownEnteredAtBar = nil
+            let slamMode = BandMode.slamIn(tier: 3)
+            setMode(slamMode, event: "early_pickup_slam", atSec: nowJamSec, barIdx: barIdx)
+            barPhase = .overlayCommitted(barIdx: barIdx, kind: "slam_in")
+
+            var batch: [ScheduledMIDIEvent] = []
+            batch.append(makeEvent("drums", barIdx: barIdx, slot: 4, timeSec: beat2Time, note: GMDrum.crash, vel: 110, durSec: 0.9))
+            batch.append(contentsOf: grooveSliceEvents(barIdx: barIdx, tier: 3, startSlot: 4, endSlot: 16, boostBeat1: false))
+            replaceBarSlice(barIdx: barIdx, fromSlot: 4, with: batch)
+
+            decisions[decIdx].mode = slamMode.modeName
+            decisions[decIdx].tier = slamMode.tier
+            decisions[decIdx].reason = String(format: "Pickup at beat %.2f -> slammed back in!", ef.beatInBar)
+            return
+        }
+
+        // C) One-shot Mid-Bar Space / Nod Overlay (crosses beat >= 0.65 once; logical slot >= 4 replacement!)
+        if ef.beatInBar >= 0.65 {
+            guard hasBeat2Headroom && !isStickyManualBreakdown else {
+                barPhase = .overlayCommitted(barIdx: barIdx, kind: "keep_baseline")
+                return
+            }
+
+            let playerLeftSpace = (barStartedSilentFrames >= 12 && barEarlyOnsets == 0)
+            let forcedNod = (pendingNodTargetBar != nil && barIdx >= pendingNodTargetBar!)
+            if forcedNod { pendingNodTargetBar = nil }
+
+            if (playerLeftSpace || forcedNod) && lickBarsAgo <= 1 && lastLeadLick.count >= 2 {
+                let (slots, notes, batch) = lickAndRiffAnswerEvents(barIdx: barIdx)
+                replaceBarSlice(barIdx: barIdx, fromSlot: 4, with: batch)
+                lickBarsAgo = 99
+                riffBarsAgo = 99
+                setMode(.lickAnswer, event: forcedNod ? "nod_lick_answer" : "space_lick_answer", atSec: nowJamSec, barIdx: barIdx)
+                barPhase = .overlayCommitted(barIdx: barIdx, kind: "lick_answer")
+                decisions[decIdx].mode = BandMode.lickAnswer.modeName
+                decisions[decIdx].tier = BandMode.lickAnswer.tier
+                decisions[decIdx].quotedSlots = slots
+                decisions[decIdx].quotedLick = notes
+                decisions[decIdx].reason = style == .orchestra
+                    ? "Solo Flute + French Horn answered \(notes.count) notes!"
+                    : "Rhodes quoted \(notes.count) notes + drummer answered!"
+            } else if (playerLeftSpace || forcedNod) && ((rememberedRiff != nil && riffBarsAgo <= 1) || forcedNod) {
+                let fallback = (0..<16).map { [4, 7, 10, 12, 14].contains($0) ? 0.7 : 0.0 }
+                let (slots, batch) = drummerRiffQuoteEvents(barIdx: barIdx, riffAccents: rememberedRiff ?? fallback)
+                replaceBarSlice(barIdx: barIdx, fromSlot: 4, with: batch)
+                riffBarsAgo = 99
+                setMode(.riffQuote, event: forcedNod ? "nod_riff_quote" : "space_riff_quote", atSec: nowJamSec, barIdx: barIdx)
+                barPhase = .overlayCommitted(barIdx: barIdx, kind: "riff_quote")
+                decisions[decIdx].mode = BandMode.riffQuote.modeName
+                decisions[decIdx].tier = BandMode.riffQuote.tier
+                decisions[decIdx].quotedSlots = slots
+                decisions[decIdx].reason = "Drummer quoted riff accents on slots \(slots) (toms)!"
+            } else if playerLeftSpace {
+                let batch = breakdownSliceEvents(barIdx: barIdx, startSlot: 4, endSlot: 16)
+                replaceBarSlice(barIdx: barIdx, fromSlot: 4, with: batch)
+                breakdownEnteredAtBar = barIdx
+                let bdMode = BandMode.breakdown(manual: false, targetBar: barIdx)
+                setMode(bdMode, event: "space_breakdown", atSec: nowJamSec, barIdx: barIdx)
+                barPhase = .overlayCommitted(barIdx: barIdx, kind: "breakdown")
+                decisions[decIdx].mode = bdMode.modeName
+                decisions[decIdx].tier = bdMode.tier
+                decisions[decIdx].reason = style == .orchestra
+                    ? "Open space -> subito piano orchestral string whisper"
+                    : "Open space -> dropped to hi-hat breakdown"
+            } else {
+                barPhase = .overlayCommitted(barIdx: barIdx, kind: "keep_baseline")
+            }
+        }
+    }
+
+    private func triggerSharedEndingAtNextSafeGrid(nowJamSec: Double, reason: String) {
+        let minTime = nowJamSec + 0.12
+        var candBar = max(0, Int(floor(minTime / barSec)))
+        var endT = grid.slotTime(barIdx: candBar, slot: 10) // Beat 3.5 syncopated button
+        if endT < minTime {
+            candBar += 1
+            endT = grid.slotTime(barIdx: candBar, slot: 0) // Next Beat 1
+        }
+        let thisBarHit = grid.slotTime(barIdx: max(0, Int(floor(nowJamSec / barSec))), slot: 10)
+        if thisBarHit >= minTime && thisBarHit < endT {
+            endT = thisBarHit
+        }
+
+        let stopT = endT + 2.75 // Lets the full 2.6s SoCal studio crash ring out naturally!
+        let cutoff = max(nowJamSec + 0.01, endT - beatSec * 0.15)
+        let endBar = Int(floor(endT / barSec))
+
+        var batch: [ScheduledMIDIEvent] = []
+        batch.append(makeEvent("drums", barIdx: endBar, slot: 99, timeSec: endT, note: GMDrum.kick, vel: 114, durSec: 0.30))
+        batch.append(makeEvent("drums", barIdx: endBar, slot: 99, timeSec: endT, note: GMDrum.snare, vel: 112, durSec: 0.25))
+        batch.append(makeEvent("drums", barIdx: endBar, slot: 99, timeSec: endT, note: GMDrum.crash, vel: 112, durSec: 2.50))
+        batch.append(makeEvent("bass", barIdx: endBar, slot: 99, timeSec: endT, note: UInt8(rootMidi), vel: 108, durSec: 1.50))
+        batch.append(makeEvent("bass", barIdx: endBar, slot: 99, timeSec: endT, note: UInt8(rootMidi + 12), vel: 86, durSec: 1.50))
+        let endingChordNotes: [Int]
+        if let tonic = chordChart?.bar(at: 0).first {
+            let (cA, cB) = tonic.voiced(around: 65)
+            endingChordNotes = Array(Set(cA + cB)).sorted()
+        } else {
+            let intervals: [Int]
+            if style == .orchestra {
+                intervals = [0, 4, 7, 12, 14] // Lush symphonic Major add9 resolution (e.g. Dadd9!)
+            } else if style == .blues {
+                intervals = [0, 4, 7, 10, 14]
+            } else {
+                intervals = [0, 3, 7, 10, 14]
+            }
+            endingChordNotes = intervals.map { min(84, keysRoot + $0) }
+        }
+        for n in endingChordNotes {
+            batch.append(makeEvent("keys", barIdx: endBar, slot: 99, timeSec: endT, note: UInt8(min(86, max(48, n))), vel: style == .orchestra ? 96 : 82, durSec: style == .orchestra ? 2.40 : 1.75))
+        }
+        if style == .orchestra {
+            // Noble French Horn fifth + high Flute triumph over resolving Strings!
+            let hBase = max(48, min(62, rootMidi + 12))
+            for iv in [0, 7, 12] {
+                batch.append(makeEvent("horns", barIdx: endBar, slot: 99, timeSec: endT, note: UInt8(min(74, max(48, hBase + iv))), vel: 102, durSec: 2.20))
+            }
+            let fluteTop = min(86, (endingChordNotes.last ?? (keysRoot + 12)) + 4)
+            batch.append(makeEvent("winds", barIdx: endBar, slot: 99, timeSec: endT, note: UInt8(fluteTop), vel: 96, durSec: 2.00))
+        } else if style != .neosoul {
+            for iv in [0, 7, 10, 12] {
+                let hn = UInt8(min(79, max(52, keysRoot + iv)))
+                batch.append(makeEvent("horns", barIdx: endBar, slot: 99, timeSec: endT, note: hn, vel: 108, durSec: 0.45))
+            }
+        }
+
+        allScheduledEvents.removeAll { $0.timeSec >= cutoff }
+        onCancelEventsAfterTime?(cutoff)
+        emit(batch)
+
+        setMode(.ending(hitSec: endT, stopSec: stopT), event: "trigger_ending", atSec: nowJamSec, barIdx: endBar, detail: reason)
+        barPhase = .ended(barIdx: endBar)
+
+        if !decisions.isEmpty {
+            decisions[decisions.count - 1].mode = "ending"
+            decisions[decisions.count - 1].reason = reason
+        }
+    }
+
+    // MARK: - Exhaustive BandMode Event Emission (Compile-Time Guarantee Against Fallthrough!)
+
+    private func emitFullBarBaseline(barIdx: Int, mode: BandMode, reason: String) {
+        let barT0 = Double(barIdx) * barSec
+        var batch: [ScheduledMIDIEvent] = []
+
+        switch mode {
+        case .breakdown:
+            batch.append(contentsOf: breakdownSliceEvents(barIdx: barIdx, startSlot: 0, endSlot: 16))
+        case .slamIn(let tier):
+            // Emit crash + punchy horn stab (or warm French Horn swell for orchestra), and boost Beat 1 kick (ZERO duplicate kick!)
+            batch.append(makeEvent("drums", barIdx: barIdx, slot: 0, timeSec: barT0, note: GMDrum.crash, vel: 112, durSec: 1.4))
+            if style == .orchestra {
+                let (br, _, _, _, _) = chordContextForBar(barIdx)
+                let bRoot = br > 48 ? br - 12 : br
+                let hRoot = min(69, max(48, bRoot + 12))
+                batch.append(makeEvent("horns", barIdx: barIdx, slot: 0, timeSec: barT0, note: UInt8(hRoot), vel: 106, durSec: beatSec * 1.9))
+                batch.append(makeEvent("horns", barIdx: barIdx, slot: 0, timeSec: barT0, note: UInt8(min(74, hRoot + 7)), vel: 98, durSec: beatSec * 1.9))
+            } else if style != .neosoul {
+                let (_, _, chordA, _, _) = chordContextForBar(barIdx)
+                for n in chordA.prefix(3) {
+                    batch.append(makeEvent("horns", barIdx: barIdx, slot: 0, timeSec: barT0, note: UInt8(min(79, max(52, n))), vel: 104, durSec: 0.22))
+                }
+            }
+            batch.append(contentsOf: grooveSliceEvents(barIdx: barIdx, tier: tier, startSlot: 0, endSlot: 16, boostBeat1: true, suppressBeat1Horn: true))
+        case .opening:
+            batch.append(contentsOf: grooveSliceEvents(barIdx: barIdx, tier: 1, startSlot: 0, endSlot: 16, boostBeat1: false))
+        case .groove(let tier):
+            if tier >= 2 && prevTier < tier {
+                batch.append(makeEvent("drums", barIdx: barIdx, slot: 0, timeSec: barT0, note: GMDrum.crash, vel: 96, durSec: 1.0))
+            }
+            batch.append(contentsOf: grooveSliceEvents(barIdx: barIdx, tier: tier, startSlot: 0, endSlot: 16, boostBeat1: false))
+        case .riffQuote, .lickAnswer:
+            batch.append(contentsOf: grooveSliceEvents(barIdx: barIdx, tier: mode.tier, startSlot: 0, endSlot: 16, boostBeat1: false))
+        case .ending:
+            break
+        }
+
+        emit(batch)
+        decisions.append(BandDecision(
+            barIdx: barIdx,
+            tier: mode.tier,
+            mode: mode.modeName,
+            reason: reason,
+            phaseNudgeMs: (phaseNudgeMs * 100).rounded() / 100,
+            quotedSlots: [],
+            quotedLick: []
+        ))
+    }
+
+    private func breakdownSliceEvents(barIdx: Int, startSlot: Int, endSlot: Int) -> [ScheduledMIDIEvent] {
+        var out: [ScheduledMIDIEvent] = []
+        if style == .orchestra {
+            // Subito piano orchestral whisper: sustained pianissimo String Ensemble pad + gentle rim pulse!
+            let (_, _, chordA, _, _) = chordContextForBar(barIdx)
+            if startSlot == 0 {
+                for n in chordA.prefix(3) {
+                    out.append(makeEvent("keys", barIdx: barIdx, slot: 0, timeSec: grid.slotTime(barIdx: barIdx, slot: 0), note: UInt8(min(84, max(48, n))), vel: 48, durSec: barSec * 0.96))
+                }
+            }
+            for s in startSlot..<endSlot where s % 4 == 0 {
+                out.append(makeEvent("drums", barIdx: barIdx, slot: s, timeSec: grid.slotTime(barIdx: barIdx, slot: s), note: GMDrum.rim, vel: 44, durSec: 0.08, nudgeMs: phaseNudgeMs))
+            }
+            return out
+        }
+        for s in startSlot..<endSlot {
+            let t = grid.slotTime(barIdx: barIdx, slot: s)
+            if s % 4 == 0 {
+                out.append(makeEvent("drums", barIdx: barIdx, slot: s, timeSec: t, note: GMDrum.closedHat, vel: 68, durSec: 0.08, nudgeMs: phaseNudgeMs))
+            } else if s % 4 == 2 {
+                out.append(makeEvent("drums", barIdx: barIdx, slot: s, timeSec: t, note: GMDrum.pedalHat, vel: 54, durSec: 0.08, nudgeMs: phaseNudgeMs))
+            }
+        }
+        return out
+    }
+
+    private func chordContextForBar(_ barIdx: Int, slot: Int = 0) -> (bassRoot: Int, degreeSemis: Int, chordA: [Int], chordB: [Int], isMajor3rd: Bool) {
+        if let chart = chordChart {
+            let sym = chart.chord(at: barIdx, slot: slot)
+            let center = (style == .orchestra) ? 65 : 64
+            let (cA, cB) = sym.voiced(around: center)
+            let deg = ((sym.rootPC - (rootMidi % 12)) + 12) % 12
+            return (sym.bassRootMidi, deg, cA, cB, sym.quality.isMajor3rd)
+        }
+        let r = rootMidi
+        let kr = keysRoot
+        switch style {
+        case .orchestra:
+            // Sufjan Stevens "Chicago" iconic 4-bar cycle: I -> v -> bVII -> IV (in D: D -> Am -> C -> G!)
+            // Smooth voice-leading in String Ensemble register (D4..A5):
+            let step = barIdx % 4
+            switch step {
+            case 0: // I (D major: D, F#, A, D5)
+                let cA = [kr, kr + 4, kr + 7, kr + 12]
+                let cB = [kr + 2, kr + 4, kr + 7, kr + 12] // Dadd9 shimmer
+                return (r, 0, cA, cB, true)
+            case 1: // v (A minor: A, C, E, A -> voiced smoothly around D4: C, E, A, C5)
+                let cA = [kr - 2, kr + 2, kr + 7, kr + 10] // C4, E4, A4, C5 (actually A-C-E voiced smoothly!)
+                let cB = [kr - 2, kr + 2, kr + 7, kr + 12]
+                return (r + 7, 7, cA, cB, false)
+            case 2: // bVII (C major: C, E, G, C5)
+                let cA = [kr - 2, kr + 2, kr + 5, kr + 10]
+                let cB = [kr - 2, kr + 2, kr + 5, kr + 12] // Cadd9
+                return (r + 10, 10, cA, cB, true)
+            default: // IV (G major: B, D, G, B -> voiced smoothly: B3, D4, G4, B4)
+                let cA = [kr - 3, kr, kr + 5, kr + 9]
+                let cB = [kr - 3, kr + 2, kr + 5, kr + 9] // G6/add9
+                return (r + 5, 5, cA, cB, true)
+            }
+        case .blues:
+            let pos = barIdx % 12
+            let deg = (pos == 4 || pos == 5 || pos == 9) ? 5 : ((pos == 8 || pos == 11) ? 7 : 0)
+            let br = r + deg
+            let cA = [kr + deg, kr + deg + 4, kr + deg + 7, kr + deg + 10].map { $0 > 78 ? $0 - 12 : $0 }
+            let cB = [kr + deg, kr + deg + 4, kr + deg + 9, kr + deg + 10].map { $0 > 78 ? $0 - 12 : $0 }
+            return (br, deg, cA, cB, true)
+        case .neosoul:
+            let isIV = (barIdx % 2 == 1)
+            let br = isIV ? r + 5 : r
+            let cA = isIV ? [kr + 3, kr + 5, kr + 9, kr + 12, kr + 14] : [kr, kr + 3, kr + 7, kr + 10, kr + 14]
+            let cB = isIV ? [kr + 3, kr + 7, kr + 9, kr + 12] : [kr + 2, kr + 3, kr + 7, kr + 10]
+            return (br, isIV ? 5 : 0, cA, cB, isIV)
+        case .funk:
+            let isIV = (barIdx % 2 == 1)
+            let br = isIV ? r + 5 : r
+            let cA = isIV ? [kr, kr + 3, kr + 5, kr + 9] : [kr, kr + 3, kr + 7, kr + 10]
+            let cB = isIV ? [kr + 2, kr + 5, kr + 9, kr + 12] : [kr, kr + 3, kr + 7, kr + 12]
+            return (br, isIV ? 5 : 0, cA, cB, isIV)
+        }
+    }
+
+    private func grooveSliceEvents(barIdx: Int, tier: Int, startSlot: Int, endSlot: Int, boostBeat1: Bool, suppressBeat1Horn: Bool = false) -> [ScheduledMIDIEvent] {
+        if tier <= 0 {
+            return breakdownSliceEvents(barIdx: barIdx, startSlot: startSlot, endSlot: endSlot)
+        }
+
+        let nudge = phaseNudgeMs
+        let (br, _, chordA, chordB, isMaj) = chordContextForBar(barIdx)
+        let third = isMaj ? 4 : 3
+        let fifth = isMaj ? 7 : 5
+        let s16 = slot16Sec
+        let snareLaybackMs: Double = style == .neosoul ? 7.0 : (style == .blues ? 5.0 : 3.5)
+
+        var kicks: [Int: Int] = [:]
+        var snares: [Int: (UInt8, Int)] = [:]
+        var hats: [Int: (UInt8, Int)] = [:]
+        var bassPat: [(Int, Int, Int, Double)] = []
+        var keysPat: [(Int, [Int], Int, Double)] = []
+
+        if style == .orchestra {
+            // Full Symphonic Indie-Orchestral Arrangement (supports BOTH built-in Chicago D-Am-C-G AND any --chords chart, including 2-chord split bars!)
+            let hasSplitBar = (chordChart?.bar(at: barIdx).second != nil)
+            let (br2, _, chordA2, chordB2, _) = hasSplitBar ? chordContextForBar(barIdx, slot: 8) : (br, 0, chordA, chordB, isMaj)
+            let bRoot1 = br > 48 ? br - 12 : br
+            let bRoot2 = br2 > 48 ? br2 - 12 : br2
+            var orchOut: [ScheduledMIDIEvent] = []
+            let phraseBar = barIdx % 4
+
+            if tier == 1 {
+                // Chamber opening: warm strings holding the bar (or split halves) + contrabass root + gentle pulse
+                if startSlot == 0 {
+                    let holdDur = hasSplitBar ? beatSec * 1.96 : barSec * 0.98
+                    for n in chordA {
+                        orchOut.append(makeEvent("keys", barIdx: barIdx, slot: 0, timeSec: grid.slotTime(barIdx: barIdx, slot: 0), note: UInt8(min(84, max(45, n))), vel: 64, durSec: holdDur))
+                    }
+                    orchOut.append(makeEvent("bass", barIdx: barIdx, slot: 0, timeSec: grid.slotTime(barIdx: barIdx, slot: 0), note: UInt8(min(55, max(31, bRoot1))), vel: 78, durSec: hasSplitBar ? beatSec * 1.9 : beatSec * 3.8))
+                }
+                if hasSplitBar && startSlot <= 8 && endSlot > 8 {
+                    for n in chordA2 {
+                        orchOut.append(makeEvent("keys", barIdx: barIdx, slot: 8, timeSec: grid.slotTime(barIdx: barIdx, slot: 8), note: UInt8(min(84, max(45, n))), vel: 64, durSec: beatSec * 1.96))
+                    }
+                    orchOut.append(makeEvent("bass", barIdx: barIdx, slot: 8, timeSec: grid.slotTime(barIdx: barIdx, slot: 8), note: UInt8(min(55, max(31, bRoot2))), vel: 76, durSec: beatSec * 1.9))
+                }
+                for s in startSlot..<endSlot where s == 0 || s == 8 {
+                    let t = grid.slotTime(barIdx: barIdx, slot: s)
+                    orchOut.append(makeEvent("drums", barIdx: barIdx, slot: s, timeSec: t, note: GMDrum.lowTom, vel: s == 0 ? 74 : 62, durSec: 0.25))
+                }
+            } else {
+                let isClimax = (tier >= 3)
+                // Driving Sufjan Stevens "Chicago" marching indie-orchestral pulse!
+                for s in startSlot..<endSlot {
+                    let t = grid.slotTime(barIdx: barIdx, slot: s)
+                    let activeBRoot = (s >= 8) ? bRoot2 : bRoot1
+                    if s == 0 {
+                        orchOut.append(makeEvent("drums", barIdx: barIdx, slot: s, timeSec: t, note: GMDrum.kick, vel: isClimax ? 114 : 102, durSec: 0.18))
+                        if isClimax && phraseBar == 0 {
+                            orchOut.append(makeEvent("drums", barIdx: barIdx, slot: s, timeSec: t, note: GMDrum.crash, vel: 96, durSec: 1.8))
+                        }
+                    } else if s == 8 {
+                        orchOut.append(makeEvent("drums", barIdx: barIdx, slot: s, timeSec: t, note: GMDrum.kick, vel: isClimax ? 104 : 92, durSec: 0.18))
+                    }
+                    // Iconic steady 8th-note driving floor-tom / snare march!
+                    if s % 2 == 0 {
+                        if s == 4 || s == 12 {
+                            orchOut.append(makeEvent("drums", barIdx: barIdx, slot: s, timeSec: t, note: GMDrum.snare, vel: isClimax ? 108 : 94, durSec: 0.14, nudgeMs: nudge))
+                        } else {
+                            let tomNote = (s % 4 == 0) ? GMDrum.lowTom : GMDrum.midTom
+                            orchOut.append(makeEvent("drums", barIdx: barIdx, slot: s, timeSec: t, note: tomNote, vel: isClimax ? 82 : 68, durSec: 0.14, nudgeMs: nudge))
+                        }
+                        if isClimax {
+                            orchOut.append(makeEvent("drums", barIdx: barIdx, slot: s, timeSec: t, note: GMDrum.ride, vel: s % 4 == 0 ? 76 : 56, durSec: 0.22, nudgeMs: nudge))
+                        } else {
+                            orchOut.append(makeEvent("drums", barIdx: barIdx, slot: s, timeSec: t, note: GMDrum.closedHat, vel: s % 4 == 0 ? 64 : 44, durSec: 0.08, nudgeMs: nudge))
+                        }
+                    }
+                    // Driving 8th-note Contrabass pulse (roots + 5ths!)
+                    if s % 4 == 0 || (isClimax && s % 2 == 0) {
+                        let useFifth = (!hasSplitBar && (s == 8 || s == 14)) || (hasSplitBar && (s == 6 || s == 14))
+                        let bn = useFifth ? activeBRoot + 7 : activeBRoot
+                        orchOut.append(makeEvent("bass", barIdx: barIdx, slot: s, timeSec: t, note: UInt8(min(60, max(31, bn))), vel: (s == 0 || (hasSplitBar && s == 8)) ? 100 : 84, durSec: beatSec * (isClimax ? 0.45 : 0.88)))
+                    }
+                }
+
+                // Lush Symphonic Strings (whole-bar swell or clean Beat-3 split-bar harmonic change!)
+                if startSlot == 0 {
+                    let sDur = hasSplitBar ? beatSec * 1.95 : barSec * 0.98
+                    for n in chordA {
+                        orchOut.append(makeEvent("keys", barIdx: barIdx, slot: 0, timeSec: grid.slotTime(barIdx: barIdx, slot: 0), note: UInt8(min(84, max(45, n))), vel: isClimax ? 104 : 84, durSec: sDur))
+                    }
+                    if isClimax, let top = chordA.last {
+                        orchOut.append(makeEvent("keys", barIdx: barIdx, slot: 0, timeSec: grid.slotTime(barIdx: barIdx, slot: 0), note: UInt8(min(88, top + 12)), vel: 94, durSec: sDur))
+                    }
+                }
+                if startSlot <= 8 && endSlot > 8 {
+                    let notesB = hasSplitBar ? chordA2 : Array(chordB2.suffix(2))
+                    for n in notesB {
+                        orchOut.append(makeEvent("keys", barIdx: barIdx, slot: 8, timeSec: grid.slotTime(barIdx: barIdx, slot: 8), note: UInt8(min(84, max(45, n))), vel: isClimax ? 100 : 80, durSec: beatSec * 1.95))
+                    }
+                    if hasSplitBar && isClimax, let top2 = chordA2.last {
+                        orchOut.append(makeEvent("keys", barIdx: barIdx, slot: 8, timeSec: grid.slotTime(barIdx: barIdx, slot: 8), note: UInt8(min(88, top2 + 12)), vel: 94, durSec: beatSec * 1.95))
+                    }
+                }
+
+                // Noble French Horns Legato counter-harmony (soaring half-notes on Beats 1 & 3!)
+                if startSlot == 0 && !suppressBeat1Horn {
+                    let hRoot = min(69, max(48, bRoot1 + 12))
+                    orchOut.append(makeEvent("horns", barIdx: barIdx, slot: 0, timeSec: grid.slotTime(barIdx: barIdx, slot: 0), note: UInt8(hRoot), vel: isClimax ? 102 : 82, durSec: beatSec * 1.9))
+                    orchOut.append(makeEvent("horns", barIdx: barIdx, slot: 0, timeSec: grid.slotTime(barIdx: barIdx, slot: 0), note: UInt8(min(74, hRoot + 7)), vel: isClimax ? 94 : 74, durSec: beatSec * 1.9))
+                }
+                if startSlot <= 8 && endSlot > 8 {
+                    let hMid = hasSplitBar ? min(69, max(48, bRoot2 + 12)) : min(72, max(50, (chordA.first ?? keysRoot)))
+                    orchOut.append(makeEvent("horns", barIdx: barIdx, slot: 8, timeSec: grid.slotTime(barIdx: barIdx, slot: 8), note: UInt8(hMid), vel: isClimax ? 98 : 78, durSec: beatSec * 1.9))
+                }
+
+                // Sparkling Flute Solo arpeggiated ostinato (follows split-bar chords seamlessly!)
+                func makeArp(_ ch: [Int]) -> [UInt8] {
+                    let safe = ch.count >= 4 ? [ch[1], ch[2], ch[3], ch[2]] : (ch + ch).prefix(4)
+                    return safe.map { n -> UInt8 in
+                        var x = n + 12
+                        while x > 86 { x -= 12 }
+                        while x < 67 { x += 12 }
+                        return UInt8(x)
+                    }
+                }
+                let arp1 = makeArp(chordA)
+                let arp2 = hasSplitBar ? makeArp(chordA2) : arp1
+                let fluteStep = isClimax ? 2 : 4
+                for s in stride(from: 0, to: 16, by: fluteStep) where s >= startSlot && s < endSlot {
+                    let arp = (s >= 8) ? arp2 : arp1
+                    let fn = arp[(s / fluteStep) % arp.count]
+                    orchOut.append(makeEvent("winds", barIdx: barIdx, slot: s, timeSec: grid.slotTime(barIdx: barIdx, slot: s), note: fn, vel: isClimax ? 84 : 68, durSec: beatSec * (isClimax ? 0.45 : 0.85)))
+                }
+            }
+            return orchOut
+        }
+
+        if style == .blues {
+            if tier == 1 {
+                kicks = [0: 92, 8: 88]
+                snares = [4: (GMDrum.rim, 84), 12: (GMDrum.rim, 88)]
+                for s in [0, 2, 4, 6, 8, 10, 12, 14] { hats[s] = (GMDrum.closedHat, s % 4 == 0 ? 72 : 48) }
+                bassPat = [(0, br, 94, beatSec * 0.85), (4, br + 4, 88, beatSec * 0.85), (8, br + 7, 90, beatSec * 0.85), (12, br + 9, 86, beatSec * 0.85)]
+                keysPat = [(0, chordA, 60, beatSec * 1.4), (10, chordB, 52, beatSec * 0.5)]
+            } else if tier == 2 {
+                kicks = [0: 104, 6: 76, 8: 98, 14: 80]
+                snares = [4: (GMDrum.snare, 100), 10: (GMDrum.snare, 38), 12: (GMDrum.snare, 104)]
+                for s in [0, 2, 4, 6, 8, 10, 12, 14] {
+                    hats[s] = (s == 14 ? GMDrum.openHat : GMDrum.closedHat, s % 4 == 0 ? 78 : 54)
+                }
+                bassPat = [
+                    (0, br, 102, beatSec * 0.55), (2, br + 4, 86, beatSec * 0.28),
+                    (4, br + 7, 96, beatSec * 0.55), (6, br + 9, 88, beatSec * 0.28),
+                    (8, br + 10, 98, beatSec * 0.55), (10, br + 9, 86, beatSec * 0.28),
+                    (12, br + 7, 96, beatSec * 0.55), (14, br + 4, 88, beatSec * 0.28),
+                ]
+                keysPat = [(0, chordA, 66, beatSec * 0.9), (6, chordB, 58, beatSec * 0.45), (10, chordA, 62, beatSec * 0.55)]
+            } else {
+                kicks = [0: 112, 6: 84, 8: 106, 14: 88]
+                snares = [4: (GMDrum.snare, 110), 10: (GMDrum.snare, 44), 12: (GMDrum.snare, 114), 14: (GMDrum.snare, 52)]
+                for s in [0, 2, 4, 6, 8, 10, 12, 14] { hats[s] = (GMDrum.ride, s % 4 == 0 ? 88 : 64) }
+                bassPat = [
+                    (0, br, 108, beatSec * 0.55), (2, br + 4, 92, beatSec * 0.28),
+                    (4, br + 7, 100, beatSec * 0.55), (6, br + 9, 94, beatSec * 0.28),
+                    (8, br + 10, 104, beatSec * 0.55), (10, br + 9, 92, beatSec * 0.28),
+                    (12, br + 7, 102, beatSec * 0.55), (14, br + 5, 96, beatSec * 0.28),
+                ]
+                keysPat = [(0, chordA, 72, beatSec * 1.1), (6, chordB, 66, beatSec * 0.45), (10, chordA, 70, beatSec * 0.75)]
+            }
+        } else if style == .neosoul {
+            if tier == 1 {
+                kicks = [0: 88, 9: 78]
+                snares = [4: (GMDrum.rim, 84), 12: (GMDrum.rim, 86)]
+                for s in stride(from: 0, to: 16, by: 2) { hats[s] = (GMDrum.closedHat, s % 4 == 0 ? 58 : 38) }
+                bassPat = [(0, br, 88, s16 * 3.5), (9, br + 7, 80, s16 * 2.5)]
+                keysPat = [(0, chordA, 62, s16 * 5.8)]
+            } else if tier == 2 {
+                kicks = [0: 100, 7: 82, 9: 92]
+                snares = [4: (GMDrum.snare, 96), 11: (GMDrum.snare, 38), 12: (GMDrum.snare, 100)]
+                for s in stride(from: 0, to: 16, by: 2) { hats[s] = (s == 14 ? GMDrum.openHat : GMDrum.closedHat, s % 4 == 0 ? 68 : 44) }
+                bassPat = [(0, br, 96, s16 * 3.2), (6, br + third, 88, s16 * 1.8), (9, br + fifth, 92, s16 * 2.5), (14, br + 10, 84, s16 * 1.4)]
+                keysPat = [(0, chordA, 70, s16 * 4.8), (8, chordB, 64, s16 * 4.2)]
+            } else {
+                kicks = [0: 106, 3: 80, 7: 86, 9: 100]
+                snares = [4: (GMDrum.snare, 104), 11: (GMDrum.snare, 46), 12: (GMDrum.snare, 108), 15: (GMDrum.snare, 50)]
+                for s in 0..<16 { hats[s] = (s % 4 == 0 ? GMDrum.ride : GMDrum.closedHat, s % 4 == 0 ? 76 : 44) }
+                bassPat = [(0, br, 102, s16 * 2.5), (3, br + 12, 84, s16 * 1.5), (6, br + third, 94, s16 * 1.8), (9, br + fifth, 96, s16 * 2.4), (12, br + 7, 94, s16 * 1.8), (14, br + 10, 88, s16 * 1.4)]
+                keysPat = [(0, chordA, 74, s16 * 4.2), (6, chordB, 68, s16 * 3.2), (11, chordA, 70, s16 * 3.5)]
+            }
+        } else if tier == 1 {
+            kicks = [0: 94, 10: 82]
+            snares = [4: (GMDrum.rim, 86), 12: (GMDrum.rim, 88)]
+            for s in stride(from: 0, to: 16, by: 2) { hats[s] = (GMDrum.closedHat, s % 4 == 0 ? 64 : 42) }
+            bassPat = [(0, br + 12, 84, s16 * 2.4), (0, br, 90, s16 * 2.4), (10, br + 10, 82, s16 * 1.6), (12, br + 12, 86, s16 * 2.2)]
+            keysPat = [(0, chordA, 58, s16 * 3.0)]
+        } else if tier == 2 {
+            kicks = [0: 106, 7: 84, 10: 100]
+            snares = [4: (GMDrum.snare, 104), 9: (GMDrum.snare, 38), 12: (GMDrum.snare, 108), 15: (GMDrum.snare, 42)]
+            for s in 0..<16 {
+                hats[s] = (s == 14 ? GMDrum.openHat : GMDrum.closedHat, s % 4 == 0 ? 78 : ((s % 2 == 0) ? 54 : 34))
+            }
+            bassPat = [
+                (0, br, 104, s16 * 1.8), (0, br + 12, 72, s16 * 1.4), (3, br + 12, 80, s16 * 0.9),
+                (6, br + third, 90, s16 * 1.4), (8, br + fifth, 94, s16 * 1.6),
+                (10, br + 12, 94, s16 * 1.4), (12, br + 7, 96, s16 * 1.6), (14, br + 10, 88, s16 * 1.2),
+            ]
+            keysPat = [(0, chordA, 66, s16 * 1.8), (6, chordB, 60, s16 * 1.5), (10, chordA, 64, s16 * 1.8)]
+        } else {
+            kicks = [0: 112, 3: 86, 7: 90, 10: 108, 14: 88]
+            snares = [4: (GMDrum.snare, 112), 9: (GMDrum.snare, 44), 12: (GMDrum.snare, 116), 15: (GMDrum.snare, 52)]
+            for s in 0..<16 { hats[s] = (s % 2 == 0 ? GMDrum.ride : GMDrum.closedHat, s % 4 == 0 ? 86 : 56) }
+            bassPat = [
+                (0, br, 108, s16 * 1.6), (2, br + 12, 90, s16 * 0.8), (3, br + 12, 86, s16 * 0.9),
+                (6, br + third, 98, s16 * 1.5), (8, br + fifth, 102, s16 * 1.5), (10, br + 7, 102, s16 * 1.4),
+                (12, br + 10, 104, s16 * 1.4), (14, br + 9, 94, s16 * 0.85), (15, br + 7, 90, s16 * 0.85),
+            ]
+            keysPat = [(0, chordA, 72, s16 * 2.8), (6, chordB, 66, s16 * 1.6), (11, chordA, 70, s16 * 2.2)]
+        }
+
+        if boostBeat1, let k0 = kicks[0] {
+            kicks[0] = min(124, k0 + 10)
+        }
+
+        // 4-Bar Human Phrase Evolution (stops the band from sounding like a 1-bar loop!)
+        let phraseBar = barIdx % 4
+        if tier >= 2 {
+            switch phraseBar {
+            case 1:
+                // Bar B: add subtle syncopated kick pickup + ghost snare anticipation
+                if style == .funk {
+                    kicks[14] = kicks[14] ?? 78
+                    snares[15] = snares[15] ?? (GMDrum.snare, 44)
+                } else if style == .neosoul {
+                    kicks[14] = kicks[14] ?? 76
+                    snares[15] = snares[15] ?? (GMDrum.snare, 36)
+                }
+            case 2:
+                // Bar C: lift hi-hat on Beat 2.5 ("and" of 2) for forward motion
+                if style != .blues {
+                    hats[6] = (GMDrum.openHat, 72)
+                } else {
+                    kicks[10] = kicks[10] ?? 82
+                }
+            default:
+                break
+            }
+        }
+
+        // Deterministic per-hit human micro-timing pocket (subtle ±2..4ms organic feel, never robotic!)
+        func humanMicroMs(slot: Int, track: String) -> Double {
+            let h = ((barIdx * 31 + slot * 17) % 7) - 3 // -3..+3
+            switch track {
+            case "hat":   return Double(h) * 1.1 + (slot % 2 == 1 ? 2.0 : 0.0)
+            case "ghost": return Double(h) * 1.2 + 5.5
+            case "bass":  return slot == 0 ? 0.0 : Double(h) * 0.8 + 1.5
+            default:      return Double(h) * 0.7
+            }
+        }
+
+        let doFill = (tier >= 2) && ((phraseBar == 3) || (tier == 3 && barIdx % 2 == 1))
+        let fillVariant = (barIdx / 2) % 3 // Rotate across 3 distinct human drummer fill vocabularies!
+        var out: [ScheduledMIDIEvent] = []
+
+        for s in startSlot..<endSlot {
+            let t = grid.slotTime(barIdx: barIdx, slot: s)
+            if doFill && s >= 12 {
+                let fillMap: [Int: (UInt8, Int)]
+                if style == .blues {
+                    switch fillVariant {
+                    case 0:
+                        fillMap = [12: (GMDrum.snare, 108), 13: (GMDrum.hiTom, 96), 14: (GMDrum.lowTom, 108)]
+                    case 1:
+                        fillMap = [12: (GMDrum.snare, 96), 13: (GMDrum.snare, 108), 14: (GMDrum.midTom, 110)]
+                    default:
+                        fillMap = [12: (GMDrum.hiTom, 100), 13: (GMDrum.midTom, 104), 14: (GMDrum.lowTom, 112)]
+                    }
+                } else {
+                    switch fillVariant {
+                    case 0: // Classic tom cascade
+                        fillMap = [12: (GMDrum.snare, 110), 13: (GMDrum.hiTom, 96), 14: (GMDrum.midTom, 102), 15: (GMDrum.lowTom, 110)]
+                    case 1: // Syncopated funk snare-kick-hat bark
+                        fillMap = [12: (GMDrum.snare, 112), 13: (GMDrum.kick, 96), 14: (GMDrum.openHat, 90), 15: (GMDrum.snare, 114)]
+                    default: // Double-stroke hi-to-low tom turnaround
+                        fillMap = [12: (GMDrum.hiTom, 98), 13: (GMDrum.hiTom, 84), 14: (GMDrum.lowTom, 106), 15: (GMDrum.snare, 112)]
+                    }
+                }
+                if let (note, vel) = fillMap[s] {
+                    out.append(makeEvent("drums", barIdx: barIdx, slot: s, timeSec: t, note: note, vel: vel, durSec: min(0.15, s16 * 0.9), nudgeMs: nudge + humanMicroMs(slot: s, track: "snare")))
+                    if fillVariant == 0 && s == 14 {
+                        out.append(makeEvent("drums", barIdx: barIdx, slot: s, timeSec: t, note: GMDrum.openHat, vel: 78, durSec: 0.22, nudgeMs: nudge))
+                    }
+                }
+                continue
+            }
+            if let kv = kicks[s] {
+                out.append(makeEvent("drums", barIdx: barIdx, slot: s, timeSec: t, note: GMDrum.kick, vel: kv, durSec: 0.16, nudgeMs: 0.0))
+            }
+            if let (sn, sv) = snares[s] {
+                let isBackbeat = (s == 4 || s == 12)
+                let extra = isBackbeat ? snareLaybackMs : humanMicroMs(slot: s, track: "ghost")
+                out.append(makeEvent("drums", barIdx: barIdx, slot: s, timeSec: t, note: sn, vel: sv, durSec: 0.12, nudgeMs: nudge + extra))
+            }
+            if let (hn, hv) = hats[s] {
+                out.append(makeEvent("drums", barIdx: barIdx, slot: s, timeSec: t, note: hn, vel: hv, durSec: hn == GMDrum.closedHat ? 0.08 : 0.22, nudgeMs: nudge + humanMicroMs(slot: s, track: "hat")))
+            }
+        }
+        // Leave beat 4 clean during drum fills so bass/keys don't clutter the fill
+        let maxAccompSlot = doFill ? min(endSlot, 12) : endSlot
+        let hasSplitBar = (chordChart?.bar(at: barIdx).second != nil)
+        let (br2, _, chordA2, _, _) = hasSplitBar ? chordContextForBar(barIdx, slot: 8) : (br, 0, chordA, chordB, isMaj)
+        for (s, note, vel, dur) in bassPat where s >= startSlot && s < maxAccompSlot {
+            let adjNote = (hasSplitBar && s >= 8) ? (br2 + (note - br)) : note
+            out.append(makeEvent("bass", barIdx: barIdx, slot: s, timeSec: grid.slotTime(barIdx: barIdx, slot: s), note: UInt8(min(72, max(28, adjNote))), vel: vel, durSec: dur, nudgeMs: humanMicroMs(slot: s, track: "bass")))
+        }
+        for (s, chord, vel, dur) in keysPat where s >= startSlot && s < maxAccompSlot {
+            let activeChord = (hasSplitBar && s >= 8) ? chordA2 : chord
+            for n in activeChord {
+                out.append(makeEvent("keys", barIdx: barIdx, slot: s, timeSec: grid.slotTime(barIdx: barIdx, slot: s), note: UInt8(min(84, max(48, n))), vel: vel, durSec: dur, nudgeMs: nudge * 0.5 + 2.0))
+            }
+        }
+
+        // Funk & Blues Horn Section Stabs (Tower of Power / James Brown hits on Tier 3 peaks & bar-4 turnarounds!)
+        if style != .neosoul && tier >= 3 {
+            let hornSlots: [(Int, [Int], Int, Double)] = (phraseBar == 0 || phraseBar == 2)
+                ? [(0, chordA, 92, min(0.20, s16 * 1.4)), (6, chordB, 86, min(0.18, s16 * 1.2))]
+                : [(10, chordA, 90, min(0.20, s16 * 1.4))]
+            for (s, chord, vel, dur) in hornSlots where s >= startSlot && s < maxAccompSlot {
+                if suppressBeat1Horn && s == 0 { continue }
+                for n in chord.prefix(3) {
+                    out.append(makeEvent("horns", barIdx: barIdx, slot: s, timeSec: grid.slotTime(barIdx: barIdx, slot: s), note: UInt8(min(79, max(52, n))), vel: vel, durSec: dur, nudgeMs: nudge * 0.5))
+                }
+            }
+        }
+        return out
+    }
+
+    private func drummerRiffQuoteEvents(barIdx: Int, riffAccents: [Double]) -> ([Int], [ScheduledMIDIEvent]) {
+        let nudge = phaseNudgeMs
+        let (br, _, _, _, isMaj) = chordContextForBar(barIdx)
+        let third = isMaj ? 4 : 3
+        let fifth = isMaj ? 7 : 5
+        var out: [ScheduledMIDIEvent] = []
+
+        // Cap anchor bass durations relative to next slot time so zero overlap even at 180 BPM!
+        let t4 = grid.slotTime(barIdx: barIdx, slot: 4)
+        let t8 = grid.slotTime(barIdx: barIdx, slot: 8)
+        let t10 = grid.slotTime(barIdx: barIdx, slot: 10)
+        let t12 = grid.slotTime(barIdx: barIdx, slot: 12)
+        out.append(makeEvent("drums", barIdx: barIdx, slot: 8, timeSec: t8, note: GMDrum.kick, vel: 94, durSec: 0.16))
+        out.append(makeEvent("bass", barIdx: barIdx, slot: 4, timeSec: t4, note: UInt8(br + 12), vel: 90, durSec: min(0.28, (t10 - t4) - 0.02)))
+        out.append(makeEvent("bass", barIdx: barIdx, slot: 10, timeSec: t10, note: UInt8(br + third), vel: 88, durSec: max(0.06, min(0.20, (t12 - t10) - 0.015))))
+        out.append(makeEvent("bass", barIdx: barIdx, slot: 12, timeSec: t12, note: UInt8(br + fifth), vel: 92, durSec: min(0.28, beatSec * 0.8)))
+
+        let tomCycle: [UInt8] = [GMDrum.hiTom, GMDrum.midTom, GMDrum.snare, GMDrum.lowTom]
+        var targetSlots = (4..<16).filter { riffAccents[$0] >= 0.28 }
+        if targetSlots.count < 2 {
+            targetSlots = (0..<12).filter { riffAccents[$0] >= 0.28 }.map { min(15, $0 + 4) }
+        }
+        if targetSlots.isEmpty { targetSlots = [4, 7, 10, 12, 14] }
+
+        for (idx, s) in targetSlots.enumerated() {
+            let str = riffAccents[s] >= 0.25 ? riffAccents[s] : riffAccents[max(0, s - 4)]
+            let vel = Int(min(118, max(84, 84 + str * 34)))
+            let drumNote = tomCycle[idx % tomCycle.count]
+            out.append(makeEvent("drums", barIdx: barIdx, slot: s, timeSec: grid.slotTime(barIdx: barIdx, slot: s), note: drumNote, vel: vel, durSec: 0.14, nudgeMs: nudge))
+        }
+        for s in [4, 8, 12] {
+            out.append(makeEvent("drums", barIdx: barIdx, slot: s, timeSec: grid.slotTime(barIdx: barIdx, slot: s), note: GMDrum.pedalHat, vel: 62, durSec: 0.08, nudgeMs: nudge))
+        }
+        return (targetSlots, out)
+    }
+
+    private func lickAndRiffAnswerEvents(barIdx: Int) -> ([Int], [Int], [ScheduledMIDIEvent]) {
+        let (_, deg, chordA, _, _) = chordContextForBar(barIdx, slot: 8)
+        let barScale = chordChart?.chord(at: barIdx, slot: 8).scalePCs ?? scalePitchClasses(rootMidi: rootMidi, style: style, chordDegreeSemitones: deg)
+        let chordPCs = chordA.map { ($0 % 12 + 12) % 12 }
+        let fallbackRiff = (0..<16).map { [4, 7, 10, 14].contains($0) ? 0.5 : 0.0 }
+        let (quotedSlots, drumEvents) = drummerRiffQuoteEvents(barIdx: barIdx, riffAccents: rememberedRiff ?? fallbackRiff)
+        var out = drumEvents
+        var quotedNotes: [Int] = []
+        var seen = Set<Int>()
+
+        for (i, ln) in lastLeadLick.prefix(8).enumerated() {
+            let respSlot = ln.slot16 >= 4 ? ln.slot16 : ln.slot16 + 4
+            if respSlot >= 16 || seen.contains(respSlot) { continue }
+            seen.insert(respSlot)
+            var note = ln.midi + 3
+            while note < 60 { note += 12 }
+            while note > 81 { note -= 12 }
+            // Prefer active bar chord tones on strong accented beats (Beat 2/3/4 or first/last answer note)!
+            let preferChord = (respSlot % 4 == 0) || (i == 0)
+            note = quantizeToChordAwareScale(note, scalePCs: barScale, chordPCs: chordPCs, preferChordTone: preferChord)
+            let vel = Int(min(108, max(76, 76 + ln.strength * 28)))
+            let t = grid.slotTime(barIdx: barIdx, slot: respSlot)
+            if style == .orchestra {
+                // In Full Orchestra mode, Solo Flute quotes back the guitarist's melody + French Horn harmonizes!
+                let fluteNote = UInt8(min(86, max(67, note + 12 > 86 ? note : note + 12)))
+                out.append(makeEvent("winds", barIdx: barIdx, slot: respSlot, timeSec: t, note: fluteNote, vel: vel, durSec: min(0.32, beatSec * 0.7)))
+                let hornNote = UInt8(min(72, max(50, note - 12)))
+                out.append(makeEvent("horns", barIdx: barIdx, slot: respSlot, timeSec: t, note: hornNote, vel: Int(Double(vel) * 0.78), durSec: min(0.35, beatSec * 0.8)))
+            } else {
+                out.append(makeEvent("keys", barIdx: barIdx, slot: respSlot, timeSec: t, note: UInt8(note), vel: vel, durSec: min(0.22, slot16Sec * 1.5)))
+                let harm = quantizeToChordAwareScale(note - 9, scalePCs: barScale, chordPCs: chordPCs, preferChordTone: false)
+                out.append(makeEvent("keys", barIdx: barIdx, slot: respSlot, timeSec: t, note: UInt8(harm), vel: Int(Double(vel) * 0.70), durSec: min(0.22, slot16Sec * 1.5)))
+            }
+            quotedNotes.append(note)
+        }
+        return (quotedSlots, quotedNotes, out)
+    }
+}

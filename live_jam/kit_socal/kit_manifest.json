@@ -1,0 +1,50 @@
+{
+  "36": [
+    "kick_0.wav",
+    "kick_1.wav",
+    "kick_2.wav"
+  ],
+  "38": [
+    "snare_0.wav",
+    "snare_1.wav",
+    "snare_2.wav"
+  ],
+  "37": [
+    "rim_0.wav",
+    "rim_1.wav"
+  ],
+  "42": [
+    "chh_0.wav",
+    "chh_1.wav",
+    "chh_2.wav"
+  ],
+  "44": [
+    "phh_0.wav",
+    "phh_1.wav"
+  ],
+  "46": [
+    "ohh_0.wav",
+    "ohh_1.wav"
+  ],
+  "43": [
+    "tom_low_0.wav",
+    "tom_low_1.wav"
+  ],
+  "47": [
+    "tom_mid_0.wav",
+    "tom_mid_1.wav"
+  ],
+  "50": [
+    "tom_hi_0.wav",
+    "tom_hi_1.wav"
+  ],
+  "49": [
+    "crash_0.wav",
+    "crash_1.wav"
+  ],
+  "51": [
+    "ride_0.wav",
+    "ride_1.wav",
+    "ride_2.wav"
+  ]
+}
