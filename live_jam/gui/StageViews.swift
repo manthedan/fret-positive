@@ -73,8 +73,10 @@ struct StageBackdrop: View {
         // Band moments
         switch f.moment {
         case .slam where f.momentAge < 1.0:
-            light.fill(Path(full), with: .color(theme.accent.opacity(0.08 * exp(-f.momentAge / 0.20))))
-            pool(&light, center: fc, radius: big * 0.7, color: theme.glowA, alpha: 0.16 * exp(-f.momentAge / 0.35))
+            // The slam blooms in the accent itself, tight on the instrument: the venue's key light keeps
+            // the room's own hue at the edges, so the peak never stirs two colours into mud.
+            light.fill(Path(full), with: .color(theme.accent.opacity(0.06 * exp(-f.momentAge / 0.20))))
+            pool(&light, center: fc, radius: big * 0.52, color: theme.accent, alpha: 0.13 * exp(-f.momentAge / 0.35))
         case .answer where f.momentAge < 1.8:
             let p = f.momentAge / 1.8
             pool(&light, center: CGPoint(x: w * (0.15 + 0.7 * p), y: h * 0.30), radius: w * 0.34,
@@ -152,14 +154,18 @@ struct SoundholeView: View {
         let r0 = R * 0.70
         let rb = R * 0.795
         let locked = f.clock == .live || f.clock == .steps
+        // Idle rests on beat 1: nothing sweeps and nothing counts until the band is actually playing.
+        // The room keeps a slow breath of warmth (with a whisper of the chosen tempo) instead.
+        let resting = f.clock == .idle
+        let breath = 0.5 + 0.5 * sin(time * 1.15)
         let lead = f.lead
-        let beatAmt = f.beatPulse * (f.isDownbeat ? 1.0 : 0.5)
+        let beatAmt = resting ? 0.0 : f.beatPulse * (f.isDownbeat ? 1.0 : 0.5)
 
         var light = ctx
         light.blendMode = .plusLighter
 
         // Halo behind the instrument
-        let haloAlpha = 0.08 + 0.18 * f.mic + (locked ? 0.08 : 0.025) * beatAmt
+        let haloAlpha = 0.08 + 0.18 * f.mic + (locked ? 0.08 : 0.025) * beatAmt + (resting ? 0.030 * breath : 0.0)
         let haloR = R * 1.55
         light.fill(circle(c, haloR), with: .radialGradient(
             Gradient(stops: [
@@ -177,6 +183,8 @@ struct SoundholeView: View {
         ctx.stroke(circle(c, r0), with: .color(theme.ink.opacity(0.18)), lineWidth: 1)
         if beatAmt > 0.02 {
             light.stroke(circle(c, r0), with: .color(theme.accent.opacity((locked ? 0.55 : 0.14) * beatAmt)), lineWidth: max(1.5, R * 0.014))
+        } else if resting {
+            light.stroke(circle(c, r0), with: .color(theme.accent.opacity(0.05 + 0.07 * breath)), lineWidth: max(1.5, R * 0.012))
         }
 
         // Rosette: three rings that stand still in silence and resonate like strings when you play
@@ -201,9 +209,14 @@ struct SoundholeView: View {
                 }
                 ring.closeSubpath()
             }
-            ctx.stroke(ring, with: .color(theme.ink.opacity(alpha * (1.0 - 0.75 * lead))), lineWidth: 1.1)
+            // The middle ring always carries the venue's sibling hue (cobalt in the Blues lounge, champagne
+            // at the Midnight Session); when you take a lead the outer rings join it in the primary accent,
+            // so the wobble stays inside the room's own two-colour family.
+            let sibling = k == 1
+            ctx.stroke(ring, with: .color((sibling ? theme.accent2 : theme.ink).opacity(alpha * (sibling ? 1.25 : 1.0) * (1.0 - 0.75 * lead))),
+                       lineWidth: sibling ? 1.3 : 1.1)
             if lead > 0.02 {
-                ctx.stroke(ring, with: .color(theme.accent2.opacity(min(1.0, alpha * 1.3) * lead)), lineWidth: 1.2)
+                ctx.stroke(ring, with: .color((sibling ? theme.accent2 : theme.accent).opacity(min(1.0, alpha * 1.3) * lead)), lineWidth: 1.3)
             }
         }
 
@@ -213,14 +226,14 @@ struct SoundholeView: View {
             let rr = R * CGFloat(1.03 + 0.52 * t)
             let a = rp.strength * 0.50 * pow(1.0 - t, 2.0)
             if a > 0.01 {
-                light.stroke(circle(c, rr), with: .color((lead > 0.5 ? theme.accent2 : theme.accent).opacity(a)), lineWidth: 1.6)
+                light.stroke(circle(c, rr), with: .color(theme.accent.opacity(a)), lineWidth: 1.6)
             }
         }
 
         // Beat ring
         let lineW = max(4, R * 0.048)
         let gap = 0.014
-        let progress = f.barProgress
+        let progress = resting ? 0.0 : f.barProgress
         let capStyle = StrokeStyle(lineWidth: lineW, lineCap: .round, lineJoin: .round)
         for i in 0..<4 {
             let p0 = Double(i) / 4.0 + gap
@@ -247,20 +260,22 @@ struct SoundholeView: View {
                 ctx.stroke(seg, with: .color(theme.accent.opacity(0.08 + 0.085 * Double(s))), style: capStyle)
             }
         } else {
-            // Playhead
+            // Playhead (idle: parked at twelve o'clock, breathing, ready for beat 1)
             let ph = point(c, rb, progress: progress)
-            let glowR = R * 0.11
+            let glowR = R * (resting ? 0.10 + 0.02 * CGFloat(breath) : 0.11)
+            let glowA = locked ? 0.75 : (resting ? 0.26 + 0.16 * breath + 0.10 * f.beatPulse : 0.30)
             light.fill(circle(ph, glowR), with: .radialGradient(
-                Gradient(colors: [theme.accent.opacity(locked ? 0.75 : 0.30), theme.accent.opacity(0.0)]),
+                Gradient(colors: [theme.accent.opacity(glowA), theme.accent.opacity(0.0)]),
                 center: ph, startRadius: 0, endRadius: glowR))
-            ctx.fill(circle(ph, max(3, R * 0.030)), with: .color(Color.white.opacity(locked ? 1.0 : 0.55)))
+            ctx.fill(circle(ph, max(3, R * 0.030)), with: .color(Color.white.opacity(locked ? 1.0 : (resting ? 0.66 : 0.55))))
         }
 
         // Band moments, drawn on the instrument itself
         switch f.moment {
         case .slam where f.momentAge < 0.8:
             let t = f.momentAge / 0.8
-            light.stroke(circle(c, R * CGFloat(1.0 + 1.1 * t)), with: .color(theme.accent.opacity(0.85 * (1.0 - t))), lineWidth: 4 * (1.0 - t) + 1)
+            // A slim shock ring: it announces the slam, then gets out of the timing comet's way.
+            light.stroke(circle(c, R * CGFloat(1.0 + 1.1 * t)), with: .color(theme.accent.opacity(0.58 * (1.0 - t))), lineWidth: 2.2 * (1.0 - t) + 0.8)
         case .answer where f.momentAge < 1.8:
             let t = f.momentAge / 1.8
             let a = sin(Double.pi * t)
@@ -281,7 +296,7 @@ struct SoundholeView: View {
 
         // Four countable beat pips under the chord:  ● ○ ○ ○
         if showPips, f.clock != .frozen, f.clock != .solo {
-            BeatPips.draw(&ctx, center: CGPoint(x: c.x, y: c.y + r0 * 0.635), radius: max(4.5, R * 0.036), spacing: R * 0.168,
+            BeatPips.draw(&ctx, center: CGPoint(x: c.x, y: c.y + r0 * 0.635), radius: max(5.5, R * 0.040), spacing: R * 0.178,
                           theme: theme, f: f)
         }
     }
@@ -330,12 +345,10 @@ struct HeroStage: View {
 
     // MARK: Disc content
 
-    /// `NOW` while you set up; elapsed bar + loop position once the band is in (`BAR 5 · 1 OF 4`).
+    /// `NOW` while you set up; the position inside the chart once the band is in (`BAR 1 OF 4`). The loop
+    /// count is said once, beside the elapsed time in the narration strip.
     private var heroCaption: String {
-        if vm.phase == .jamming {
-            return "BAR \(vm.currentBar)  ·  \(vm.activeBarIndexInChart + 1) OF \(max(1, vm.chartBars.count))"
-        }
-        return "NOW"
+        vm.phase == .jamming ? vm.barPositionCaption : "NOW"
     }
 
     @ViewBuilder
@@ -345,7 +358,7 @@ struct HeroStage: View {
         case .idle, .jamming, .soloMonitor:
             VStack(spacing: diameter * 0.008) {
                 Text(heroCaption)
-                    .stageLabel(vm.phase == .jamming ? theme.accent : theme.ink.opacity(0.84), size: labelSize)
+                    .stageLabel(vm.phase == .jamming ? theme.accent : theme.ink.opacity(0.84), size: labelSize * (vm.phase == .jamming ? 1.12 : 1.0))
                     .monospacedDigit()
                     .lineLimit(1)
                     .minimumScaleFactor(0.7)
@@ -452,31 +465,65 @@ struct HeroStage: View {
         }
     }
 
-    /// Left: just `GRIP` and the diagram for the chord in the soundhole (the chord's name is said once,
-    /// in the hero). Right: `NEXT →`, the next chord's name and its diagram.
+    private var isCountIn: Bool {
+        if case .countingIn = vm.phase { return true }
+        return false
+    }
+
+    /// Left: `GRIP` and the diagram for the chord in the soundhole (the chord's name is said once, in the
+    /// hero) — during the count-in it becomes `ENTRY · D`, the chord you come in on. Right: the next
+    /// *different* chord with its diagram: `NEXT →` when it changes on the next bar, `NEXT · 2 BEATS →`
+    /// inside a split bar, and `HOLD · 3 BARS  A7 AT BAR 5 →` when the current chord repeats first.
+    /// With a capo both diagrams show the shape the hand plays, named as an instruction under each one
+    /// (`Play C shape` / `Play Gm barre · fr 5`); a shape up the neck adds a quiet `3 above capo`.
     private func flank(theme: StageTheme, diameter: CGFloat, isNext: Bool) -> some View {
         let gripW = min(150, max(84, diameter * 0.33))
         let gripH = gripW / 0.86
-        let glyph = max(30, diameter * 0.135)
+        let glyph = min(64, max(34, diameter * 0.152))
         let labelSize = max(11, diameter * 0.032)
-        let label = isNext ? vm.nextChord : vm.currentChord
+        let ahead = vm.lookahead
+        let countIn = isCountIn
+        // The chord named on this side (concert pitch); a one-chord vamp has nothing new on the right.
+        let label = isNext ? (ahead.chord ?? vm.currentChord) : vm.currentChord
+        let vamp = isNext && ahead.chord == nil
         let anticipating = isNext && vm.isAnticipatingChange
         let labelColor: Color = anticipating ? theme.accent : theme.ink.opacity(0.84)
-        let shape = GuitarShapes.shape(for: label)
+        let shape = vamp ? nil : GuitarShapes.shape(for: vm.displayChordForGrip(label))
         // The grip column on the left is purely the diagram's; without diagrams only NEXT remains.
-        let visible = showsChords && (isNext || vm.showDiagrams)
+        let visible = showsChords && (isNext || vm.showDiagrams || countIn)
+        let shapeCaption: String = {
+            var parts: [String] = []
+            if !vamp, let c = vm.capoPlayCaption(for: label) { parts.append(c) }
+            if let b = shape?.bassNote { parts.append("bass \(b)") }
+            return parts.isEmpty ? " " : parts.joined(separator: "  ·  ")
+        }()
+        let fretCaption = vamp ? nil : vm.capoFretCaption(for: label)
+        let captionSize = max(12.5, gripW * 0.088)
 
         return VStack(spacing: 0) {
             if isNext {
-                HStack(spacing: 6) {
-                    Text("NEXT").stageLabel(labelColor, size: labelSize)
-                    Image(systemName: "arrow.right")
-                        .font(.system(size: labelSize * 0.92, weight: .heavy))
-                        .foregroundStyle(labelColor)
+                HStack(spacing: 7) {
+                    if let detail = ahead.detail, !countIn {
+                        Text(detail).stageLabel(theme.ink.opacity(0.66), size: labelSize * 0.90)
+                            .monospacedDigit()
+                            .lineLimit(1)
+                            .fixedSize()
+                        Circle().fill(theme.ink.opacity(0.34)).frame(width: 3, height: 3)
+                    }
+                    Text(ahead.title).stageLabel(labelColor, size: labelSize)
+                        .monospacedDigit()
+                        .lineLimit(1)
+                        .fixedSize()
+                    if !vamp {
+                        Image(systemName: "arrow.right")
+                            .font(.system(size: labelSize * 0.92, weight: .heavy))
+                            .foregroundStyle(labelColor)
+                    }
                 }
                 .frame(height: labelSize * 1.5)
                 ChordGlyph(label: label, size: glyph, design: theme.heroDesign, weight: theme.heroWeight,
-                           color: theme.ink.opacity(anticipating ? 1.0 : 0.94), bassColor: theme.accent, minScale: 0.5)
+                           color: theme.ink.opacity(anticipating ? 1.0 : (vamp ? 0.46 : (ahead.isHold ? 0.90 : 0.96))),
+                           bassColor: theme.accent, minScale: 0.5)
                     .padding(.horizontal, 10)
                     .frame(height: glyph * 1.2)
                     .id(label)
@@ -484,40 +531,78 @@ struct HeroStage: View {
             } else {
                 // Same two rows as the right flank, so the diagrams line up — with the label resting
                 // directly on the diagram instead of a second copy of the chord name.
-                Text("GRIP").stageLabel(labelColor, size: labelSize)
-                    .frame(height: labelSize * 1.5 + glyph * 1.2, alignment: .bottom)
+                Group {
+                    if countIn {
+                        Text("ENTRY  ·  \(ChordParts(vm.currentChord).plain)")
+                            .stageLabel(theme.accent, size: labelSize * 1.28)
+                            .lineLimit(1)
+                            .fixedSize()
+                    } else if let badge = vm.capoBadge {
+                        // The capo is named once on stage, quietly, right on the grip caption.
+                        (Text("GRIP").foregroundStyle(labelColor)
+                         + Text("   ·   \(badge)").foregroundStyle(theme.accent.opacity(0.86)))
+                            .font(.system(size: labelSize, weight: .bold, design: .rounded))
+                            .kerning(1.3)
+                            .monospacedDigit()
+                            .lineLimit(1)
+                            .fixedSize()
+                    } else {
+                        Text("GRIP").stageLabel(labelColor, size: labelSize)
+                    }
+                }
+                .frame(height: labelSize * 1.5 + glyph * 1.2, alignment: .bottom)
             }
             Color.clear.frame(height: max(6, diameter * 0.018))
             ZStack {
                 if let shape = shape {
-                    ChordDiagramView(shape: shape, ink: theme.ink, accent: theme.accent, emphasis: 1.0)
+                    ChordDiagramView(shape: shape, ink: theme.ink, accent: theme.accent, capo: vm.capoFret)
                         .frame(width: gripW, height: gripH)
-                        .id("grip-\(label)")
+                        .id("grip-\(label)-\(vm.capoFret)")
                         .transition(.opacity)
                 }
             }
             .frame(width: gripW, height: gripH)
+            .opacity(vm.showDiagrams ? (isNext && ahead.isHold ? 0.90 : 1.0) : 0.0)
+            // Two caption rows under BOTH diagrams (always reserved, so nothing reflows):
+            //   what the hand plays (and the fret it sits on) · then, quietly, that fret counted from the capo.
+            VStack(spacing: 1) {
+                Text(shapeCaption)
+                    .font(.system(size: captionSize, weight: .bold, design: .rounded))
+                    .monospacedDigit()
+                    .foregroundStyle(theme.ink.opacity(0.94))
+                    .lineLimit(1)
+                    .fixedSize()
+                    .frame(height: 17)
+                Text(fretCaption ?? " ")
+                    .font(.system(size: 11, weight: .medium, design: .rounded))
+                    .monospacedDigit()
+                    .foregroundStyle(theme.ink.opacity(0.66))
+                    .lineLimit(1)
+                    .fixedSize()
+                    .frame(height: 14)
+            }
+            .padding(.top, 3)
             .opacity(vm.showDiagrams ? 1.0 : 0.0)
-            Text(shape?.bassNote.map { "bass \($0)" } ?? " ")
-                .font(.system(size: max(10, gripW * 0.085), weight: .semibold, design: .rounded))
-                .foregroundStyle(theme.ink.opacity(0.78))
-                .frame(height: 16)
-                .opacity(vm.showDiagrams ? 1.0 : 0.0)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .opacity(visible ? 1.0 : 0.0)
+        // Count-in: all eyes on the entry chord — what comes after it steps back.
+        .opacity(visible ? (isNext && countIn ? 0.36 : 1.0) : 0.0)
         .animation(.easeOut(duration: 0.18), value: label)
         .animation(.easeOut(duration: 0.18), value: anticipating)
         .animation(.easeOut(duration: 0.18), value: vm.showDiagrams)
+        .animation(.easeOut(duration: 0.18), value: countIn)
         .accessibilityHidden(!visible)
     }
 }
 
-// MARK: - Stage Bar (lens · Solo Glow  ………  Grips [Stage lens only] · Couch · Rec)
+// MARK: - Stage Bar (lens: Stage | Piano | Fretboard · Solo Glow  ………  Grips [Stage lens only] · Rec)
+//
+// The speaker-bleed guard ("Couch Mode") is a routing decision, so it lives in the Audio Route popover.
 
 struct StageBar: View {
     @ObservedObject var vm: JamStudioViewModel
-    @Namespace private var lensSpace
+
+    static let height: CGFloat = 28
 
     var body: some View {
         let theme = vm.theme
@@ -529,64 +614,34 @@ struct StageBar: View {
                     .transition(.opacity)
             }
             Spacer(minLength: 8)
-            // Grips belong to the Stage lens only: Piano Glow draws no chord diagrams, so it shows no toggle.
-            if vm.stageDisplayMode != .rousseau {
-                TogglePill(title: "Grips", symbolOn: "guitars.fill", symbolOff: "guitars", isOn: vm.showDiagrams,
-                           tint: theme.accent, ink: theme.ink, keycap: "G") { vm.showDiagrams.toggle() }
+            // Grips belong to the Stage lens only: neither Piano nor Fretboard draws the flanking chord
+            // diagrams, so neither shows the toggle.
+            if vm.stageDisplayMode == .teleprompter {
+                TogglePill(title: "Grips", symbolOn: "grid", symbolOff: "grid", isOn: vm.showDiagrams,
+                           tint: theme.accent, ink: theme.ink) { vm.showDiagrams.toggle() }
                     .help(vm.showDiagrams ? "Hide the fret diagrams (G)" : "Show a fret diagram for the current and next chord (G)")
                     .transition(.opacity)
             }
-            TogglePill(title: "Couch", symbolOn: "sofa.fill", symbolOff: "sofa", isOn: vm.couchMode,
-                       tint: theme.accent, ink: theme.ink, locked: !idle) { vm.toggleCouchMode() }
-                .help(idle
-                      ? "Couch Mode: speaker-bleed guard for playing through the Mac's own speakers (raises the pick gate, trims the band)"
-                      : "Couch Mode is \(vm.couchMode ? "on" : "off") for this jam — stop to change it")
-            // Armed while you set up (muted outline dot); the one live red dot only while a take is rolling.
+            // Off: hollow neutral ring. Armed: soft crimson dot on a neutral pill. Live: one crisp red dot.
             RecPill(isOn: vm.recordSession, live: vm.isRecordingLive, ink: theme.ink, locked: !idle) { vm.toggleRecording() }
                 .help(idle
-                      ? (vm.recordSession ? "Armed — each jam is recorded to Documents/LiveJamSessions (⌘R)" : "Not recording (⌘R)")
-                      : (vm.recordSession ? "Recording this jam to Documents/LiveJamSessions" : "This jam is not being recorded"))
+                      ? (vm.recordSession ? "Armed — each jam is recorded to Documents/FretPositiveSessions (⌘R)" : "Not recording (⌘R)")
+                      : (vm.recordSession ? "Recording this jam to Documents/FretPositiveSessions" : "This jam is not being recorded"))
         }
-        .frame(height: 30)
+        .frame(height: StageBar.height)
         .animation(.easeOut(duration: 0.18), value: idle)
         .animation(.easeOut(duration: 0.18), value: vm.stageDisplayMode)
     }
 
     private func lensToggle(theme: StageTheme) -> some View {
-        HStack(spacing: 2) {
-            ForEach(StageDisplayMode.allCases, id: \.self) { mode in
-                let selected = vm.stageDisplayMode == mode
-                Button {
-                    withAnimation(.spring(response: 0.32, dampingFraction: 0.84)) { vm.stageDisplayMode = mode }
-                } label: {
-                    HStack(spacing: 6) {
-                        Image(systemName: mode == .rousseau ? "pianokeys" : "circle.circle")
-                            .font(.system(size: 11, weight: .bold))
-                        Text(mode.rawValue)
-                            .font(.system(size: 12, weight: .bold, design: .rounded))
-                    }
-                    .foregroundStyle(selected ? Color.black.opacity(0.88) : theme.ink.opacity(0.80))
-                    .padding(.horizontal, 12)
-                    .frame(height: 24)
-                    .background {
-                        if selected {
-                            Capsule().fill(theme.ink.opacity(0.92))
-                                .matchedGeometryEffect(id: "lens", in: lensSpace)
-                        }
-                    }
-                    .contentShape(Capsule())
-                }
-                .buttonStyle(StagePressStyle())
-                .help(mode == .rousseau
-                      ? "Piano Glow: your guitar's notes light a concert keyboard (P)"
-                      : "Stage: the soundhole, chord and beat (P)")
-                .accessibilityAddTraits(selected ? .isSelected : [])
-            }
-        }
-        .padding(3)
-        .background(Capsule().fill(Color.black.opacity(0.30)))
-        .overlay(Capsule().strokeBorder(StageTheme.hairline, lineWidth: 1))
-        .fixedSize()
+        SegmentedPill(
+            segments: StageDisplayMode.allCases.map {
+                .init(value: $0, title: $0.label, symbol: $0.symbol, help: $0.help)
+            },
+            selection: vm.stageDisplayMode,
+            ink: theme.ink,
+            segmentHeight: StageBar.height - 6
+        ) { vm.stageDisplayMode = $0 }
     }
 
     private func soloPill(theme: StageTheme) -> some View {
@@ -601,18 +656,22 @@ struct StageBar: View {
                 Keycap(label: "S", ink: theme.ink, size: 9)
             }
             .padding(.horizontal, 12)
-            .frame(height: 30)
+            .frame(height: StageBar.height)
             .background(Capsule().fill(Color.black.opacity(0.26)))
             .overlay(Capsule().strokeBorder(theme.accent.opacity(0.42), lineWidth: 1))
             .contentShape(Capsule())
         }
         .buttonStyle(StagePressStyle())
-        .hoverGlow(cornerRadius: 15, color: theme.accent)
-        .help("Solo Glow: no band, no count-in — just your guitar lighting up the piano (S)")
+        .hoverGlow(cornerRadius: StageBar.height / 2, color: theme.accent)
+        .help("Solo Glow: no band, no count-in — just your guitar lighting up the piano or the fretboard (S)")
     }
 }
 
-// MARK: - Narration Strip (elapsed · one calm caption · band mood)
+// MARK: - Narration Strip (time · tempo · loop · what you're doing  |  one calm caption  |  band energy)
+//
+// One row, one voice. Left: the only read-out of elapsed time, tempo and loop, plus what the ear hears
+// you doing in plain English. Centre: a single narration pill. Right: the labelled three-step band-energy
+// meter and nothing else — the band's mode is already what the narration pill is telling you.
 
 struct NarrationStrip: View {
     @ObservedObject var vm: JamStudioViewModel
@@ -621,15 +680,21 @@ struct NarrationStrip: View {
         let theme = vm.theme
         HStack(spacing: 12) {
             elapsed(theme: theme)
-                .frame(width: 250, alignment: .leading)
+                .frame(width: NarrationStrip.sideWidth, alignment: .leading)
             Spacer(minLength: 0)
             captionView(theme: theme)
             Spacer(minLength: 0)
-            bandMood(theme: theme)
-                .frame(width: 250, alignment: .trailing)
+            bandEnergy(theme: theme)
+                .frame(width: NarrationStrip.sideWidth, alignment: .trailing)
         }
         .frame(height: 30)
+        // Breathing space between this line and the `CHART · N bars` label below it.
+        .padding(.bottom, NarrationStrip.bottomBreath)
     }
+
+    static let sideWidth: CGFloat = 300
+    static let bottomBreath: CGFloat = 10
+    static let height: CGFloat = 30 + bottomBreath
 
     @ViewBuilder
     private func elapsed(theme: StageTheme) -> some View {
@@ -637,38 +702,60 @@ struct NarrationStrip: View {
             TimelineView(.periodic(from: .now, by: 0.25)) { _ in
                 let secs = Int(vm.elapsedJamSeconds())
                 let f = vm.signal.frame()
+                let role = activity(f)
                 // No dot here: the live recording light lives in exactly one place (the Rec pill, top right).
-                HStack(spacing: 7) {
+                HStack(spacing: 0) {
                     Text(String(format: "%d:%02d", secs / 60, secs % 60))
                         .font(.system(size: 13, weight: .bold, design: .rounded))
                         .monospacedDigit()
-                        .foregroundStyle(theme.ink.opacity(0.92))
+                        .foregroundStyle(theme.ink.opacity(0.94))
+                    separator(theme)
                     Text("\(Int(vm.bpm)) BPM")
                         .font(.system(size: 11.5, weight: .semibold, design: .rounded))
                         .monospacedDigit()
-                        .foregroundStyle(theme.ink.opacity(0.76))
-                    Rectangle().fill(theme.ink.opacity(0.22)).frame(width: 1, height: 11)
-                    Text(roleText(f))
-                        .stageLabel(f.role == 2 ? theme.accent : theme.ink.opacity(0.76), size: 10)
+                        .foregroundStyle(theme.ink.opacity(0.80))
+                    separator(theme)
+                    Text("Loop \(vm.loopNumber)")
+                        .font(.system(size: 11.5, weight: .semibold, design: .rounded))
                         .monospacedDigit()
+                        .foregroundStyle(theme.ink.opacity(0.80))
+                    Rectangle().fill(theme.ink.opacity(0.22)).frame(width: 1, height: 12)
+                        .padding(.horizontal, 10)
+                    Text(role.text)
+                        .font(.system(size: 12, weight: .bold, design: .rounded))
+                        .monospacedDigit()
+                        .foregroundStyle(role.lead ? theme.accent : theme.ink.opacity(0.86))
                         .lineLimit(1)
                 }
+                .fixedSize()
+                // Its own quiet capsule: the read-out belongs to this line, not to the chart label under it.
+                .padding(.horizontal, 12)
+                .frame(height: 26)
+                .background(Capsule().fill(Color.black.opacity(0.26)))
+                .overlay(Capsule().strokeBorder(StageTheme.hairline, lineWidth: 1))
             }
-            .help("Elapsed · tempo · what the ear hears you doing")
+            .help("Elapsed · tempo · loop · what the ear hears you doing")
         }
     }
 
-    /// What the ear thinks you are doing (plus the note it is tracking when you solo).
-    private func roleText(_ f: StageSignal.Frame) -> String {
+    private func separator(_ theme: StageTheme) -> some View {
+        Text("·")
+            .font(.system(size: 12, weight: .heavy, design: .rounded))
+            .foregroundStyle(theme.ink.opacity(0.46))
+            .padding(.horizontal, 6)
+    }
+
+    /// What the ear thinks you are doing, in plain English (plus the note it tracks when you solo).
+    private func activity(_ f: StageSignal.Frame) -> (text: String, lead: Bool) {
         let role = f.clock == .live ? f.role : (vm.playerRole == "LEAD" ? 2 : (vm.playerRole == "COMPING" ? 1 : 0))
         switch role {
         case 2:
             if let m = f.pitchMidi {
-                return "LEAD · \(SoundholeView.noteNames[((m % 12) + 12) % 12])\(m / 12 - 1)"
+                return ("Soloing · \(SoundholeView.noteNames[((m % 12) + 12) % 12])\(m / 12 - 1)", true)
             }
-            return "LEAD"
-        case 1:  return "COMPING"
-        default: return "SPACE"
+            return ("Soloing", true)
+        case 1:  return ("Playing Rhythm", false)
+        default: return ("Listening", false)
         }
     }
 
@@ -708,7 +795,10 @@ struct NarrationStrip: View {
 
     private var idleOrReason: String {
         switch vm.phase {
-        case .jamming: return vm.bandReason
+        case .jamming:
+            // The latched Breakdown pad already says "Breakdown": this line says what it means for you.
+            if vm.bandMode == "BREAKDOWN" { return JamStudioViewModel.breakdownNarration }
+            return vm.stemAwareNarration(vm.bandReason)   // never credits a muted stem
         case .idle:
             let t = vm.theme
             return "\(t.venue) — \(t.blurb)"
@@ -719,40 +809,31 @@ struct NarrationStrip: View {
         }
     }
 
+    /// `ENERGY ▬ ▬ ▬`: how hard the band is playing (tier 1–3). Level steps laid flat and named, so the
+    /// meter can never be mistaken for the emerald mic-level glyph (three rising bars) in the top bar.
     @ViewBuilder
-    private func bandMood(theme: StageTheme) -> some View {
+    private func bandEnergy(theme: StageTheme) -> some View {
         if vm.phase == .jamming {
             HStack(spacing: 8) {
-                Text(prettyMode(vm.bandMode))
-                    .stageLabel(modeColor(theme), size: 10)
-                HStack(alignment: .bottom, spacing: 3) {
+                Text("ENERGY")
+                    .font(.system(size: 9.5, weight: .bold, design: .rounded))
+                    .kerning(1.3)
+                    .foregroundStyle(theme.ink.opacity(0.58))
+                    .fixedSize()
+                HStack(spacing: 3) {
                     ForEach(1...3, id: \.self) { t in
-                        RoundedRectangle(cornerRadius: 1.5, style: .continuous)
-                            .fill(vm.bandTier >= t ? theme.accent : theme.ink.opacity(0.22))
-                            .frame(width: 5, height: CGFloat(5 + t * 4))
+                        Capsule()
+                            .fill(vm.bandTier >= t ? theme.accent : theme.ink.opacity(0.20))
+                            .frame(width: 15, height: 5)
                     }
                 }
-                .animation(.easeOut(duration: 0.2), value: vm.bandTier)
             }
-            .help("Band energy tier \(vm.bandTier) of 3")
-        }
-    }
-
-    private func prettyMode(_ m: String) -> String {
-        switch m {
-        case "LICK_ANSWER": return "ANSWERING"
-        case "RIFF_QUOTE":  return "QUOTING YOU"
-        case "BREAKDOWN":   return "BREAKDOWN"
-        case "SLAM_IN":     return "SLAM"
-        case "ENDING":      return "FINALE"
-        default:            return "GROOVE"
-        }
-    }
-
-    private func modeColor(_ theme: StageTheme) -> Color {
-        switch vm.bandMode {
-        case "GROOVE", "STANDBY": return theme.ink.opacity(0.78)
-        default: return theme.accent
+            .frame(height: 26, alignment: .center)
+            .padding(.trailing, 4)
+            .animation(.easeOut(duration: 0.2), value: vm.bandTier)
+            .help("Band energy: \(vm.bandTier) of 3")
+            .accessibilityElement()
+            .accessibilityLabel(Text("Band energy \(vm.bandTier) of 3"))
         }
     }
 }

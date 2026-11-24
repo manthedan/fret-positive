@@ -27,7 +27,7 @@ struct LiveJamStudioApp: App {
     @State private var keyMonitor: Any?
 
     var body: some Scene {
-        WindowGroup("Live Acoustic Jam Studio") {
+        WindowGroup("Fret Positive") {
             JamStudioView(vm: vm)
                 .onAppear {
                     appDelegate.onTerminate = { [weak vm] in
@@ -64,8 +64,8 @@ struct LiveJamStudioApp: App {
                 Toggle("Record Sessions", isOn: $vm.recordSession)
                     .keyboardShortcut("r")
                     .disabled(vm.isLiveOrBusy)
-                Toggle("Couch Mode (Speaker-Bleed Guard)", isOn: $vm.couchMode)
-                    .disabled(vm.isLiveOrBusy)
+                Toggle("Speaker-Bleed Guard (Couch Mode)", isOn: $vm.couchMode)
+                    .disabled(!vm.canChangeCouchMode)
                 Divider()
                 Button("Keyboard Shortcuts") { vm.showShortcuts.toggle() }
                     .keyboardShortcut("/")
@@ -73,16 +73,29 @@ struct LiveJamStudioApp: App {
             CommandMenu("Stage") {
                 Picker("Lens", selection: $vm.stageDisplayMode) {
                     ForEach(StageDisplayMode.allCases, id: \.self) { mode in
-                        Text(mode.rawValue).tag(mode)
+                        Label(mode.label, systemImage: mode.symbol).tag(mode)
                     }
                 }
                 .pickerStyle(.inline)
+                Divider()
                 Button(vm.phase == .soloMonitor ? "Stop Solo Glow  (Esc)" : "Solo Glow — Guitar Only  (S)") {
                     vm.toggleSoloPianoMonitor()
                 }
                 .disabled(vm.isLiveOrBusy && vm.phase != .soloMonitor)
+                Picker("Solo Glow Shows", selection: $vm.soloVisualizer) {
+                    ForEach(SoloVisualizerMode.allCases, id: \.self) { mode in
+                        Label(mode.label, systemImage: mode.symbol).tag(mode)
+                    }
+                }
+                .pickerStyle(.inline)
                 Divider()
                 Toggle("Show Fret Diagrams (Grips)", isOn: $vm.showDiagrams)
+                Picker("Capo", selection: $vm.capoFret) {
+                    Text("No Capo").tag(0)
+                    ForEach(1...7, id: \.self) { fret in
+                        Text("Fret \(fret)").tag(fret)
+                    }
+                }
             }
             CommandMenu("Venue") {
                 ForEach(Array(StageTheme.allStyles.enumerated()), id: \.offset) { idx, st in
@@ -136,6 +149,12 @@ struct LiveJamStudioApp: App {
                 vm.nudgeTempo(by: event.keyCode == 126 ? stepSize : -stepSize)
                 return nil
             }
+            // ⇧1–5 solos a player. Shift changes the character ("!" on a US layout), so match the key itself.
+            if mods.contains(.shift), vm.phase != .soloMonitor,
+               let player = [18: 0, 19: 1, 20: 2, 21: 3, 23: 4][Int(event.keyCode)] {
+                vm.toggleSolo(player: player)
+                return nil
+            }
             guard let chars = event.charactersIgnoringModifiers?.lowercased() else { return event }
             switch chars {
             case " ":
@@ -143,6 +162,10 @@ struct LiveJamStudioApp: App {
                 if vm.phase == .jamming { vm.cueNodAnswer(); return nil }
                 if vm.phase == .idle { vm.startJam(); return nil }
                 return nil
+            case "n":
+                // A second Nod key: easier to find than Space with a guitar in your lap.
+                if event.isARepeat { return nil }
+                if vm.phase == .jamming { vm.cueNodAnswer(); return nil }
             case "b":
                 if vm.phase == .jamming { vm.cueBreakdown(); return nil }
             case "e":
@@ -154,7 +177,8 @@ struct LiveJamStudioApp: App {
                 if let n = Int(chars) { vm.toggleMute(player: n - 1) }
                 return nil
             case "p":
-                if vm.phase == .idle || vm.phase == .jamming { vm.toggleStageLens(); return nil }
+                // Stage → Piano → Fretboard with a band; Piano ⇄ Fretboard in Solo Glow.
+                if vm.phase == .idle || vm.phase == .jamming || vm.phase == .soloMonitor { vm.cycleLens(); return nil }
             case "s":
                 if vm.phase == .idle { vm.toggleSoloPianoMonitor(); return nil }
             case "t":

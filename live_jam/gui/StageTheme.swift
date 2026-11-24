@@ -56,20 +56,22 @@ struct StageTheme: Equatable {
     var accent: Color { accentRGB.color }
     var accent2: Color { accent2RGB.color }
 
-    /// Secondary text (labels such as NOW / NEXT / BAR, subtitles, inactive tabs): ≥ 4.5:1 on stage surfaces.
-    var ink2: Color { ink.opacity(0.78) }
-    /// Tertiary text (hints, units): still ≥ 4.5:1 on the dark neutral panels.
-    var ink3: Color { ink.opacity(0.66) }
-
     /// Drums, bass, keys/strings, horns, flute — five tints of the one venue accent.
     var players: [Color] {
         (0..<5).map { accentRGB.mix(accent2RGB, Double($0) * 0.22).color }
     }
 
-    /// Note colour for a MIDI pitch (shared by ribbons, sparks and lit keys).
+    /// Note colour for a MIDI pitch (shared by ribbons, sparks and lit keys). The register reads as
+    /// warmth: copper-amber bass → champagne-gold mids → pale warm-ivory highs, each stop pulled toward
+    /// the venue's own ribbon family so a cool room (Neo-Soul) keeps its violet light.
     func ribbon(midi: Int) -> RGB {
-        let t = Double(midi - 40) / 44.0
-        return ribbonLow.mix(ribbonHigh, t)
+        let t = min(1.0, max(0.0, Double(midi - 40) / 44.0))
+        let warmRoom = ribbonLow.r >= ribbonLow.b
+        let pull = warmRoom ? 1.0 : 0.30
+        let low = ribbonLow.mix(RGB(0.97, 0.49, 0.22), 0.46 * pull)
+        let mid = ribbonLow.mix(ribbonHigh, 0.56).mix(RGB(1.0, 0.83, 0.50), 0.52 * pull)
+        let high = ribbonHigh.mix(RGB(1.0, 0.972, 0.90), 0.66 * (warmRoom ? 1.0 : 0.5))
+        return t < 0.5 ? low.mix(mid, t / 0.5) : mid.mix(high, (t - 0.5) / 0.5)
     }
 
     static let hairline = Color.white.opacity(0.10)
@@ -78,7 +80,11 @@ struct StageTheme: Equatable {
     static let recordRed = Color(red: 1.0, green: 0.40, blue: 0.40)
     /// Restrained rose for Stop: separates it from the mixer strips without neon glare.
     static let stopRose = Color(red: 0.94, green: 0.36, blue: 0.42)
+    /// Soft crimson for "Rec Armed": clearly not Off, clearly not the live red.
+    static let armedRose = Color(red: 0.90, green: 0.36, blue: 0.44)
     static let warning = Color(red: 1.0, green: 0.56, blue: 0.50)
+    /// Warm amber for "heads-up, not an error": an uncalibrated latency estimate, the speaker-bleed guard.
+    static let caution = Color(red: 1.0, green: 0.75, blue: 0.38)
 
     static func == (a: StageTheme, b: StageTheme) -> Bool { a.style == b.style }
 
@@ -113,7 +119,8 @@ struct StageTheme: Equatable {
     )
 
     /// Funk: club personality without neon glare — the room is ~20% less saturated than v1.5 and the
-    /// old cyan counter-accent is gone (amber leads, rose supports).
+    /// old cyan counter-accent is gone. Amber leads; the key light is the room's own violet, so a peak
+    /// blooms clean amber-on-violet instead of stirring rose into the amber (a muddy rose-brown).
     static let electricStudio = StageTheme(
         style: .funk,
         venue: "Electric Studio",
@@ -122,8 +129,8 @@ struct StageTheme: Equatable {
         icon: "bolt.fill",
         baseTop: Color(red: 0.094, green: 0.050, blue: 0.128),
         baseBottom: Color(red: 0.036, green: 0.024, blue: 0.058),
-        glowA: Color(red: 0.86, green: 0.34, blue: 0.56),
-        glowB: Color(red: 0.88, green: 0.54, blue: 0.28),
+        glowA: Color(red: 0.60, green: 0.36, blue: 0.90),
+        glowB: Color(red: 0.92, green: 0.58, blue: 0.26),
         accentRGB: RGB(1.0, 0.79, 0.38),
         accent2RGB: RGB(1.0, 0.62, 0.66),
         ink: Color(red: 1.0, green: 0.972, blue: 0.955),
@@ -139,15 +146,15 @@ struct StageTheme: Equatable {
         shortName: "Blues",
         blurb: "12-bar triplet shuffle, I7 – IV7 – V7",
         icon: "wineglass.fill",
-        baseTop: Color(red: 0.050, green: 0.084, blue: 0.176),
-        baseBottom: Color(red: 0.020, green: 0.031, blue: 0.070),
-        glowA: Color(red: 0.24, green: 0.44, blue: 0.92),
-        glowB: Color(red: 0.12, green: 0.50, blue: 0.58),
-        accentRGB: RGB(1.0, 0.76, 0.44),
-        accent2RGB: RGB(0.66, 0.82, 1.0),
+        baseTop: Color(red: 0.044, green: 0.078, blue: 0.190),
+        baseBottom: Color(red: 0.018, green: 0.028, blue: 0.072),
+        glowA: Color(red: 0.16, green: 0.38, blue: 0.98),
+        glowB: Color(red: 0.84, green: 0.50, blue: 0.20),
+        accentRGB: RGB(1.0, 0.71, 0.33),
+        accent2RGB: RGB(0.50, 0.72, 1.0),
         ink: Color(red: 0.965, green: 0.975, blue: 1.0),
-        ribbonLow: RGB(1.0, 0.62, 0.34),
-        ribbonHigh: RGB(1.0, 0.89, 0.64),
+        ribbonLow: RGB(1.0, 0.58, 0.28),
+        ribbonHigh: RGB(1.0, 0.88, 0.60),
         heroDesign: .serif,
         heroWeight: .heavy
     )
@@ -161,9 +168,9 @@ struct StageTheme: Equatable {
         baseTop: Color(red: 0.090, green: 0.072, blue: 0.166),
         baseBottom: Color(red: 0.034, green: 0.030, blue: 0.066),
         glowA: Color(red: 0.56, green: 0.45, blue: 0.94),
-        glowB: Color(red: 0.86, green: 0.46, blue: 0.64),
+        glowB: Color(red: 0.74, green: 0.46, blue: 0.88),
         accentRGB: RGB(0.84, 0.76, 1.0),
-        accent2RGB: RGB(1.0, 0.70, 0.84),
+        accent2RGB: RGB(0.99, 0.87, 0.72),
         ink: Color(red: 0.98, green: 0.965, blue: 1.0),
         ribbonLow: RGB(0.70, 0.56, 1.0),
         ribbonHigh: RGB(0.95, 0.89, 1.0),
@@ -286,14 +293,11 @@ struct TogglePill: View {
     let isOn: Bool
     var tint: Color = .white
     var ink: Color = .white
-    var keycap: String? = nil
-    /// Shown but not changeable right now (e.g. Couch Mode is fixed for the jam in progress).
-    var locked: Bool = false
     var height: CGFloat = 26
     let action: () -> Void
 
     var body: some View {
-        Button(action: { if !locked { action() } }) {
+        Button(action: action) {
             HStack(spacing: 6) {
                 Image(systemName: isOn ? symbolOn : symbolOff)
                     .font(.system(size: height * 0.44, weight: .bold))
@@ -304,16 +308,13 @@ struct TogglePill: View {
                 Text(isOn ? "On" : "Off")
                     .font(.system(size: height * 0.38, weight: .heavy, design: .rounded))
                     .foregroundStyle(ink.opacity(isOn ? 0.74 : 0.62))
-                if let k = keycap {
-                    Keycap(label: k, ink: ink, size: height * 0.34)
-                }
             }
             .padding(.horizontal, height * 0.42)
             .frame(height: height)
             .calmPill(tint: isOn ? tint : nil)
             .contentShape(Capsule())
         }
-        .buttonStyle(StagePressStyle(scale: locked ? 1.0 : 0.95))
+        .buttonStyle(StagePressStyle(scale: 0.95))
         .accessibilityLabel(Text("\(title), \(isOn ? "on" : "off")"))
     }
 }
@@ -328,10 +329,65 @@ extension View {
     }
 }
 
-/// Recording has three honest states, and only one of them is red:
-///   Off     — nothing will be recorded
-///   Armed   — the next take will be recorded (a muted outline dot, never crimson)
-///   Live    — a take is being recorded right now (the single live red dot on screen)
+/// A compact capsule of mutually exclusive choices: the stage lens (Stage | Piano | Fretboard) and
+/// Solo Glow's visualizer (Piano | Fretboard) are the same control, so they read as the same idea.
+struct SegmentedPill<Value: Hashable>: View {
+    struct Segment {
+        let value: Value
+        let title: String
+        let symbol: String
+        let help: String
+    }
+
+    let segments: [Segment]
+    let selection: Value
+    var ink: Color = .white
+    var segmentHeight: CGFloat = 24
+    let select: (Value) -> Void
+    @Namespace private var space
+
+    var body: some View {
+        HStack(spacing: 2) {
+            ForEach(segments, id: \.value) { seg in
+                let selected = seg.value == selection
+                Button {
+                    withAnimation(.spring(response: 0.32, dampingFraction: 0.84)) { select(seg.value) }
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: seg.symbol)
+                            .font(.system(size: 11, weight: .bold))
+                        Text(seg.title)
+                            .font(.system(size: 12, weight: .bold, design: .rounded))
+                    }
+                    .foregroundStyle(selected ? Color.black.opacity(0.88) : ink.opacity(0.80))
+                    .padding(.horizontal, 12)
+                    .frame(height: segmentHeight)
+                    .background {
+                        if selected {
+                            Capsule().fill(ink.opacity(0.92))
+                                .matchedGeometryEffect(id: "segment", in: space)
+                        }
+                    }
+                    .contentShape(Capsule())
+                }
+                .buttonStyle(StagePressStyle())
+                .help(seg.help)
+                .accessibilityLabel(Text(seg.title))
+                .accessibilityAddTraits(selected ? .isSelected : [])
+            }
+        }
+        .padding(3)
+        .background(Capsule().fill(Color.black.opacity(0.30)))
+        .overlay(Capsule().strokeBorder(StageTheme.hairline, lineWidth: 1))
+        .fixedSize()
+    }
+}
+
+/// Recording has three honest states that can be told apart from across the room:
+///   Off     — a hollow neutral ring on plain glass, muted "Rec Off": nothing will be recorded
+///   Armed   — a soft muted-crimson dot on a neutral capsule: the next take is recorded
+///   Live    — one crisp red dot (slow breath) on a dark neutral surface: a take is being written right now
+/// The pill itself never wears a red border or fill: Stop is the only crimson surface on screen.
 struct RecPill: View {
     let isOn: Bool
     /// True only while audio is actually being written (jamming or Solo Glow, with recording on).
@@ -343,33 +399,50 @@ struct RecPill: View {
 
     var body: some View {
         let recording = isOn && live
+        let dot = height * 0.34
         Button(action: { if !locked { action() } }) {
             HStack(spacing: 6) {
                 ZStack {
                     if recording {
-                        Circle().fill(StageTheme.recordRed)
-                            .frame(width: height * 0.30, height: height * 0.30)
+                        TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { timeline in
+                            let phase = timeline.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 1.4) / 1.4
+                            let breath = 0.5 - 0.5 * cos(phase * 2.0 * .pi)
+                            ZStack {
+                                Circle().fill(StageTheme.recordRed.opacity(0.22 - 0.14 * breath))
+                                    .frame(width: dot * (1.34 + 0.34 * breath), height: dot * (1.34 + 0.34 * breath))
+                                Circle().fill(Color(red: 1.0, green: 0.27, blue: 0.27))
+                                    .frame(width: dot, height: dot)
+                            }
+                        }
+                    } else if isOn {
+                        Circle().strokeBorder(ink.opacity(0.30), lineWidth: 1.2)
+                            .frame(width: dot * 1.56, height: dot * 1.56)
+                        Circle().fill(StageTheme.armedRose.opacity(0.88))
+                            .frame(width: dot * 0.86, height: dot * 0.86)
                     } else {
-                        Circle().strokeBorder(isOn ? StageTheme.recordRed.opacity(0.62) : ink.opacity(0.50), lineWidth: 1.5)
-                            .frame(width: height * 0.36, height: height * 0.36)
+                        Circle().strokeBorder(ink.opacity(0.42), lineWidth: 1.4)
+                            .frame(width: dot * 1.08, height: dot * 1.08)
                     }
                 }
-                .frame(width: height * 0.40, height: height * 0.40)
+                .frame(width: height * 0.56, height: height * 0.56)
                 Text(recording ? "Recording" : "Rec")
                     .font(.system(size: height * 0.45, weight: .bold, design: .rounded))
-                    .foregroundStyle(ink.opacity(isOn ? 0.92 : 0.74))
+                    .foregroundStyle(ink.opacity(isOn ? 0.94 : 0.62))
                 if !recording {
                     Text(isOn ? "Armed" : "Off")
                         .font(.system(size: height * 0.38, weight: .heavy, design: .rounded))
-                        .foregroundStyle(ink.opacity(isOn ? 0.74 : 0.62))
+                        .foregroundStyle(ink.opacity(isOn ? 0.72 : 0.50))
                 }
             }
             .padding(.horizontal, height * 0.42)
             .frame(height: height)
-            .calmPill(tint: recording ? StageTheme.recordRed : (isOn ? ink : nil))
+            .background(Capsule().fill(Color.white.opacity(recording ? 0.055 : (isOn ? 0.04 : 0.0))))
+            .background(Capsule().fill(Color.black.opacity(recording ? 0.46 : 0.30)))
+            .overlay(Capsule().strokeBorder(isOn ? Color.white.opacity(0.16) : StageTheme.hairline, lineWidth: 1))
             .contentShape(Capsule())
         }
         .buttonStyle(StagePressStyle(scale: locked ? 1.0 : 0.95))
+        .help(recording ? "Recording this take" : (isOn ? "Armed: the next take will be recorded" : "Off: nothing will be recorded"))
         .accessibilityLabel(Text(recording ? "Recording" : (isOn ? "Recording armed" : "Recording off")))
     }
 }
@@ -384,13 +457,15 @@ struct StageSlider: View {
     var dimmed: Bool = false
     var notch: Double? = nil
     var height: CGFloat = 16
+    /// Thumb diameter; derived from `height` when nil.
+    var knobSize: CGFloat? = nil
 
     var body: some View {
         GeometryReader { geo in
             let w = max(1, geo.size.width)
             let span = range.upperBound - range.lowerBound
             let frac = CGFloat(min(1.0, max(0.0, (value - range.lowerBound) / span)))
-            let knob: CGFloat = min(12, max(9, height * 0.8))
+            let knob: CGFloat = knobSize ?? min(12, max(9, height * 0.8))
             ZStack(alignment: .leading) {
                 Capsule()
                     .fill(Color.white.opacity(0.13))
@@ -400,9 +475,10 @@ struct StageSlider: View {
                     .frame(width: max(3, knob / 2 + frac * (w - knob)), height: 3)
                 if let n = notch {
                     let nf = CGFloat((n - range.lowerBound) / span)
+                    // The detent tick stands a hair taller than the thumb, so "parked at unity" is still visible.
                     Capsule()
-                        .fill(Color.white.opacity(0.42))
-                        .frame(width: 1.5, height: 8)
+                        .fill(Color.white.opacity(0.46))
+                        .frame(width: 1.5, height: knob + 4)
                         .offset(x: knob / 2 + nf * (w - knob) - 0.75)
                 }
                 Circle()

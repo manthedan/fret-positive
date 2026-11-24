@@ -171,16 +171,6 @@ final class StageSignal: @unchecked Sendable {
         mood = .groove
     }
 
-    /// Bar / beat position right now on the live clock (nil when not jamming). Main-actor conductor uses this.
-    func livePosition() -> (barIdx: Int, beatInBar: Double, beatSec: Double)? {
-        let t = Self.now()
-        lock.lock(); defer { lock.unlock() }
-        guard clock == .live else { return nil }
-        let beats = max(0.0, (t - anchorUptime) / beatSec)
-        let bar = Int(beats / 4.0)
-        return (bar, beats - Double(bar) * 4.0, beatSec)
-    }
-
     // MARK: Writers
 
     func ingestEar(level: Double, onset: Bool, onsetStrength: Double, role newRole: Int, pitchMidi newPitch: Int?, pitchConf: Double) {

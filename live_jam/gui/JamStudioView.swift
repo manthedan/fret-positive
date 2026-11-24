@@ -4,11 +4,13 @@ import AppKit
 
 // MARK: - Main Studio Window (v2.0)
 //
-// One stage, three clean modes, zero reflow:
+// One stage, three lenses, zero reflow:
 //
 //   Stage        top bar · stage bar · soundhole (≈ 60%) · narration · dock (chart · setup/cues · active players)
-//   Piano Glow   exactly the same frame, with the Rousseau piano in place of the soundhole
-//   Solo Glow    the piano takes ≈ 85% of the window; the dock collapses into one 58 pt footer
+//   Piano        exactly the same frame, with the Rousseau piano in place of the soundhole
+//   Fretboard    exactly the same frame again, with the vibrating six-string neck
+//   Solo Glow    the piano or the fretboard takes ≈ 85% of the window; the dock collapses into one 58 pt
+//                footer that carries the mic meter and the Piano | Fretboard toggle
 //
 // The dock stays ≤ 30% of the window in Idle and Jamming, and its slots never change height.
 
@@ -30,10 +32,10 @@ struct JamStudioView: View {
                 .animation(.easeInOut(duration: 0.7), value: theme.style)
                 .ignoresSafeArea()
 
-                VStack(spacing: 8) {
-                    // Top chrome is one tight block (top bar + stage bar, 4 pt apart) so the stage — and the
-                    // rising ribbons in Piano Glow — get every point of height the window can spare.
-                    VStack(spacing: 4) {
+                VStack(spacing: 7) {
+                    // Top chrome is one tight block (top bar + stage bar, 3 pt apart) so the stage — and the
+                    // rising ribbons in the Piano and Fretboard lenses — get every point of height the window can spare.
+                    VStack(spacing: 3) {
                         TopBar(vm: vm, width: window.size.width)
                         if !solo {
                             StageBar(vm: vm)
@@ -44,14 +46,19 @@ struct JamStudioView: View {
                             .transition(.move(edge: .top).combined(with: .opacity))
                     }
                     if solo {
-                        RousseauStageView(vm: vm, vis: vm.rousseauVis)
+                        // Piano ⇄ Fretboard is only a change of picture: the mic, the tracker and the take
+                        // keep running, and both stages draw the same notes from the same state.
+                        glowStage(vm.soloVisualizer)
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            .animation(.easeOut(duration: 0.2), value: vm.soloVisualizer)
                         SoloFooter(vm: vm)
                     } else {
                         stage
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
                         NarrationStrip(vm: vm)
-                        ChartLane(vm: vm, maxVisibleRows: window.size.height >= 790 ? 2 : 1)
+                        // Long charts are phrased four bars to a row: a 12-bar blues shows all three rows and,
+                        // at the default window, sixteen bars show all four; anything longer scrolls with the bar you are on.
+                        ChartLane(vm: vm, maxVisibleRows: window.size.height >= 840 ? 4 : (window.size.height >= 760 ? 3 : 2))
                         deck(compact: window.size.width < 1180)
                         BandRow(vm: vm, compact: window.size.width < 1180)
                     }
@@ -95,14 +102,25 @@ struct JamStudioView: View {
         }
     }
 
-    /// The stage frame: soundhole or piano, same size either way (one click, zero reflow).
+    /// The stage frame: soundhole, piano or fretboard — the same size every way (one click, zero reflow).
     @ViewBuilder
     private var stage: some View {
-        if vm.showsPianoGlow {
-            RousseauStageView(vm: vm, vis: vm.rousseauVis)
-                .transition(.opacity)
+        if let visualizer = vm.stageVisualizer {
+            glowStage(visualizer)
         } else {
             HeroStage(vm: vm)
+                .transition(.opacity)
+        }
+    }
+
+    @ViewBuilder
+    private func glowStage(_ visualizer: SoloVisualizerMode) -> some View {
+        switch visualizer {
+        case .piano:
+            RousseauStageView(vm: vm, vis: vm.rousseauVis)
+                .transition(.opacity)
+        case .fretboard:
+            FretboardGlowView(vm: vm, vis: vm.rousseauVis)
                 .transition(.opacity)
         }
     }
@@ -179,15 +197,15 @@ struct TopBar: View {
     @Namespace private var tabSpace
     @State private var showRoute = false
 
-    static let height: CGFloat = 36
+    static let height: CGFloat = 34
 
     var body: some View {
         let theme = vm.theme
         // The centre piece lives in its own ZStack layer, pinned to the window midpoint: nothing on either
         // side can push it. Underneath, brand and route share the leftover space equally around an invisible
-        // twin of the centre piece, and the route capsule steps down to a shorter form when its half is tight.
+        // twin of the centre piece, and the route capsule sheds parts (never letters) when its half is tight.
         ZStack {
-            HStack(spacing: 10) {
+            HStack(spacing: TopBar.rowSpacing) {
                 brand(theme: theme)
                     .frame(maxWidth: .infinity, alignment: .leading)
                 // Always the tabs' width, even in Solo Glow, so the route capsule keeps one form across modes.
@@ -199,6 +217,7 @@ struct TopBar: View {
                     routeCapsule(theme: theme)
                     shortcutsButton(theme: theme)
                 }
+                .padding(.leading, TopBar.tabClearance - TopBar.rowSpacing)
                 .frame(maxWidth: .infinity, alignment: .trailing)
             }
             center(theme: theme)
@@ -213,7 +232,7 @@ struct TopBar: View {
                 Circle().fill(theme.accent.opacity(0.85)).frame(width: 4, height: 4)
             }
             .frame(width: 16, height: 16)
-            Text("Live Jam")
+            Text("Fret Positive")
                 .font(.system(size: 13, weight: .bold, design: .rounded))
                 .foregroundStyle(theme.ink.opacity(0.90))
                 .fixedSize()
@@ -222,11 +241,23 @@ struct TopBar: View {
         .accessibilityHidden(true)
     }
 
-    /// Band styles while there is a band to choose; one serene line while it is just you and the guitar.
+    /// Band styles while there is a band to choose. In Solo Glow the same spot names the mode and carries
+    /// its lens (Piano | Fretboard): what you look at is always chosen from the top of the window, never
+    /// from the footer.
     @ViewBuilder
     private func center(theme: StageTheme) -> some View {
         if vm.phase == .soloMonitor {
-            soloLabel(theme: theme)
+            HStack(spacing: 12) {
+                soloLabel(theme: theme)
+                SegmentedPill(
+                    segments: SoloVisualizerMode.allCases.map {
+                        .init(value: $0, title: $0.label, symbol: $0.symbol, help: $0.help)
+                    },
+                    selection: vm.soloVisualizer,
+                    ink: theme.ink,
+                    segmentHeight: 22
+                ) { vm.soloVisualizer = $0 }
+            }
         } else {
             venueTabs(theme: theme, ghost: false)
         }
@@ -240,12 +271,14 @@ struct TopBar: View {
             Text("Solo Glow")
                 .font(.system(size: 13, weight: .bold, design: .rounded))
                 .foregroundStyle(theme.ink.opacity(0.94))
-            Text("·")
-                .font(.system(size: 13, weight: .bold, design: .rounded))
-                .foregroundStyle(theme.ink.opacity(0.50))
-            Text("Guitar Only")
-                .font(.system(size: 13, weight: .medium, design: .rounded))
-                .foregroundStyle(theme.ink.opacity(0.78))
+            if width >= 1240 {
+                Text("·")
+                    .font(.system(size: 13, weight: .bold, design: .rounded))
+                    .foregroundStyle(theme.ink.opacity(0.50))
+                Text("Guitar Only")
+                    .font(.system(size: 13, weight: .medium, design: .rounded))
+                    .foregroundStyle(theme.ink.opacity(0.78))
+            }
         }
         .fixedSize()
         .frame(height: 32)
@@ -295,24 +328,43 @@ struct TopBar: View {
         .opacity(locked ? 0.82 : 1.0)
     }
 
-    // MARK: Audio route capsule — one calm sentence: mic → output · BT-safe shield · latency
+    // MARK: Audio route capsule — one calm sentence: mic → output · Couch · BT Safe · latency
+    //
+    // Three states, three distinct marks (never two green ticks side by side):
+    //   • `🛡 Couch`    warm amber  — the Speaker-Bleed Guard (Couch Mode) is shaping the mic
+    //   • `🛡 BT Safe`  emerald shield, no tick — a Bluetooth mic was bypassed, headphones stay hi-fi
+    //   • `✓ 24 ms`    the one tick — latency is measured; an estimate reads `~145 ms` in warm amber
+    //
+    // A device is called the same thing in every state (`MacBook Mic`, `MacBook Speakers`): names are
+    // never re-abbreviated to make room. When the half beside the centred tabs is tight the sentence
+    // sheds whole parts instead — the latency read-out, then the badge words, then the mic — and the
+    // capsule always stays `tabClearance` clear of the tabs.
+
+    /// Minimum clear space between the centred venue tabs and the route capsule.
+    static let tabClearance: CGFloat = 24
+    /// The underlying row's own spacing, which already separates the (ghost) tabs from the route group.
+    static let rowSpacing: CGFloat = 10
 
     /// How much of the route sentence fits in the space left beside the centred tabs.
     private enum RouteDetail {
-        case full          // Mic → Output · "BT mic bypassed" · latency
-        case shield        // Mic → Output · shield icon · latency
-        case tight         // the same with shorter names
-        case outputOnly    // Output · latency
+        case full          // Mic → Output · `Couch` / `BT Safe` · latency
+        case labelled      // Mic → Output · `Couch` / `BT Safe`
+        case icons         // Mic → Output · shield icons
+        case outputOnly    // Output · `Couch` / `BT Safe` — the last resort: its name may tail-truncate
     }
 
     private func routeCapsule(theme: StageTheme) -> some View {
         let avoided = vm.avoidedBluetoothMicName != nil
+        // In Solo Glow the footer already names the microphone beside the one real meter, and there is no
+        // band to stay in time with: the capsule says only where you are listening (output · BT shield).
+        let showMic = vm.phase != .soloMonitor
+        let guardNote = showsSpeakerGuard ? " Speaker-Bleed Guard (Couch Mode) is on." : ""
         return Button { showRoute.toggle() } label: {
             ViewThatFits(in: .horizontal) {
-                routeLabel(theme: theme, detail: .full)
-                routeLabel(theme: theme, detail: .shield)
-                routeLabel(theme: theme, detail: .tight)
-                routeLabel(theme: theme, detail: .outputOnly)
+                routeLabel(theme: theme, detail: .full, showMic: showMic)
+                routeLabel(theme: theme, detail: .labelled, showMic: showMic)
+                routeLabel(theme: theme, detail: .icons, showMic: showMic)
+                routeLabel(theme: theme, detail: .outputOnly, showMic: showMic)
             }
             .contentShape(Capsule())
         }
@@ -320,26 +372,25 @@ struct TopBar: View {
         .popover(isPresented: $showRoute, arrowEdge: .bottom) {
             AudioRoutePopover(vm: vm, close: { showRoute = false })
         }
-        .help(avoided
-              ? "Listening on \(vm.resolvedInputName), so \(vm.avoidedBluetoothMicName ?? "your headphones") stay in hi-fi stereo · \(vm.latencyLabel). Click for audio settings."
-              : "Mic \(vm.resolvedInputName) → \(vm.outputDeviceName) · \(vm.latencyLabel). Click for audio settings.")
+        .help((avoided
+              ? "Listening on \(vm.resolvedInputName), so \(vm.avoidedBluetoothMicName ?? "your headphones") stay in hi-fi stereo · \(vm.latencyLabel)."
+              : "Mic \(vm.resolvedInputName) → \(vm.outputDeviceName) · \(vm.latencyLabel).") + guardNote + " Click for audio settings.")
         .accessibilityLabel(Text("Audio route: \(vm.resolvedInputName) to \(vm.outputDeviceName), \(vm.latencyLabel)"))
     }
 
-    private func routeLabel(theme: StageTheme, detail: RouteDetail) -> some View {
-        let avoided = vm.avoidedBluetoothMicName != nil
+    /// The Speaker-Bleed Guard only matters where a band can bleed: never in Solo Glow.
+    private var showsSpeakerGuard: Bool { vm.couchMode && vm.phase != .soloMonitor }
+
+    private func routeLabel(theme: StageTheme, detail: RouteDetail, showMic: Bool = true) -> some View {
         // The three little bars ride the mic only while the band is live. In Solo Glow the footer carries
         // the one real meter, and at rest there is nothing to meter.
         let metering = vm.phase == .jamming || isCalibrating
         let listening = metering || vm.phase == .soloMonitor
-        let nameLimit = detail == .tight || detail == .outputOnly ? 12 : 18
-        return HStack(spacing: 8) {
-            if detail != .outputOnly {
+        let labelled = detail != .icons
+        return HStack(spacing: 6) {
+            if detail != .outputOnly, showMic {
                 MicLevelMini(signal: vm.signal, active: listening, metering: metering)
-                Text(TopBar.clipped(JamStudioViewModel.shortDeviceName(vm.resolvedInputName), nameLimit))
-                    .font(.system(size: 12, weight: .semibold, design: .rounded))
-                    .foregroundStyle(theme.ink.opacity(0.94))
-                    .lineLimit(1)
+                deviceName(vm.resolvedInputName, theme: theme)
                 Image(systemName: "arrow.right")
                     .font(.system(size: 9.5, weight: .heavy))
                     .foregroundStyle(theme.ink.opacity(0.74))
@@ -348,53 +399,64 @@ struct TopBar: View {
                 Image(systemName: outputSymbol)
                     .font(.system(size: 11, weight: .semibold))
                     .foregroundStyle(theme.ink.opacity(0.86))
-                Text(TopBar.clipped(JamStudioViewModel.shortDeviceName(vm.outputDeviceName), nameLimit))
-                    .font(.system(size: 12, weight: .semibold, design: .rounded))
-                    .foregroundStyle(theme.ink.opacity(0.94))
-                    .lineLimit(1)
+                deviceName(vm.outputDeviceName, theme: theme)
             }
-            if avoided {
-                if detail == .full {
-                    HStack(spacing: 4) {
-                        Image(systemName: "checkmark.shield.fill").font(.system(size: 9.5, weight: .bold))
-                        Text("BT mic bypassed").font(.system(size: 10.5, weight: .bold, design: .rounded))
+            // Statuses, not controls: the guard itself lives in the popover (`Speaker-Bleed Guard (Couch Mode)`).
+            if showsSpeakerGuard {
+                routeBadge(symbol: "shield.lefthalf.filled", label: labelled ? "Couch" : nil, tint: StageTheme.caution)
+            }
+            if vm.avoidedBluetoothMicName != nil {
+                routeBadge(symbol: "shield.fill", label: labelled ? "BT Safe" : nil, tint: StageTheme.emerald)
+            }
+            if detail == .full, vm.phase != .soloMonitor {
+                Rectangle().fill(Color.white.opacity(0.16)).frame(width: 1, height: 13)
+                HStack(spacing: 4) {
+                    if vm.hasCalibrated {
+                        Image(systemName: "checkmark").font(.system(size: 8.5, weight: .heavy))
+                            .foregroundStyle(theme.ink.opacity(0.92))
                     }
-                    .foregroundStyle(StageTheme.emerald)
-                    .padding(.horizontal, 7)
-                    .frame(height: 18)
-                    .background(Capsule().fill(StageTheme.emerald.opacity(0.13)))
-                    .overlay(Capsule().strokeBorder(StageTheme.emerald.opacity(0.30), lineWidth: 1))
-                } else {
-                    Image(systemName: "checkmark.shield.fill")
-                        .font(.system(size: 10.5, weight: .bold))
-                        .foregroundStyle(StageTheme.emerald)
+                    // Measured: plain ink. Still the route's estimate: warm amber, an invitation to calibrate.
+                    Text(vm.latencyShortLabel)
+                        .font(.system(size: 11.5, weight: .bold, design: .rounded))
+                        .monospacedDigit()
+                        .foregroundStyle(vm.hasCalibrated ? theme.ink.opacity(0.92) : StageTheme.caution)
+                        .fixedSize()
                 }
-            }
-            Rectangle().fill(Color.white.opacity(0.16)).frame(width: 1, height: 13)
-            HStack(spacing: 4) {
-                if vm.hasCalibrated {
-                    Image(systemName: "checkmark").font(.system(size: 8.5, weight: .heavy))
-                        .foregroundStyle(StageTheme.emerald)
-                }
-                Text(vm.latencyShortLabel)
-                    .font(.system(size: 11.5, weight: .bold, design: .rounded))
-                    .monospacedDigit()
-                    .foregroundStyle(theme.ink.opacity(0.88))
             }
             Image(systemName: "chevron.down")
                 .font(.system(size: 8.5, weight: .heavy))
                 .foregroundStyle(theme.ink.opacity(0.70))
         }
-        .padding(.horizontal, 11)
+        .padding(.horizontal, 10)
         .frame(height: 28)
-        .fixedSize()
+        // Every form but the last has an exact width for `ViewThatFits`; the last may squeeze its name.
+        .fixedSize(horizontal: detail != .outputOnly, vertical: true)
         .background(Capsule().fill(Color.black.opacity(0.30)))
         .overlay(Capsule().strokeBorder(StageTheme.hairline, lineWidth: 1))
     }
 
-    /// Long device names are shortened in the string itself, so every capsule form has an exact width.
-    private static func clipped(_ name: String, _ limit: Int) -> String {
-        name.count > limit ? String(name.prefix(limit - 1)).trimmingCharacters(in: .whitespaces) + "…" : name
+    /// One name per device, everywhere (`shortDeviceName`); only an unusually long third-party name is
+    /// capped, with a tail ellipsis.
+    private func deviceName(_ raw: String, theme: StageTheme) -> some View {
+        Text(JamStudioViewModel.shortDeviceName(raw))
+            .font(.system(size: 12, weight: .semibold, design: .rounded))
+            .foregroundStyle(theme.ink.opacity(0.94))
+            .lineLimit(1)
+            .truncationMode(.tail)
+            .frame(maxWidth: 150)
+    }
+
+    /// `🛡 Couch` / `🛡 BT Safe`: the same quiet mark in two colours — a shield, and its word where there is room.
+    private func routeBadge(symbol: String, label: String?, tint: Color) -> some View {
+        HStack(spacing: 3.5) {
+            Image(systemName: symbol).font(.system(size: 9.5, weight: .bold))
+            if let label = label {
+                Text(label).font(.system(size: 10.5, weight: .bold, design: .rounded))
+            }
+        }
+        .foregroundStyle(tint)
+        .fixedSize()
+        .accessibilityHidden(true)
     }
 
     private var isCalibrating: Bool {
@@ -485,7 +547,7 @@ struct AudioRoutePopover: View {
                          symbol: "wand.and.stars", enabled: idle) { vm.selectInputDevice(nil) }
                 ForEach(vm.availableInputDevices) { dev in
                     inputRow(theme: theme, selected: vm.selectedInputDeviceID == dev.id,
-                             title: dev.name,
+                             title: JamStudioViewModel.shortDeviceName(dev.name),
                              detail: dev.isBluetooth ? "Bluetooth — drops your headphones to call quality" : (dev.isBuiltIn ? "Built-in" : "External"),
                              symbol: dev.isBluetooth ? "headphones" : "mic", enabled: idle) { vm.selectInputDevice(dev.id) }
                 }
@@ -494,6 +556,7 @@ struct AudioRoutePopover: View {
                         .font(.system(size: 11, weight: .medium, design: .rounded))
                         .foregroundStyle(theme.ink.opacity(0.74))
                 }
+                inputLevelRow(theme: theme, idle: idle)
             }
 
             // System output: a read-out, not a picker — macOS decides where the band plays, so this row is
@@ -504,6 +567,22 @@ struct AudioRoutePopover: View {
                     Text("(macOS Sound)")
                         .font(.system(size: 10.5, weight: .medium, design: .rounded))
                         .foregroundStyle(theme.ink.opacity(0.66))
+                    Spacer(minLength: 8)
+                    Button {
+                        if let url = URL(string: "x-apple.systempreferences:com.apple.Sound-Settings.extension") {
+                            NSWorkspace.shared.open(url)
+                        }
+                    } label: {
+                        HStack(spacing: 3) {
+                            Text("Sound Settings")
+                            Image(systemName: "arrow.up.right").font(.system(size: 8.5, weight: .heavy))
+                        }
+                        .font(.system(size: 11, weight: .semibold, design: .rounded))
+                        .foregroundStyle(theme.accent.opacity(0.94))
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(StagePressStyle())
+                    .help("Choose where the band plays in macOS Sound settings")
                 }
                 HStack(alignment: .top, spacing: 10) {
                     Image(systemName: vm.isBluetooth ? "headphones" : "hifispeaker.fill")
@@ -511,7 +590,7 @@ struct AudioRoutePopover: View {
                         .foregroundStyle(theme.ink.opacity(0.80))
                         .frame(width: 22)
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(vm.outputDeviceName)
+                        Text(JamStudioViewModel.shortDeviceName(vm.outputDeviceName))
                             .font(.system(size: 12.5, weight: .semibold, design: .rounded))
                             .foregroundStyle(theme.ink)
                             .lineLimit(1)
@@ -521,7 +600,7 @@ struct AudioRoutePopover: View {
                             .lineLimit(2)
                             .fixedSize(horizontal: false, vertical: true)
                         if let bt = vm.avoidedBluetoothMicName {
-                            Label("BT mic bypassed — \(bt) stays in hi-fi stereo", systemImage: "checkmark.shield.fill")
+                            Label("BT Safe — \(bt) mic bypassed, stays in hi-fi stereo", systemImage: "shield.fill")
                                 .font(.system(size: 11, weight: .semibold, design: .rounded))
                                 .foregroundStyle(StageTheme.emerald)
                                 .padding(.top, 2)
@@ -531,6 +610,7 @@ struct AudioRoutePopover: View {
                 }
                 .padding(.horizontal, 10)
                 .accessibilityElement(children: .combine)
+                speakerGuardRow(theme: theme)
             }
 
             VStack(alignment: .leading, spacing: 6) {
@@ -545,7 +625,7 @@ struct AudioRoutePopover: View {
                         Text(vm.latencyLabel)
                             .font(.system(size: 13, weight: .bold, design: .rounded))
                             .monospacedDigit()
-                            .foregroundStyle(theme.ink)
+                            .foregroundStyle(vm.hasCalibrated ? theme.ink : StageTheme.caution)
                             .lineLimit(1)
                             .fixedSize()
                     }
@@ -595,6 +675,107 @@ struct AudioRoutePopover: View {
         .frame(width: 470)
         .background(theme.baseTop)
         .preferredColorScheme(.dark)
+        .onDisappear { vm.stopMicTest() }
+    }
+
+    /// A quick "is the guitar reaching the Mac?" check. The bar rides the open mic during a jam, Solo Glow
+    /// or calibration; at rest, Test Mic opens the mic alone — no band, nothing recorded.
+    private func inputLevelRow(theme: StageTheme, idle: Bool) -> some View {
+        let live = vm.isInputLevelLive
+        return HStack(spacing: 10) {
+            Image(systemName: "waveform")
+                .font(.system(size: 12.5, weight: .semibold))
+                .foregroundStyle(live ? StageTheme.emerald : theme.ink.opacity(0.80))
+                .frame(width: 22)
+            VStack(alignment: .leading, spacing: 5) {
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Text("Input Level")
+                        .font(.system(size: 12.5, weight: .semibold, design: .rounded))
+                        .foregroundStyle(theme.ink)
+                    Text("·")
+                        .font(.system(size: 12.5, weight: .heavy, design: .rounded))
+                        .foregroundStyle(theme.ink.opacity(0.46))
+                    Text(live ? (vm.isMicTesting ? "strum — the bar should dance" : "live") : "press Test Mic and strum")
+                        .font(.system(size: 11, weight: .medium, design: .rounded))
+                        .foregroundStyle(theme.ink.opacity(0.72))
+                        .lineLimit(1)
+                }
+                GeometryReader { geo in
+                    MicLevelBar(signal: vm.signal, width: geo.size.width, height: 7, active: live)
+                }
+                .frame(height: 7)
+            }
+            if idle {
+                Button { vm.toggleMicTest() } label: {
+                    // One calm neutral button in both states: the dancing bar is the only thing that turns green.
+                    HStack(spacing: 5) {
+                        Image(systemName: vm.isMicTesting ? "stop.fill" : "mic.fill").font(.system(size: vm.isMicTesting ? 8.5 : 9.5, weight: .bold))
+                        Text(vm.isMicTesting ? "Stop Test" : "Test Mic").font(.system(size: 11.5, weight: .bold, design: .rounded))
+                            .lineLimit(1)
+                            .fixedSize()
+                    }
+                    .foregroundStyle(theme.ink.opacity(0.94))
+                    .frame(width: 96, height: 26)
+                    .background(Capsule().fill(Color.white.opacity(vm.isMicTesting ? 0.14 : 0.09)))
+                    .overlay(Capsule().strokeBorder(vm.isMicTesting ? Color.white.opacity(0.30) : StageTheme.hairline, lineWidth: 1))
+                    .contentShape(Capsule())
+                }
+                .buttonStyle(StagePressStyle())
+                .help(vm.isMicTesting ? "Close the microphone" : "Open the microphone for a moment to check its level — nothing is recorded")
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Color.black.opacity(0.22)))
+        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(StageTheme.hairline, lineWidth: 1))
+        .padding(.top, 2)
+    }
+
+    /// Speaker-Bleed Guard (Couch Mode): the one routing decision that used to sit on the stage.
+    private func speakerGuardRow(theme: StageTheme) -> some View {
+        let on = vm.couchMode
+        let locked = !vm.canChangeCouchMode
+        return Button { vm.toggleCouchMode() } label: {
+            HStack(alignment: .center, spacing: 10) {
+                Image(systemName: on ? "shield.lefthalf.filled" : "shield")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(on ? StageTheme.caution : theme.ink.opacity(0.80))
+                    .frame(width: 22)
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(alignment: .firstTextBaseline, spacing: 5) {
+                        Text("Speaker-Bleed Guard")
+                            .font(.system(size: 12.5, weight: .semibold, design: .rounded))
+                            .foregroundStyle(theme.ink)
+                        Text("(Couch Mode)")
+                            .font(.system(size: 11, weight: .medium, design: .rounded))
+                            .foregroundStyle(theme.ink.opacity(0.66))
+                    }
+                    Text(locked
+                         ? "Set for this jam — stop to change it."
+                         : "Raises the pick gate and trims the band when you play through the Mac’s speakers — no bleed into the mic.")
+                        .font(.system(size: 11, weight: .medium, design: .rounded))
+                        .foregroundStyle(theme.ink.opacity(0.76))
+                        .multilineTextAlignment(.leading)
+                        .lineLimit(3)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer(minLength: 6)
+                StageSwitch(isOn: on, tint: StageTheme.caution)
+                    .opacity(locked ? 0.55 : 1.0)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
+            .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Color.white.opacity(on ? 0.07 : 0.04)))
+            .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(on ? StageTheme.caution.opacity(0.30) : StageTheme.hairline, lineWidth: 1))
+            .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        }
+        .buttonStyle(StagePressStyle(scale: locked ? 1.0 : 0.985))
+        .animation(.easeOut(duration: 0.15), value: on)
+        .help(locked ? "Stop the jam to change the Speaker-Bleed Guard" : (on ? "Turn the Speaker-Bleed Guard off (headphones or an interface)" : "Turn the Speaker-Bleed Guard on (playing through the Mac’s speakers)"))
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(Text("Speaker-Bleed Guard, Couch Mode"))
+        .accessibilityValue(Text(on ? "On" : "Off"))
+        .accessibilityAddTraits(.isButton)
     }
 
     private var outputDetail: String {
@@ -602,7 +783,9 @@ struct AudioRoutePopover: View {
             return "Bluetooth — the band is delayed to match. Calibrate once for a tight pocket."
         }
         if vm.outputDeviceName.localizedCaseInsensitiveContains("Speakers") {
-            return "Built-in speakers — Couch Mode guards against the band bleeding into the mic."
+            return vm.couchMode
+                ? "Built-in speakers — the guard below keeps the band out of the mic."
+                : "Built-in speakers — turn the guard on below so the band can’t bleed into the mic."
         }
         return "Wired, low-latency output."
     }
@@ -641,6 +824,30 @@ struct AudioRoutePopover: View {
     }
 }
 
+/// A drawn on/off switch in the stage's own light (popover rows; never an AppKit control): a crisp
+/// white knob that slides across a deep warm track when on, and rests on a quiet grey one when off.
+struct StageSwitch: View {
+    let isOn: Bool
+    var tint: Color = StageTheme.emerald
+
+    var body: some View {
+        Capsule()
+            .fill(isOn ? tint : Color.white.opacity(0.14))
+            // Deepen the lit track so the white knob keeps a clean edge against it.
+            .overlay(Capsule().fill(Color.black.opacity(isOn ? 0.26 : 0.0)))
+            .overlay(Capsule().strokeBorder(isOn ? tint.opacity(0.70) : Color.white.opacity(0.22), lineWidth: 1))
+            .frame(width: 36, height: 21)
+            .overlay(alignment: isOn ? .trailing : .leading) {
+                Circle()
+                    .fill(Color.white.opacity(isOn ? 1.0 : 0.82))
+                    .frame(width: 15, height: 15)
+                    .shadow(color: .black.opacity(0.45), radius: 1.5, y: 0.5)
+                    .padding(.horizontal, 3)
+            }
+            .accessibilityHidden(true)
+    }
+}
+
 // MARK: - Keyboard Shortcut Sheet
 
 struct ShortcutSheet: View {
@@ -652,33 +859,42 @@ struct ShortcutSheet: View {
         let text: String
     }
 
-    private let jam: [Row] = [
-        Row(keys: ["space"], text: "Start · nod to the band"),
-        Row(keys: ["esc"], text: "Stop"),
-        Row(keys: ["B"], text: "Breakdown on the next bar"),
-        Row(keys: ["E"], text: "Shared ending"),
-        Row(keys: ["R"], text: "Forget my riff"),
-    ]
-    private let stage: [Row] = [
-        Row(keys: ["P"], text: "Stage ⇄ Piano Glow"),
-        Row(keys: ["S"], text: "Solo Glow (guitar only)"),
-        Row(keys: ["G"], text: "Fret diagrams on / off"),
-        Row(keys: ["1", "–", "5"], text: "Mute a player, left to right"),
-    ]
+    // Four short sections in two even columns, in the order a session runs:
+    //   left  — SETTING UP (it ends with the key that starts the band) · THE BAND
+    //   right — WHILE JAMMING · THE STAGE
     private let setup: [Row] = [
+        Row(keys: ["⌘1", "–", "⌘4"], text: "Switch venue style"),
         Row(keys: ["T"], text: "Tap tempo"),
         Row(keys: ["↑", "↓"], text: "Tempo ±1  (⇧ for ±5)"),
-        Row(keys: ["⌘1", "–", "⌘4"], text: "Switch venue style"),
         Row(keys: ["⌘E"], text: "Type the chart"),
         Row(keys: ["⌘O"], text: "Learn chords from audio"),
         Row(keys: ["⌘K"], text: "Calibrate latency"),
         Row(keys: ["⌘R"], text: "Record sessions on / off"),
+        Row(keys: ["space"], text: "Start the jam"),
+    ]
+    private let band: [Row] = [
+        Row(keys: ["1", "–", "5"], text: "Mute a player, left to right"),
+        Row(keys: ["⇧1", "–", "⇧5"], text: "Solo a player"),
+    ]
+    private let jam: [Row] = [
+        // Named exactly as the cue pads name them.
+        Row(keys: ["space", "N"], text: "Nod — ask the band to answer"),
+        Row(keys: ["B"], text: "Breakdown — drop to a hush"),
+        Row(keys: ["E"], text: "Shared Ending — land it together"),
+        Row(keys: ["R"], text: "Reset Riff — forget my riff"),
+        Row(keys: ["esc"], text: "Stop"),
+    ]
+    private let stage: [Row] = [
+        Row(keys: ["P"], text: "Cycle Stage / Piano / Fretboard\nSolo: Piano ⇄ Fretboard"),
+        Row(keys: ["S"], text: "Solo Glow (guitar only)"),
+        Row(keys: ["G"], text: "Fret diagrams on / off"),
     ]
 
     var body: some View {
         let theme = vm.theme
         ZStack {
-            Color.black.opacity(0.60)
+            // A deep scrim: the sheet is the only thing to read while it is up.
+            Color.black.opacity(0.76)
                 .ignoresSafeArea()
                 .onTapGesture { vm.showShortcuts = false }
             VStack(alignment: .leading, spacing: 16) {
@@ -688,17 +904,34 @@ struct ShortcutSheet: View {
                         .foregroundStyle(theme.ink)
                     Spacer()
                     Keycap(label: "esc", ink: theme.ink, size: 10)
+                    Button { vm.showShortcuts = false } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 10, weight: .heavy))
+                            .foregroundStyle(theme.ink.opacity(0.86))
+                            .frame(width: 24, height: 24)
+                            .background(Circle().fill(Color.white.opacity(0.10)))
+                            .overlay(Circle().strokeBorder(StageTheme.hairline, lineWidth: 1))
+                            .contentShape(Circle())
+                    }
+                    .buttonStyle(StagePressStyle(scale: 0.90))
+                    .help("Close (Esc)")
+                    .accessibilityLabel(Text("Close shortcuts"))
                 }
                 HStack(alignment: .top, spacing: 28) {
-                    VStack(alignment: .leading, spacing: 16) {
-                        section("WHILE JAMMING", rows: jam, theme: theme)
-                        section("THE STAGE & THE BAND", rows: stage, theme: theme)
+                    VStack(alignment: .leading, spacing: 18) {
+                        section("SETTING UP", rows: setup, theme: theme)
+                        section("THE BAND", rows: band, theme: theme)
                     }
-                    section("SETTING UP", rows: setup, theme: theme)
+                    Rectangle().fill(StageTheme.hairline).frame(width: 1)
+                    VStack(alignment: .leading, spacing: 18) {
+                        section("WHILE JAMMING", rows: jam, theme: theme)
+                        section("THE STAGE", rows: stage, theme: theme)
+                    }
                 }
+                .fixedSize(horizontal: false, vertical: true)
             }
             .padding(24)
-            .frame(width: 720)
+            .frame(width: 760)
             .background(RoundedRectangle(cornerRadius: 20, style: .continuous).fill(theme.baseTop))
             .stagePanel(cornerRadius: 20)
             .shadow(color: .black.opacity(0.5), radius: 40, y: 12)
@@ -709,7 +942,7 @@ struct ShortcutSheet: View {
         VStack(alignment: .leading, spacing: 8) {
             Text(title).stageLabel(theme.accent, size: 10)
             ForEach(rows) { row in
-                HStack(spacing: 10) {
+                HStack(alignment: .firstTextBaseline, spacing: 10) {
                     HStack(spacing: 3) {
                         ForEach(row.keys, id: \.self) { k in
                             if k == "–" {
@@ -719,11 +952,13 @@ struct ShortcutSheet: View {
                             }
                         }
                     }
-                    .frame(width: 124, alignment: .leading)
+                    .frame(width: 112, alignment: .leading)
                     Text(row.text)
                         .font(.system(size: 12.5, weight: .medium, design: .rounded))
                         .foregroundStyle(theme.ink.opacity(0.90))
-                        .lineLimit(1)
+                        .lineLimit(2)
+                        .lineSpacing(2)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
             }
         }
