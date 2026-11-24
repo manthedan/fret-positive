@@ -288,7 +288,7 @@ final class PolyphonicGuitarTracker {
             odfWriteIdx = (odfWriteIdx + 1) % ringN
             if odfCount < ringN { odfCount += 1 }
 
-            let quietFloor = max(noiseFloorRMS * 0.9, 0.004)
+            let quietFloor = max(noiseFloorRMS * 0.70, 0.0022)
             if odfCount >= 5 && hopRMS >= quietFloor {
                 let valC = odfRing[idxC]
                 let valPrev = odfRing[idxPrev]
@@ -322,7 +322,7 @@ final class PolyphonicGuitarTracker {
                             lastOnsetSample = candEndSample
                             let offsetSamples = Int64((0.012 * sampleRate).rounded())
                             let t0Sample = max(Int64(0), candEndSample - offsetSamples)
-                            let strength = min(1.0, max(0.20, Double(valC / max(thresh * 2.5, 4.0))))
+                            let strength = min(1.0, max(0.22, Double(valC / max(thresh * 2.4, 3.5))))
                             pendingOnsets.append(PendingOnset(
                                 onsetSample: t0Sample,
                                 detectedAtSample: totalSamplesFed,
@@ -342,19 +342,18 @@ final class PolyphonicGuitarTracker {
 
         // 2) Staged Differential-Power Pitch Identification (21ms / 43ms / 64ms)
         let scale = sampleRate > 64000.0 ? 2 : 1
-        let stages: [(win: Int, minMidi: Int, needRatio: Double)] = [
-            (1024 * scale, 57, 1.50), // Stage 0 (21.3ms): trebles >= A3 commit fast!
-            (2048 * scale, 40, 1.30), // Stage 1 (42.7ms): full guitar range E2..C6!
-            (3072 * scale, 40, 0.00), // Stage 2 (64.0ms): final tie-breaker!
+        let stages: [(win: Int, minMidi: Int, needRatio: Double, postShift: Int64)] = [
+            (1024 * scale, 57, 1.50, -Int64(64 * scale)), // Stage 0 (21.3ms): isolated trebles >= A3 commit fast!
+            (2048 * scale, 40, 1.28, -Int64(32 * scale)), // Stage 1 (42.7ms): full guitar range E2..C6 + strums!
+            (3072 * scale, 40, 0.00,  Int64(0)),          // Stage 2 (64.0ms): tie-breaker for quiet bass & rich chords!
         ]
         let guardSamples = Int64(256 * scale)
-        let preOffset = Int64(64 * scale)
 
         var idx = 0
         while idx < pendingOnsets.count {
             var po = pendingOnsets[idx]
             let st = stages[po.stageIdx]
-            let a0 = po.onsetSample - preOffset
+            let a0 = po.onsetSample + st.postShift
             let a1 = a0 + Int64(st.win)
             if totalSamplesFed < a1 {
                 idx += 1
@@ -372,17 +371,26 @@ final class PolyphonicGuitarTracker {
             // Differential amplitude spectrum A = sqrt(max(0, postPow - prePow))
             // All previously ringing strings cancel cleanly here!
             var maxDiff: Float = 0
+            var sumDiff: Double = 0
+            let nBins = idHiBin - idLoBin + 1
             for k in idLoBin...idHiBin {
                 let d = postPow[k] - prePow[k]
                 let a = d > 0 ? sqrt(d) : 0
                 diffAmp[k] = a
+                sumDiff += Double(a)
                 if a > maxDiff { maxDiff = a }
             }
+            let meanDiff = sumDiff / Double(max(1, nBins))
+            // Spectral crest / tonality: broadband white noise or pick-scrape sits around ~2.5-3.8;
+            // real acoustic guitar plucks & chord strums sit around ~7.0-35.0!
+            let tonality = Double(maxDiff) / max(meanDiff, 1e-9)
 
-            let peaks = extractParabolicPeaks(maxAmp: maxDiff, relThresh: 0.06)
-            // Identify 1 note (or up to 3 notes automatically if a strum leaves >=40% unexplained differential energy!)
-            let matches = identifyFromDiffPeaks(peaks: peaks, winLen: st.win, loMidi: st.minMidi, maxNotes: 3)
-            let ratioOK = !matches.isEmpty && matches.allSatisfy { $0.ratio >= st.needRatio }
+            let peaks = (tonality >= 5.0) ? extractParabolicPeaks(maxAmp: maxDiff, relThresh: 0.055) : []
+            // Guard Stage 0 (trebles >= A3 only): NEVER commit early if significant differential energy exists below 212 Hz!
+            let hasBassEnergy = (po.stageIdx == 0) && peaks.contains { $0.freq < 212.0 && $0.amp >= Double(maxDiff) * 0.14 }
+            let matches = (hasBassEnergy || peaks.isEmpty) ? [] : identifyFromDiffPeaks(peaks: peaks, winLen: st.win, loMidi: st.minMidi, maxNotes: 4, tonality: tonality)
+            let stage0Clean = (po.stageIdx != 0) || (matches.count == 1 && matches[0].score >= 0.42 && matches[0].ratio >= st.needRatio)
+            let ratioOK = !matches.isEmpty && stage0Clean && matches.allSatisfy { $0.ratio >= st.needRatio || matches.count >= 2 }
 
             if ratioOK || po.stageIdx == stages.count - 1 {
                 // Commit!
@@ -397,7 +405,7 @@ final class PolyphonicGuitarTracker {
                     let f0 = midiFreqs[m.midi - Self.minMidi]
                     let b0 = min(onsetHalfN - 1, max(1, Int((f0 / (sampleRate / Double(onsetWin))).rounded())))
                     let b1 = min(onsetHalfN - 1, max(1, Int((2.0 * f0 / (sampleRate / Double(onsetWin))).rounded())))
-                    let initE = max(0.002, onsetMag[b0] + 0.7 * onsetMag[b1])
+                    let initE = max(0.0015, onsetMag[b0] + 0.7 * onsetMag[b1])
                     activeVoices.append(ActiveVoice(
                         voiceID: vid,
                         midi: m.midi,
@@ -408,7 +416,7 @@ final class PolyphonicGuitarTracker {
                         lowFrames: 0,
                         ageHops: 0
                     ))
-                    let vel = min(1.0, max(0.25, po.strength * 0.75 + m.score * 0.25))
+                    let vel = min(1.0, max(0.28, po.strength * 0.72 + m.score * 0.28))
                     events.append(GuitarVisualEvent(
                         commitTimeSec: curTimeSec,
                         kind: .noteOn(voiceID: vid, midi: m.midi, onsetTimeSec: onsetSec, velocity: vel, confidence: m.score)
@@ -432,8 +440,8 @@ final class PolyphonicGuitarTracker {
             if curE > activeVoices[i].refEnergy && activeVoices[i].ageHops < 14 {
                 activeVoices[i].refEnergy = curE
             }
-            let minAbsE = Float(max(0.0012, noiseFloorRMS * 0.22))
-            let decayed = (hopRMS < max(noiseFloorRMS * 0.75, 0.0035)) || (curE < max(activeVoices[i].refEnergy * 0.16, minAbsE))
+            let minAbsE = Float(max(0.0008, noiseFloorRMS * 0.18))
+            let decayed = (hopRMS < max(noiseFloorRMS * 0.55, 0.0018)) || (curE < max(activeVoices[i].refEnergy * 0.15, minAbsE))
             let tooOld = activeVoices[i].ageHops > Int(4.5 * sampleRate / Double(hopSize))
             if (decayed && activeVoices[i].ageHops >= 10) || tooOld {
                 activeVoices[i].lowFrames += 1
@@ -510,33 +518,40 @@ final class PolyphonicGuitarTracker {
         return peaks
     }
 
-    /// Fable's differential-power Gaussian harmonic-comb matcher with odd-harmonic octave logic + adaptive chord extraction!
+    /// Differential-power Gaussian harmonic-comb matcher tuned for REAL acoustic guitar on laptop mics:
+    ///   - Handles warm fingerpicking (even with only 2 dominant harmonics!)
+    ///   - Handles simultaneous 3-4 string acoustic strums (where each string explains 15-30% of total peak energy!)
+    ///   - Preserves odd-harmonic octave accuracy on fast overlapping arpeggios!
     private func identifyFromDiffPeaks(
         peaks: [(freq: Double, amp: Double)],
         winLen: Int,
         loMidi: Int,
-        maxNotes: Int
+        maxNotes: Int,
+        tonality: Double
     ) -> [(midi: Int, score: Double, ratio: Double)] {
         var remaining = peaks
         var results: [(midi: Int, score: Double, ratio: Double)] = []
         var tot0: Double = 0
-        let centFactor = pow(2.0, 30.0 / 1200.0) - 1.0
+        let centFactor = pow(2.0, 34.0 / 1200.0) - 1.0
         let winScale = 2048.0 / Double(winLen)
 
         for iter in 0..<maxNotes {
             guard !remaining.isEmpty else { break }
             let tot = remaining.reduce(0.0) { $0 + $1.amp }
             if iter == 0 { tot0 = tot }
-            // Adaptive multi-note strum threshold:
-            // On a single-string fingerpick, iter 0 explains ~70-92% of differential energy (remaining < 38% -> stops cleanly at 1 note!).
-            // On a simultaneous chord strum, remaining differential peaks stay >= 42% of tot0 -> extracts 2nd & 3rd chord tones!
-            if iter > 0 && tot < 0.36 * tot0 { break }
+            // Single-string fingerpicks explain ~68-92% on iter 0 (remaining < 36% -> stops cleanly at 1 note).
+            // Multi-string acoustic strums leave >= 36% residual energy -> extracts up to 4 chord tones!
+            let minRemFrac = (iter == 1) ? 0.36 : 0.25
+            if iter > 0 && tot < minRemFrac * tot0 { break }
 
             let lo = max(Self.minMidi, loMidi)
             let count = Self.maxMidi - lo + 1
             var bestScore = 0.0
             var secondScore = 0.0
             var bestMidi = -1
+            var bestExplRatio = 0.0
+            var bestPres = 0.0
+            var bestHits = 0
 
             for idx in 0..<count {
                 let m = lo + idx
@@ -549,7 +564,7 @@ final class PolyphonicGuitarTracker {
                 for (fp, a) in remaining {
                     let h = Int((fp / f0).rounded())
                     if h < 1 || h > H { continue }
-                    let sig = max(Double(h) * f0 * centFactor, 3.5 * winScale)
+                    let sig = max(Double(h) * f0 * centFactor, 3.8 * winScale)
                     let df = (fp - Double(h) * f0) / sig
                     if abs(df) > 3.5 { continue }
                     let g = exp(-0.5 * df * df)
@@ -568,36 +583,54 @@ final class PolyphonicGuitarTracker {
                     var wh = 1.0 / sqrt(Double(hIdx + 1))
                     if hIdx == 0 && f0 < 140.0 { wh *= 0.30 } // bass fundamental physically weaker on acoustic / laptop mics!
                     wSum += wh
-                    if found[hIdx] > 0.08 * ref {
+                    if found[hIdx] > 0.075 * ref {
                         wHitSum += wh
                         if hIdx < 6 { hitCount6 += 1 }
                     }
                 }
-                if hitCount6 < min(3, Hp) { continue }
+                let explRatio = expl / max(tot, 1e-12)
+                // Allow warm acoustic notes with 2 strong harmonics (e.g. fundamental + 2nd harmonic) when they dominate the pluck!
+                let hasLowAnchor = (found[0] > 0.14 * ref) || (H >= 2 && found[1] > 0.14 * ref)
+                let minHitsOK = (hitCount6 >= min(3, Hp)) || (iter == 0 && hitCount6 >= 2 && hasLowAnchor && explRatio >= 0.55)
+                if !minHitsOK { continue }
+
                 let pres = wHitSum / max(wSum, 1e-9)
-                let score = (expl / max(tot, 1e-12)) * pow(pres, 1.5)
+                // Preserve crisp odd-harmonic octave accuracy (penalize sub-octave ghosts lacking h=1,3,5)
+                let oddEnergy = found[0] + (H >= 3 ? found[2] : 0.0) + (H >= 5 ? found[4] : 0.0)
+                let evenEnergy = (H >= 2 ? found[1] : 0.0) + (H >= 4 ? found[3] : 0.0) + (H >= 6 ? found[5] : 0.0)
+                let oddPenalty: Double = (oddEnergy < 0.08 * evenEnergy && f0 < 260.0) ? 0.60 : 1.0
+                let score = explRatio * pow(pres, 1.30) * oddPenalty
 
                 if score > bestScore {
                     secondScore = bestScore
                     bestScore = score
                     bestMidi = m
+                    bestExplRatio = explRatio
+                    bestPres = pres
+                    bestHits = hitCount6
                 } else if score > secondScore {
                     secondScore = score
                 }
             }
 
-            let minAccept = (iter == 0) ? 0.30 : 0.28
-            guard bestMidi >= 0 && bestScore >= minAccept else { break }
+            guard bestMidi >= 0 else { break }
+            // Accept EITHER:
+            //   (a) clean single/fingerpicked note (score >= 0.22 on iter 0, >= 0.25 on extra strum voices), OR
+            //   (b) rich harmonic member of a genuinely tonal multi-string acoustic chord strum (tonality >= 7.0, <= E5)!
+            let cleanSingle = (bestScore >= (iter == 0 ? 0.22 : 0.25))
+            let strumMember = (tonality >= 7.0 && bestMidi <= 76 && peaks.count >= 12 && bestHits >= 4 && bestPres >= 0.65 && bestExplRatio >= 0.18)
+            guard cleanSingle || strumMember else { break }
+
             let ratio = bestScore / (secondScore + 1e-9)
-            if iter > 0 && ratio < 1.06 { break }
+            if iter > 0 && ratio < 1.08 && !strumMember { break }
             // Avoid duplicates or exact octave ghosts on same strum
             if results.contains(where: { $0.midi == bestMidi || abs($0.midi - bestMidi) == 12 }) { break }
 
-            results.append((bestMidi, bestScore, ratio))
+            results.append((bestMidi, min(1.0, bestScore * 1.25), ratio))
 
             // Remove harmonics explained by this winning pitch
             let f0 = midiFreqs[bestMidi - Self.minMidi]
-            let tolFloor = 6.0 * winScale
+            let tolFloor = 6.2 * winScale
             remaining = remaining.filter { (fp, _) in
                 let h = max(1, Int((fp / f0).rounded()))
                 return abs(fp - Double(h) * f0) > max(0.03 * fp, tolFloor)

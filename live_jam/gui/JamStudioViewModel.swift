@@ -615,28 +615,31 @@ final class JamStudioViewModel: ObservableObject {
             let engine = LiveJamEngine()
             engine.suppressConsoleLogs = true
             do {
-                let sr = try engine.startMicOnlyMonitor(preferredInputDeviceID: reqInputID)
-                let ear = LiveMusicalEar(bpm: 120.0, style: .orchestra, sampleRate: sr, silenceThresh: gate, latencyOffsetSec: 0.0)
-                engine.ear = ear
-                engine.polyTracker = PolyphonicGuitarTracker(sampleRate: sr, noiseFloorRMS: gate)
+                // Wire ear, polyTracker, and visual callbacks atomically on sessionQueue BEFORE enabling analysis!
+                let soloGate = min(gate, 0.004)
+                let _ = try engine.startMicOnlyMonitor(preferredInputDeviceID: reqInputID) { sr in
+                    engine.ear = LiveMusicalEar(bpm: 120.0, style: .orchestra, sampleRate: sr, silenceThresh: soloGate, latencyOffsetSec: 0.0)
+                    engine.polyTracker = PolyphonicGuitarTracker(sampleRate: sr, noiseFloorRMS: soloGate)
+                    engine.onHudUpdate = { [weak self] ef, _ in
+                        guard throttle.shouldEmit(minInterval: 0.03) else { return }
+                        let normMic = min(1.0, max(0.0, (ef.rmsDb + 54.0) / 44.0))
+                        let db = ef.rmsDb
+                        let role = ef.role.uppercased()
+                        Task { @MainActor [weak self] in
+                            guard let self = self, self.phase == .soloMonitor else { return }
+                            self.micLevel = normMic
+                            self.micDb = db
+                            self.playerRole = role
+                        }
+                    }
+                    engine.onGuitarVisualEvents = { [weak self] events, jamStartHost in
+                        Task { @MainActor [weak self] in
+                            guard let self = self, self.phase == .soloMonitor else { return }
+                            self.rousseauVis.ingest(events: events, jamStartHostSec: jamStartHost)
+                        }
+                    }
+                }
                 let inLabel = engine.inputDeviceLabel
-
-                engine.onHudUpdate = { [weak self] ef, _ in
-                    guard throttle.shouldEmit(minInterval: 0.03) else { return }
-                    let normMic = min(1.0, max(0.0, (ef.rmsDb + 54.0) / 44.0))
-                    let role = ef.role.uppercased()
-                    Task { @MainActor [weak self] in
-                        guard let self = self, self.phase == .soloMonitor else { return }
-                        self.micLevel = normMic
-                        self.playerRole = role
-                    }
-                }
-                engine.onGuitarVisualEvents = { [weak self] events, jamStartHost in
-                    Task { @MainActor [weak self] in
-                        guard let self = self, self.phase == .soloMonitor else { return }
-                        self.rousseauVis.ingest(events: events, jamStartHostSec: jamStartHost)
-                    }
-                }
                 Task { @MainActor [weak self] in
                     guard let self = self else { return }
                     self.activeEngine = engine
