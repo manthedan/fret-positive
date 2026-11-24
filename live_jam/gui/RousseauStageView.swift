@@ -354,7 +354,27 @@ struct RousseauStageView: View {
                         .foregroundColor(.white.opacity(0.62))
                 }
                 Spacer()
-                if vm.phase == .jamming {
+                if vm.phase == .soloMonitor {
+                    HStack(spacing: 6) {
+                        Circle()
+                            .fill(vm.micLevel > 0.08 ? Color(red: 0.22, green: 0.88, blue: 0.56) : Color.white.opacity(0.28))
+                            .frame(width: 7, height: 7)
+                            .shadow(color: vm.micLevel > 0.08 ? Color(red: 0.22, green: 0.88, blue: 0.56).opacity(0.9) : .clear, radius: 5)
+                        Text("MIC")
+                            .font(.system(size: 9, weight: .bold, design: .monospaced))
+                            .foregroundColor(.white.opacity(0.55))
+                        ZStack(alignment: .leading) {
+                            Capsule().fill(Color.white.opacity(0.12)).frame(width: 48, height: 5)
+                            Capsule()
+                                .fill(Color(red: 1.0, green: 0.82, blue: 0.36))
+                                .frame(width: max(3, 48 * CGFloat(vm.micLevel)), height: 5)
+                        }
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(Color.black.opacity(0.48))
+                    .clipShape(Capsule())
+                } else if vm.phase == .jamming {
                     HStack(spacing: 6) {
                         Text("CHART")
                             .font(.system(size: 9, weight: .bold, design: .monospaced))

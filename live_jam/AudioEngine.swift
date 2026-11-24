@@ -624,14 +624,20 @@ final class LiveJamEngine: @unchecked Sendable {
     }
 
     /// Starts ONLY the dedicated microphone capture engine (zero backing audio!) for instant Solo Rousseau Piano visualization!
-    func startMicOnlyMonitor(preferredInputDeviceID: AudioDeviceID? = nil) throws -> Double {
+    /// Call `onSampleRateResolved` to wire `ear`, `polyTracker`, and callbacks BEFORE analysis is enabled (zero startup race!).
+    func startMicOnlyMonitor(
+        preferredInputDeviceID: AudioDeviceID? = nil,
+        configureBeforeStart: ((Double) -> Void)? = nil
+    ) throws -> Double {
         isMicOnlyMonitor = true
         let sr = try setupAndStartInputEngine(recordDir: nil, preferredInputDeviceID: preferredInputDeviceID)
         let now = ProcessInfo.processInfo.systemUptime
         sessionQueue.sync {
+            configureBeforeStart?(sr)
             hopAccumulator.removeAll(keepingCapacity: true)
             hopReadOffset = 0
             nextHopStartSec = nil
+            polyStreamStartHostSec = nil
             _ = sessionFSM.send(.beginJamCountIn, atSec: 0)
             _ = sessionFSM.send(.startJam(startHostSec: now), atSec: 0)
         }
@@ -1393,6 +1399,7 @@ final class LiveJamEngine: @unchecked Sendable {
     // MARK: - Live Buffer Analysis (Owned by sessionQueue; zero front-shift O(n) copy per hop!)
 
     private func processLiveBuffer(mono: [Float], bufStartSec: Double, jamStart: Double, sr: Double) {
+        guard let ear = self.ear else { return }
         let hopN = ear.hopSize
         if nextHopStartSec == nil { nextHopStartSec = bufStartSec }
         hopAccumulator.append(contentsOf: mono)
