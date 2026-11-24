@@ -241,17 +241,37 @@ struct JamStudioView: View {
 
                 Spacer()
 
-                // Tempo badge
-                HStack(spacing: 4) {
-                    Text("\(Int(vm.bpm))")
-                        .font(.system(size: 20, weight: .bold, design: .monospaced))
-                        .foregroundColor(.white)
-                    Text("BPM")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundColor(.white.opacity(0.5))
+                // Stage View Toggle (Chord Teleprompter <-> Rousseau Light-Up Piano!) + Solo Guitar Glow button
+                HStack(spacing: 6) {
+                    Picker("", selection: $vm.stageDisplayMode) {
+                        ForEach(StageDisplayMode.allCases, id: \.self) { m in
+                            Text(m.rawValue).tag(m)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .frame(width: 156)
+
+                    Button(action: { vm.toggleSoloPianoMonitor() }) {
+                        HStack(spacing: 4) {
+                            Image(systemName: vm.phase == .soloMonitor ? "stop.circle.fill" : "sparkles")
+                                .font(.system(size: 11, weight: .bold))
+                            Text(vm.phase == .soloMonitor ? "Stop Solo" : "Solo Glow")
+                                .font(.system(size: 11, weight: .bold))
+                        }
+                        .foregroundColor(vm.phase == .soloMonitor ? .white : .black)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 5)
+                        .background(RoundedRectangle(cornerRadius: 7).fill(vm.phase == .soloMonitor ? accentRose : accentAmber))
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(vm.isLiveOrBusy && vm.phase != .soloMonitor)
+                    .help("Listen to your acoustic guitar solo and light up the Rousseau piano keys + sparks in real time!")
                 }
             }
 
+            if vm.stageDisplayMode == .rousseau {
+                RousseauStageView(vm: vm, vis: vm.rousseauVis)
+            } else {
             // Centerpiece: Current Chord -> Next Chord (or Calibration / Count-In Overlay)
             Group {
                 switch vm.phase {
@@ -291,7 +311,7 @@ struct JamStudioView: View {
                     }
                     .frame(height: 112)
 
-                case .idle, .jamming:
+                case .idle, .jamming, .soloMonitor:
                     HStack(alignment: .firstTextBaseline, spacing: 26) {
                         VStack(alignment: .leading, spacing: 2) {
                             Text("NOW PLAYING")
@@ -338,6 +358,7 @@ struct JamStudioView: View {
                     .frame(height: 112)
                 }
             }
+            } // end stageDisplayMode else
 
             // Full Bar-by-Bar Chord Progression Pill Strip
             ScrollView(.horizontal, showsIndicators: false) {

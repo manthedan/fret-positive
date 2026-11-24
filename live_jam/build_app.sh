@@ -28,6 +28,7 @@ swiftc -O \
   "$LIVE_DIR/LiveMusicalEar.swift" \
   "$LIVE_DIR/LiveBandBrain.swift" \
   "$LIVE_DIR/AudioEngine.swift" \
+  "$LIVE_DIR/gui/RousseauStageView.swift" \
   "$LIVE_DIR/gui/JamStudioViewModel.swift" \
   "$LIVE_DIR/gui/JamStudioView.swift" \
   "$LIVE_DIR/gui/LiveJamApp.swift" \

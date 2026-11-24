@@ -51,6 +51,12 @@ enum StudioPhase: Equatable {
     case calibrating(stage: String, beat: Int, total: Int)
     case countingIn(beat: Int, total: Int)
     case jamming
+    case soloMonitor
+}
+
+enum StageDisplayMode: String, CaseIterable {
+    case teleprompter = "Chords"
+    case rousseau = "Piano Glow"
 }
 
 private final class AtomicCancelFlag: @unchecked Sendable {
@@ -84,6 +90,8 @@ final class JamStudioViewModel: ObservableObject {
     @Published var chordsText: String = "D | Am | C | G"
     @Published var recordSession: Bool = true
     @Published var couchMode: Bool = false
+    @Published var stageDisplayMode: StageDisplayMode = .teleprompter
+    let rousseauVis = RousseauVisualizerState()
 
     // Live Bus Activity LEDs (lights up whenever a bus triggers a note!)
     @Published var activeBusTracks: Set<String> = []
@@ -491,6 +499,27 @@ final class JamStudioViewModel: ObservableObject {
                     }
                 }
 
+                engine.onScheduledBandNotes = { [weak self] events in
+                    Task { @MainActor [weak self] in
+                        self?.rousseauVis.ingestBandEvents(events)
+                    }
+                }
+
+                engine.onGuitarVisualUpdate = { [weak self] f0Midi, f0Conf, chordName, chordNotes, isOnset, energy in
+                    Task { @MainActor [weak self] in
+                        guard let self = self else { return }
+                        self.rousseauVis.ingestGuitarFrame(
+                            f0Midi: f0Midi,
+                            f0Conf: f0Conf,
+                            chordName: chordName,
+                            chordNotes: chordNotes,
+                            isOnset: isOnset,
+                            energy: energy,
+                            role: self.playerRole
+                        )
+                    }
+                }
+
                 engine.onTrackActivity = { [weak self] track in
                     let now = ProcessInfo.processInfo.systemUptime
                     Task { @MainActor [weak self] in
@@ -578,12 +607,97 @@ final class JamStudioViewModel: ObservableObject {
         }
     }
 
+    // MARK: - Solo Acoustic Guitar Rousseau Piano Monitor (Mic Only, Zero Backing Band!)
+
+    func toggleSoloPianoMonitor() {
+        if phase == .soloMonitor {
+            stopJam(reason: "solo_monitor_stop")
+            return
+        }
+        guard phase == .idle else { return }
+        errorBanner = nil
+        stageDisplayMode = .rousseau
+        rousseauVis.reset()
+        phase = .soloMonitor
+        let reqInputID = selectedInputDeviceID
+        let gate = calibratedNoiseThresh
+        let throttle = hudThrottle
+
+        workQueue.async { [weak self] in
+            guard let self = self else { return }
+            let engine = LiveJamEngine()
+            engine.suppressConsoleLogs = true
+            do {
+                let sr = try engine.startMicOnlyMonitor(preferredInputDeviceID: reqInputID)
+                let ear = LiveMusicalEar(bpm: 120.0, style: .orchestra, sampleRate: sr, silenceThresh: gate, latencyOffsetSec: 0.0)
+                engine.ear = ear
+                let inLabel = engine.inputDeviceLabel
+
+                engine.onHudUpdate = { [weak self] ef, _ in
+                    guard throttle.shouldEmit(minInterval: 0.03) else { return }
+                    let normMic = min(1.0, max(0.0, (ef.rmsDb + 54.0) / 44.0))
+                    let role = ef.role.uppercased()
+                    Task { @MainActor [weak self] in
+                        guard let self = self, self.phase == .soloMonitor else { return }
+                        self.micLevel = normMic
+                        self.playerRole = role
+                    }
+                }
+                engine.onGuitarVisualUpdate = { [weak self] f0Midi, f0Conf, chordName, chordNotes, isOnset, energy in
+                    Task { @MainActor [weak self] in
+                        guard let self = self, self.phase == .soloMonitor else { return }
+                        self.rousseauVis.ingestGuitarFrame(
+                            f0Midi: f0Midi,
+                            f0Conf: f0Conf,
+                            chordName: chordName,
+                            chordNotes: chordNotes,
+                            isOnset: isOnset,
+                            energy: energy,
+                            role: self.playerRole
+                        )
+                    }
+                }
+                Task { @MainActor [weak self] in
+                    guard let self = self else { return }
+                    self.activeEngine = engine
+                    self.resolvedInputName = inLabel
+                    self.rousseauVis.detectedSubLabel = "Solo Mic: \(inLabel) — pluck or strum!"
+                    self.startSoloDecayTimer()
+                    self.pushFeed("Solo Piano Glow listening on \(inLabel)")
+                }
+            } catch {
+                engine.stop(reason: "solo_monitor_failed")
+                Task { @MainActor [weak self] in
+                    self?.activeEngine = nil
+                    self?.phase = .idle
+                    self?.errorBanner = error.localizedDescription
+                }
+            }
+        }
+    }
+
+    func currentAudibleJamSec() -> Double {
+        guard phase == .jamming else { return 0.0 }
+        return max(0.0, ProcessInfo.processInfo.systemUptime - jamClockStartHostSec - jamAudibleDelaySec)
+    }
+
+    private func startSoloDecayTimer() {
+        stopVisualAudioClock()
+        visualClockTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self = self else { return }
+                self.rousseauVis.pruneAndDecay(now: ProcessInfo.processInfo.systemUptime, audibleJamSec: nil)
+            }
+        }
+    }
+
     func stopJam(reason: String = "user_quit") {
         setCancelFlag(true)
         stopVisualAudioClock()
         activeBrainForClock = nil
         activeBusTracks.removeAll()
         trackLastActiveHost.removeAll()
+        rousseauVis.reset()
         guard let engine = activeEngine else {
             phase = .idle
             return
@@ -745,7 +859,8 @@ final class JamStudioViewModel: ObservableObject {
         if currentChord != newCurChord { currentChord = newCurChord }
         if nextChord != newNxtChord { nextChord = newNxtChord }
 
-        // Smoothly expire bus activity LEDs 220ms after last note-on
+        // Smoothly decay Rousseau visualizer ribbons/particles & expire bus activity LEDs
+        rousseauVis.pruneAndDecay(now: now, audibleJamSec: audibleSec)
         if !activeBusTracks.isEmpty {
             let expired = activeBusTracks.filter { (now - (trackLastActiveHost[$0] ?? 0)) > 0.22 }
             for t in expired { activeBusTracks.remove(t) }
