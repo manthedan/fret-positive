@@ -79,6 +79,17 @@ private final class HudThrottle: @unchecked Sendable {
     }
 }
 
+private struct SoloLoggedEvent: Codable {
+    let kind: String
+    let commitTimeSec: Double
+    let onsetTimeSec: Double?
+    let midi: Int?
+    let noteName: String?
+    let velocity: Double?
+    let confidence: Double?
+    let chord: String?
+}
+
 // MARK: - MainActor ViewModel Driving LiveJamEngine Directly
 
 @MainActor
@@ -150,6 +161,7 @@ final class JamStudioViewModel: ObservableObject {
     private var activeEngine: LiveJamEngine?
     private var activeBrainForClock: LiveBandBrain?
     private var activeSessionDir: URL?
+    private var soloRecordedEvents: [SoloLoggedEvent] = []
     private var visualClockTimer: Timer?
     private var jamClockStartHostSec: Double = 0.0
     private var jamAudibleDelaySec: Double = 0.012
@@ -608,7 +620,21 @@ final class JamStudioViewModel: ObservableObject {
         phase = .soloMonitor
         let reqInputID = selectedInputDeviceID
         let gate = calibratedNoiseThresh
+        let shouldRecord = recordSession
         let throttle = hudThrottle
+        soloRecordedEvents.removeAll(keepingCapacity: true)
+
+        let soloDir: URL?
+        if shouldRecord {
+            let df = DateFormatter()
+            df.dateFormat = "yyyyMMdd_HHmmss"
+            let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
+                ?? URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+            soloDir = docs.appendingPathComponent("LiveJamSessions").appendingPathComponent("solo_\(df.string(from: Date()))")
+        } else {
+            soloDir = nil
+        }
+        activeSessionDir = soloDir
 
         workQueue.async { [weak self] in
             guard let self = self else { return }
@@ -617,7 +643,7 @@ final class JamStudioViewModel: ObservableObject {
             do {
                 // Wire ear, polyTracker, and visual callbacks atomically on sessionQueue BEFORE enabling analysis!
                 let soloGate = min(gate, 0.004)
-                let _ = try engine.startMicOnlyMonitor(preferredInputDeviceID: reqInputID) { sr in
+                let _ = try engine.startMicOnlyMonitor(recordDir: soloDir, preferredInputDeviceID: reqInputID) { sr in
                     engine.ear = LiveMusicalEar(bpm: 120.0, style: .orchestra, sampleRate: sr, silenceThresh: soloGate, latencyOffsetSec: 0.0)
                     engine.polyTracker = PolyphonicGuitarTracker(sampleRate: sr, noiseFloorRMS: soloGate)
                     engine.onHudUpdate = { [weak self] ef, _ in
@@ -636,6 +662,20 @@ final class JamStudioViewModel: ObservableObject {
                         Task { @MainActor [weak self] in
                             guard let self = self, self.phase == .soloMonitor else { return }
                             self.rousseauVis.ingest(events: events, jamStartHostSec: jamStartHost)
+                            if shouldRecord {
+                                for ev in events {
+                                    switch ev.kind {
+                                    case .onsetPulse(let s):
+                                        self.soloRecordedEvents.append(SoloLoggedEvent(kind: "onsetPulse", commitTimeSec: ev.commitTimeSec, onsetTimeSec: nil, midi: nil, noteName: nil, velocity: s, confidence: nil, chord: nil))
+                                    case .noteOn(_, let m, let onsetSec, let vel, let conf):
+                                        self.soloRecordedEvents.append(SoloLoggedEvent(kind: "noteOn", commitTimeSec: ev.commitTimeSec, onsetTimeSec: onsetSec, midi: m, noteName: RousseauVisualizerState.midiNoteName(m), velocity: vel, confidence: conf, chord: nil))
+                                    case .noteOff(_, let m):
+                                        self.soloRecordedEvents.append(SoloLoggedEvent(kind: "noteOff", commitTimeSec: ev.commitTimeSec, onsetTimeSec: nil, midi: m, noteName: RousseauVisualizerState.midiNoteName(m), velocity: nil, confidence: nil, chord: nil))
+                                    case .chordUpdate(let ch):
+                                        self.soloRecordedEvents.append(SoloLoggedEvent(kind: "chordUpdate", commitTimeSec: ev.commitTimeSec, onsetTimeSec: nil, midi: nil, noteName: nil, velocity: nil, confidence: nil, chord: ch))
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -644,9 +684,9 @@ final class JamStudioViewModel: ObservableObject {
                     guard let self = self else { return }
                     self.activeEngine = engine
                     self.resolvedInputName = inLabel
-                    self.rousseauVis.detectedSubLabel = "Solo Mic: \(inLabel) — pluck or strum!"
+                    self.rousseauVis.detectedSubLabel = "Solo Mic: \(inLabel)\(soloDir != nil ? " • REC" : "") — pluck or strum!"
                     self.startSoloDecayTimer()
-                    self.pushFeed("Solo Piano Glow listening on \(inLabel)")
+                    self.pushFeed("Solo Piano Glow listening on \(inLabel)\(soloDir != nil ? " (recording WAV)" : "")")
                 }
             } catch {
                 engine.stop(reason: "solo_monitor_failed")
@@ -687,7 +727,10 @@ final class JamStudioViewModel: ObservableObject {
         }
         activeEngine = nil
         let wasJamming = (phase == .jamming)
+        let wasSolo = (phase == .soloMonitor)
         let savedDir = activeSessionDir
+        let savedSoloEvents = soloRecordedEvents
+        soloRecordedEvents.removeAll(keepingCapacity: true)
         phase = .idle
         micLevel = 0.0
         playerRole = "READY"
@@ -696,6 +739,18 @@ final class JamStudioViewModel: ObservableObject {
         workQueue.async { [weak self] in
             let stats = engine.midiStatsSnapshot()
             engine.stop(reason: reason)
+            if wasSolo, let dir = savedDir {
+                let enc = JSONEncoder()
+                enc.outputFormatting = [.prettyPrinted]
+                if let data = try? enc.encode(savedSoloEvents) {
+                    try? data.write(to: dir.appendingPathComponent("solo_events.json"))
+                }
+                let noteCount = savedSoloEvents.filter { $0.kind == "noteOn" }.count
+                Task { @MainActor [weak self] in
+                    self?.pushFeed("Saved Solo Glow -> \(dir.lastPathComponent) (\(noteCount) notes)")
+                }
+                return
+            }
             guard wasJamming, let ear = engine.ear, let brain = engine.brain else { return }
             _ = ear.finalizeRemaining()
 

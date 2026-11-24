@@ -196,8 +196,9 @@ struct RousseauStageView: View {
 
     var body: some View {
         ZStack(alignment: .top) {
-            TimelineView(.animation(minimumInterval: 1.0 / 120.0)) { _ in
+            TimelineView(.animation(minimumInterval: 1.0 / 120.0)) { timeline in
                 Canvas { ctx, size in
+                    let _ = timeline.date
                     let now = ProcessInfo.processInfo.systemUptime
                     let kbHeight: CGFloat = 68
                     let stageH = max(40, size.height - kbHeight)
