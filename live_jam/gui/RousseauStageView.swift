@@ -31,7 +31,7 @@ final class RousseauVisualizerState: ObservableObject {
     var lastHorizonPulseStrength: Double = 0.0
 
     @Published var detectedReadout: String = "Play a note or chord..."
-    @Published var detectedSubLabel: String = "Council v2 Polyphonic • Guitar Only"
+    @Published var detectedSubLabel: String = "Hybrid JIT-MPE + SuperFlux • Guitar Only"
 
     private var activeVoicePitches: [UInt64: Int] = [:]
     private var activeChordLabel: String? = nil
@@ -48,7 +48,7 @@ final class RousseauVisualizerState: ObservableObject {
         lastHorizonPulseHost = -10.0
         lastHorizonPulseStrength = 0.0
         detectedReadout = "Play a note or chord..."
-        detectedSubLabel = "Council v2 Polyphonic • Guitar Only"
+        detectedSubLabel = "Hybrid JIT-MPE + SuperFlux • Guitar Only"
     }
 
     /// Consumes exact timestamped `GuitarVisualEvent`s from PolyphonicGuitarTracker (Astra + Fable Council architecture!).
