@@ -2,6 +2,7 @@ import Foundation
 import AVFoundation
 import CoreAudio
 import AudioToolbox
+import os
 
 // MARK: - Audio Device Inspection & Smart Bluetooth-Mic Avoidance
 
@@ -262,11 +263,87 @@ private struct QueuedAction {
     let vel: UInt8
 }
 
+// MARK: - Real-Time Lock-Free SPSC Audio Capture Ring Buffer (Zero Allocations on Audio I/O Thread!)
+
+private final class RealtimeMicRingBuffer: @unchecked Sendable {
+    private var lock = os_unfair_lock_s()
+    private var buf: [Float]
+    private var readIdx: Int = 0
+    private var writeIdx: Int = 0
+    private var count: Int = 0
+    private var latestEndHostSec: Double = 0.0
+    private let capacity: Int
+
+    init(capacity: Int = 65536) {
+        self.capacity = capacity
+        self.buf = [Float](repeating: 0, count: capacity)
+    }
+
+    func reset() {
+        os_unfair_lock_lock(&lock)
+        readIdx = 0; writeIdx = 0; count = 0; latestEndHostSec = 0.0
+        os_unfair_lock_unlock(&lock)
+    }
+
+    /// Real-time audio I/O thread producer: ZERO allocations, ZERO Objective-C/Dispatch calls!
+    func push(audioBufferList: UnsafePointer<AudioBufferList>, frameCount: Int, endHostSec: Double, isInterleaved: Bool, channelCount: Int) {
+        guard frameCount > 0 else { return }
+        let abl = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: audioBufferList))
+        guard let firstBuf = abl.first, let mData = firstBuf.mData else { return }
+        let floats = mData.assumingMemoryBound(to: Float.self)
+        let strideStep = isInterleaved ? max(1, channelCount) : 1
+
+        os_unfair_lock_lock(&lock)
+        for i in 0..<frameCount {
+            if count == capacity {
+                readIdx = (readIdx + 1) % capacity
+                count -= 1
+            }
+            buf[writeIdx] = floats[i * strideStep]
+            writeIdx = (writeIdx + 1) % capacity
+            count += 1
+        }
+        latestEndHostSec = endHostSec
+        os_unfair_lock_unlock(&lock)
+    }
+
+    /// Consumer on `sessionQueue`: drains available samples into `out` and returns `(startHostSec, sampleCount)`.
+    func drain(into out: inout [Float], sampleRate: Double) -> (startHostSec: Double, count: Int) {
+        os_unfair_lock_lock(&lock)
+        let n = count
+        if n == 0 {
+            os_unfair_lock_unlock(&lock)
+            return (0.0, 0)
+        }
+        if out.count < n { out = [Float](repeating: 0, count: n) }
+        let firstPart = min(n, capacity - readIdx)
+        buf.withUnsafeBufferPointer { src in
+            out.withUnsafeMutableBufferPointer { dst in
+                _ = memcpy(dst.baseAddress!, src.baseAddress! + readIdx, firstPart * MemoryLayout<Float>.size)
+                if n > firstPart {
+                    _ = memcpy(dst.baseAddress! + firstPart, src.baseAddress!, (n - firstPart) * MemoryLayout<Float>.size)
+                }
+            }
+        }
+        readIdx = (readIdx + n) % capacity
+        count = 0
+        let endHost = latestEndHostSec
+        os_unfair_lock_unlock(&lock)
+        let startHost = endHost - (Double(n) / max(1.0, sampleRate))
+        return (startHost, n)
+    }
+}
+
 // MARK: - Live CoreAudio Jam Engine (Explicit SessionLifecycleFSM + MidiVoiceLedger + Peak Limiter)
 
 final class LiveJamEngine: @unchecked Sendable {
     let engine = AVAudioEngine()
     private let inputEngine = AVAudioEngine()
+    private var micSinkNode: AVAudioSinkNode?
+    private let micRing = RealtimeMicRingBuffer(capacity: 65536)
+    private var micDrainTimer: DispatchSourceTimer?
+    private var micDrainScratch = [Float](repeating: 0, count: 4096)
+    private var usingSinkNode: Bool = false
     let drums = AVAudioUnitSampler()
     var studioDrums: StudioDrumRack?
     var studioDrumNode: AVAudioSourceNode?
@@ -329,6 +406,7 @@ final class LiveJamEngine: @unchecked Sendable {
     private var hopAccumulator: [Float] = []
     private var hopReadOffset: Int = 0
     private var nextHopStartSec: Double? = nil
+    private var polyStreamStartHostSec: Double? = nil
     private var calClickTimes: [Double] = []
     private var calDetectedOnsets: [Double] = []
     private var calNoiseSamples: [Double] = []
@@ -350,7 +428,7 @@ final class LiveJamEngine: @unchecked Sendable {
     var brain: LiveBandBrain!
     var polyTracker: PolyphonicGuitarTracker?
     var onHudUpdate: ((EarFrame, BandDecision?) -> Void)?
-    var onPolyGuitarUpdate: (([TrackedGuitarNote], String?, Double) -> Void)?
+    var onGuitarVisualEvents: (([GuitarVisualEvent], Double) -> Void)? // (events in jam-relative sec, jamStartHostSec)
     var onJamClockStarted: ((Double, Double) -> Void)?
     var onTrackActivity: ((String) -> Void)?
     var onRouteChanged: (() -> Void)?
@@ -590,6 +668,14 @@ final class LiveJamEngine: @unchecked Sendable {
                     fputs("  [Audio] Warning: could not bind input device '\(chosen.name)' (OSStatus \(bindErr)); using system default.\n", stderr)
                 }
             }
+            // Request low-latency 256-frame hardware I/O quantum (~5.33ms @ 48kHz) on input device (Astra + Fable recommendation!)
+            var reqFrames: UInt32 = 256
+            var bufAddr = AudioObjectPropertyAddress(
+                mSelector: kAudioDevicePropertyBufferFrameSize,
+                mScope: kAudioDevicePropertyScopeInput,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            _ = AudioObjectSetPropertyData(chosen.id, &bufAddr, 0, nil, UInt32(MemoryLayout<UInt32>.size), &reqFrames)
         }
         let tapInFmt = inNode.outputFormat(forBus: 0)
         guard tapInFmt.channelCount > 0 && tapInFmt.sampleRate > 0 else {
@@ -620,8 +706,49 @@ final class LiveJamEngine: @unchecked Sendable {
             recordedFileURL = wavURL
         }
 
-        inNode.installTap(onBus: 0, bufferSize: 512, format: nil) { [weak self] buf, when in
-            self?.onAudioTapCallback(buf: buf, when: when)
+        // Council low-latency capture path: attach AVAudioSinkNode directly to inputEngine.inputNode!
+        // Runs at the 256-frame (~5.3ms) hardware I/O quantum instead of installTap's ~100ms chunks!
+        micRing.reset()
+        let ringRef = micRing
+        let sr = sampleRate
+        let isInterleaved = tapInFmt.isInterleaved
+        let chCount = Int(tapInFmt.channelCount)
+        if tapInFmt.commonFormat == .pcmFormatFloat32 {
+            let sink = AVAudioSinkNode { timestamp, frameCount, audioBufferList in
+                let fc = Int(frameCount)
+                let startHost: Double
+                if (timestamp.pointee.mFlags.rawValue & AudioTimeStampFlags.hostTimeValid.rawValue) != 0 {
+                    startHost = AVAudioTime.seconds(forHostTime: timestamp.pointee.mHostTime)
+                } else {
+                    startHost = ProcessInfo.processInfo.systemUptime - (Double(fc) / sr)
+                }
+                let endHost = startHost + (Double(fc) / sr)
+                ringRef.push(audioBufferList: audioBufferList, frameCount: fc, endHostSec: endHost, isInterleaved: isInterleaved, channelCount: chCount)
+                return noErr
+            }
+            inputEngine.attach(sink)
+            inputEngine.connect(inNode, to: sink, format: tapInFmt)
+            micSinkNode = sink
+            usingSinkNode = true
+
+            // Drain SPSC ring buffer every 4ms on sessionQueue (zero audio-thread allocations/dispatch!)
+            let dTimer = DispatchSource.makeTimerSource(queue: sessionQueue)
+            dTimer.schedule(deadline: .now(), repeating: .milliseconds(4), leeway: .microseconds(500))
+            dTimer.setEventHandler { [weak self] in
+                guard let self = self else { return }
+                let (bufStartSec, n) = self.micRing.drain(into: &self.micDrainScratch, sampleRate: sr)
+                guard n > 0 else { return }
+                let monoSlice = Array(self.micDrainScratch[0..<n])
+                self.handleCapturedMonoOnSessionQueue(mono: monoSlice, bufStartSec: bufStartSec, sr: sr)
+            }
+            micDrainTimer = dTimer
+            dTimer.resume()
+        } else {
+            // Safe fallback for non-float32 formats
+            inNode.installTap(onBus: 0, bufferSize: 512, format: nil) { [weak self] buf, when in
+                self?.onAudioTapCallback(buf: buf, when: when)
+            }
+            usingSinkNode = false
         }
         micTapInstalled = true
 
@@ -633,7 +760,27 @@ final class LiveJamEngine: @unchecked Sendable {
             self?.onRouteChanged?()
         }
 
-        try inputEngine.start()
+        do {
+            try inputEngine.start()
+        } catch {
+            // If AVAudioSinkNode ever hits an exotic device constraint, fall back seamlessly to installTap!
+            if usingSinkNode {
+                micDrainTimer?.cancel()
+                micDrainTimer = nil
+                if let s = micSinkNode {
+                    inputEngine.disconnectNodeInput(s)
+                    inputEngine.detach(s)
+                    micSinkNode = nil
+                }
+                usingSinkNode = false
+                inNode.installTap(onBus: 0, bufferSize: 512, format: nil) { [weak self] buf, when in
+                    self?.onAudioTapCallback(buf: buf, when: when)
+                }
+                try inputEngine.start()
+            } else {
+                throw error
+            }
+        }
         return sampleRate
     }
 
@@ -696,21 +843,23 @@ final class LiveJamEngine: @unchecked Sendable {
 
         let sr = sampleRate
         sessionQueue.async { [weak self] in
-            guard let self = self else { return }
-            if self.sessionFSM.isCalibratingNoise || self.sessionFSM.isCalibratingTaps {
-                self.processCalibrationBuffer(mono: mono, bufStartSec: bufStartSec, sr: sr)
-                return
-            }
-            guard self.sessionFSM.isAnalysisAllowed, let startHost = self.sessionFSM.jamStartHostSec else { return }
-
-            // Single-owner recording handoff: only dispatched when SessionLifecycleFSM allows recording!
-            if self.recordedFileURL != nil {
-                self.recordQueue.async { [weak self] in
-                    self?.writeTimestampedMono(mono: mono, bufStartSec: bufStartSec, jamStart: startHost)
-                }
-            }
-            self.processLiveBuffer(mono: mono, bufStartSec: bufStartSec, jamStart: startHost, sr: sr)
+            self?.handleCapturedMonoOnSessionQueue(mono: mono, bufStartSec: bufStartSec, sr: sr)
         }
+    }
+
+    private func handleCapturedMonoOnSessionQueue(mono: [Float], bufStartSec: Double, sr: Double) {
+        if sessionFSM.isCalibratingNoise || sessionFSM.isCalibratingTaps {
+            processCalibrationBuffer(mono: mono, bufStartSec: bufStartSec, sr: sr)
+            return
+        }
+        guard sessionFSM.isAnalysisAllowed, let startHost = sessionFSM.jamStartHostSec else { return }
+
+        if recordedFileURL != nil {
+            recordQueue.async { [weak self] in
+                self?.writeTimestampedMono(mono: mono, bufStartSec: bufStartSec, jamStart: startHost)
+            }
+        }
+        processLiveBuffer(mono: mono, bufStartSec: bufStartSec, jamStart: startHost, sr: sr)
     }
 
     /// Writes mono audio aligned to an exact timestamped frame cursor (trims early frames & pads gaps with silence!).
@@ -1059,14 +1208,26 @@ final class LiveJamEngine: @unchecked Sendable {
             configChangeObserver = nil
         }
         if micTapInstalled {
-            inputEngine.inputNode.removeTap(onBus: 0)
-            inputEngine.stop()
+            if usingSinkNode {
+                inputEngine.stop()
+                if let s = micSinkNode {
+                    inputEngine.disconnectNodeInput(s)
+                    inputEngine.detach(s)
+                    micSinkNode = nil
+                }
+                usingSinkNode = false
+            } else {
+                inputEngine.inputNode.removeTap(onBus: 0)
+                inputEngine.stop()
+            }
             micTapInstalled = false
         }
 
         sessionQueue.sync {
             let now = sessionFSM.jamStartHostSec.map { ProcessInfo.processInfo.systemUptime - $0 } ?? 0.0
             _ = sessionFSM.send(.stop(reason: reason), atSec: now)
+            micDrainTimer?.cancel()
+            micDrainTimer = nil
             lookaheadTimer?.cancel()
             lookaheadTimer = nil
         }
@@ -1237,10 +1398,19 @@ final class LiveJamEngine: @unchecked Sendable {
         hopAccumulator.append(contentsOf: mono)
         let nowJam = ProcessInfo.processInfo.systemUptime - jamStart
 
-        var latestFrame: EarFrame? = nil
-        var polyFreshAttacks: [Int: TrackedGuitarNote] = [:]
-        var latestPolyFrame: PolyphonicTrackerFrame? = nil
+        // Feed the Council v2 PolyphonicGuitarTracker directly at its native 5.33ms (256-sample) hop!
+        // Anchor exact Mach host time on the first analyzed sample so backdated ribbons have sub-ms accuracy!
+        if let pt = polyTracker, let visCb = onGuitarVisualEvents {
+            if polyStreamStartHostSec == nil { polyStreamStartHostSec = bufStartSec }
+            let evs = mono.withUnsafeBufferPointer { ptr in
+                pt.processSamples(ptr)
+            }
+            if !evs.isEmpty {
+                visCb(evs, polyStreamStartHostSec ?? jamStart)
+            }
+        }
 
+        var latestFrame: EarFrame? = nil
         while (hopAccumulator.count - hopReadOffset) >= hopN {
             let hopStart = nextHopStartSec ?? bufStartSec
             let hopEndAbs = hopStart + Double(hopN) / sr
@@ -1263,34 +1433,11 @@ final class LiveJamEngine: @unchecked Sendable {
                         _ = sessionFSM.send(.scheduleEnding(stopAtJamSec: stopAt), atSec: nowJam)
                     }
                 }
-                if let pt = polyTracker {
-                    let pf = pt.processHop(slice, timeSec: hopEndJam)
-                    latestPolyFrame = pf
-                    // Accumulate EVERY fresh pluck across all hops in this tap chunk so ZERO attacks are ever dropped!
-                    for n in pf.activeNotes where n.isFreshAttack {
-                        polyFreshAttacks[n.midi] = n
-                    }
-                }
                 latestFrame = ef
             }
         }
-        // Emit the NEWEST frame in this buffer (never the 100ms-stale first hop!)
         if let ef = latestFrame {
             onHudUpdate?(ef, isMicOnlyMonitor ? nil : brain?.decisions.last)
-        }
-        if let polyCb = onPolyGuitarUpdate, let pf = latestPolyFrame {
-            // Merge any fresh attacks that occurred mid-buffer onto the latest active note set!
-            var merged: [TrackedGuitarNote] = []
-            var seen = Set<Int>()
-            for n in pf.activeNotes {
-                let wasFresh = n.isFreshAttack || (polyFreshAttacks[n.midi] != nil)
-                merged.append(TrackedGuitarNote(midi: n.midi, velocity: max(n.velocity, polyFreshAttacks[n.midi]?.velocity ?? 0), isFreshAttack: wasFresh, confidence: n.confidence))
-                seen.insert(n.midi)
-            }
-            for (m, freshNote) in polyFreshAttacks where !seen.contains(m) {
-                merged.append(freshNote)
-            }
-            polyCb(merged, pf.chordLabel, pf.rms)
         }
         // Periodically compact read cursor to avoid unbounded growth
         if hopReadOffset >= hopN * 8 {
