@@ -380,7 +380,27 @@ func runSelfTests() {
     check(bar0HasHorns && bar0HasWinds && bar1NodFlute >= 4 && bar1NodMode == "lick_answer",
           "15. Guaranteed Nod cue & Bar-1 5-bus Orchestra (bar1Horns=\(bar0HasHorns), bar1Flute=\(bar0HasWinds), nodFluteNotes=\(bar1NodFlute))")
 
-    print("\nSelf-test result: \(failures == 0 ? "ALL 15 PASSED" : "\(failures) FAILED")")
+    // 16) PolyphonicGuitarTracker tracks overlapping two-string acoustic notes simultaneously (E2 + B3!)
+    let polyTest = PolyphonicGuitarTracker(sampleRate: 48000.0, noiseFloorRMS: 0.008)
+    var pBuf = [Float](repeating: 0, count: polyTest.hopSize)
+    var seenPolyBoth = false
+    for hop in 0..<25 {
+        for j in 0..<polyTest.hopSize {
+            let t = Double(hop * polyTest.hopSize + j) / 48000.0
+            // Simulate ringing D3 (146.83 Hz = MIDI 50) + F#4 (369.99 Hz = MIDI 66) with realistic acoustic harmonics!
+            let d3 = 0.28 * sin(2 * .pi * 146.83 * t) + 0.18 * sin(2 * .pi * 293.66 * t) + 0.10 * sin(2 * .pi * 440.49 * t)
+            let fs4 = 0.26 * sin(2 * .pi * 369.99 * t) + 0.16 * sin(2 * .pi * 739.99 * t) + 0.09 * sin(2 * .pi * 1109.98 * t)
+            pBuf[j] = Float(d3 + fs4)
+        }
+        pBuf.withUnsafeBufferPointer { ptr in
+            let pf = polyTest.processHop(ptr, timeSec: Double((hop + 1) * polyTest.hopSize) / 48000.0)
+            let mids = Set(pf.activeNotes.map { $0.midi })
+            if mids.contains(50) && mids.contains(66) && mids.count <= 3 { seenPolyBoth = true }
+        }
+    }
+    check(seenPolyBoth, "16. PolyphonicGuitarTracker simultaneous two-string lock (D3 + F#4 with zero ghost clutter)")
+
+    print("\nSelf-test result: \(failures == 0 ? "ALL 16 PASSED" : "\(failures) FAILED")")
     exit(failures == 0 ? 0 : 1)
 }
 

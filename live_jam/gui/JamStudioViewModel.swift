@@ -469,6 +469,7 @@ final class JamStudioViewModel: ObservableObject {
                 let brain = LiveBandBrain(bpm: curBpm, style: curStyle, rootMidi: rootMidi, keyName: resolvedKey, chordChart: customChart)
                 engine.ear = ear
                 engine.brain = brain
+                engine.polyTracker = PolyphonicGuitarTracker(sampleRate: sr, noiseFloorRMS: noiseGate)
 
                 // Apply initial mixer levels & mutes
                 engine.setBusGainScale(track: "drums", scale: mixerSnapshot.dVol)
@@ -499,24 +500,10 @@ final class JamStudioViewModel: ObservableObject {
                     }
                 }
 
-                engine.onScheduledBandNotes = { [weak self] events in
+                engine.onPolyGuitarUpdate = { [weak self] notes, chordLbl, rms in
                     Task { @MainActor [weak self] in
-                        self?.rousseauVis.ingestBandEvents(events)
-                    }
-                }
-
-                engine.onGuitarVisualUpdate = { [weak self] f0Midi, f0Conf, chordName, chordNotes, isOnset, energy in
-                    Task { @MainActor [weak self] in
-                        guard let self = self else { return }
-                        self.rousseauVis.ingestGuitarFrame(
-                            f0Midi: f0Midi,
-                            f0Conf: f0Conf,
-                            chordName: chordName,
-                            chordNotes: chordNotes,
-                            isOnset: isOnset,
-                            energy: energy,
-                            role: self.playerRole
-                        )
+                        guard let self = self, self.phase == .jamming else { return }
+                        self.rousseauVis.ingestPolyphonicGuitar(notes: notes, chordLabel: chordLbl, rms: rms)
                     }
                 }
 
@@ -631,6 +618,7 @@ final class JamStudioViewModel: ObservableObject {
                 let sr = try engine.startMicOnlyMonitor(preferredInputDeviceID: reqInputID)
                 let ear = LiveMusicalEar(bpm: 120.0, style: .orchestra, sampleRate: sr, silenceThresh: gate, latencyOffsetSec: 0.0)
                 engine.ear = ear
+                engine.polyTracker = PolyphonicGuitarTracker(sampleRate: sr, noiseFloorRMS: gate)
                 let inLabel = engine.inputDeviceLabel
 
                 engine.onHudUpdate = { [weak self] ef, _ in
@@ -643,18 +631,10 @@ final class JamStudioViewModel: ObservableObject {
                         self.playerRole = role
                     }
                 }
-                engine.onGuitarVisualUpdate = { [weak self] f0Midi, f0Conf, chordName, chordNotes, isOnset, energy in
+                engine.onPolyGuitarUpdate = { [weak self] notes, chordLbl, rms in
                     Task { @MainActor [weak self] in
                         guard let self = self, self.phase == .soloMonitor else { return }
-                        self.rousseauVis.ingestGuitarFrame(
-                            f0Midi: f0Midi,
-                            f0Conf: f0Conf,
-                            chordName: chordName,
-                            chordNotes: chordNotes,
-                            isOnset: isOnset,
-                            energy: energy,
-                            role: self.playerRole
-                        )
+                        self.rousseauVis.ingestPolyphonicGuitar(notes: notes, chordLabel: chordLbl, rms: rms)
                     }
                 }
                 Task { @MainActor [weak self] in
@@ -686,7 +666,7 @@ final class JamStudioViewModel: ObservableObject {
         visualClockTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self = self else { return }
-                self.rousseauVis.pruneAndDecay(now: ProcessInfo.processInfo.systemUptime, audibleJamSec: nil)
+                self.rousseauVis.pruneAndDecay(now: ProcessInfo.processInfo.systemUptime)
             }
         }
     }
@@ -860,7 +840,7 @@ final class JamStudioViewModel: ObservableObject {
         if nextChord != newNxtChord { nextChord = newNxtChord }
 
         // Smoothly decay Rousseau visualizer ribbons/particles & expire bus activity LEDs
-        rousseauVis.pruneAndDecay(now: now, audibleJamSec: audibleSec)
+        rousseauVis.pruneAndDecay(now: now)
         if !activeBusTracks.isEmpty {
             let expired = activeBusTracks.filter { (now - (trackLastActiveHost[$0] ?? 0)) > 0.22 }
             for t in expired { activeBusTracks.remove(t) }
