@@ -129,6 +129,7 @@ final class PolyphonicGuitarTracker {
     private struct RecentPluck {
         let onsetSec: Double
         let strength: Double
+        let odfVal: Float
         var matched: Bool
     }
     private var recentPlucks: [RecentPluck] = []
@@ -524,14 +525,14 @@ final class PolyphonicGuitarTracker {
                     let thresh = med * 1.55 + 0.45 + deltaBoost + 0.14 * histMax
                     if valC > thresh {
                         let candEndSample = totalSamplesFed - Int64(h)
+                        let offsetSamples = Int64((0.012 * sampleRate).rounded())
+                        let t0Sample = max(Int64(0), candEndSample - offsetSamples)
+                        let strength = min(1.0, max(0.22, Double(valC / max(thresh * 2.4, 3.5))))
                         if (candEndSample - lastOnsetSample) >= minIOISamples {
                             lastOnsetSample = candEndSample
-                            let offsetSamples = Int64((0.012 * sampleRate).rounded())
-                            let t0Sample = max(Int64(0), candEndSample - offsetSamples)
-                            let strength = min(1.0, max(0.22, Double(valC / max(thresh * 2.4, 3.5))))
                             if jitCore != nil {
                                 // Hybrid mode: record exact ±1.7 ms physical pluck time + velocity for neural fusion & re-pluck assist!
-                                recentPlucks.append(RecentPluck(onsetSec: Double(t0Sample) / sampleRate, strength: strength, matched: false))
+                                recentPlucks.append(RecentPluck(onsetSec: Double(t0Sample) / sampleRate, strength: strength, odfVal: valC, matched: false))
                             } else {
                                 pendingOnsets.append(PendingOnset(
                                     onsetSample: t0Sample,
@@ -541,6 +542,18 @@ final class PolyphonicGuitarTracker {
                                 ))
                             }
                             // Immediate ~15ms LED horizon pulse (zero wrong-key flash!)
+                            events.append(GuitarVisualEvent(
+                                commitTimeSec: curTimeSec,
+                                kind: .onsetPulse(strength: strength)
+                            ))
+                        } else if jitCore != nil,
+                                  let lastIdx = recentPlucks.indices.last,
+                                  !recentPlucks[lastIdx].matched,
+                                  valC >= recentPlucks[lastIdx].odfVal * 1.25 {
+                            // Fable R2 Provisional-Onset Holdover: a soft finger damp/scrape inside minIOI
+                            // before a louder real pluck should not steal the onset timestamp or velocity.
+                            lastOnsetSample = candEndSample
+                            recentPlucks[lastIdx] = RecentPluck(onsetSec: Double(t0Sample) / sampleRate, strength: strength, odfVal: valC, matched: false)
                             events.append(GuitarVisualEvent(
                                 commitTimeSec: curTimeSec,
                                 kind: .onsetPulse(strength: strength)
