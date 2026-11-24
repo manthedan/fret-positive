@@ -211,13 +211,28 @@ final class LiveBandBrain {
     // MARK: - Explicit Cue Commands (Exact Target Bar Reporting!)
 
     func requestNodAnswer(nowJamSec: Double) -> String {
+        guard !endingCompleted else { return "Ending already scheduled" }
         let curBar = max(0, Int(floor(nowJamSec / barSec)))
-        let beat = (nowJamSec - Double(curBar) * barSec) / beatSec
-        let canAnswerThisBar = (curBar > 0 && beat < 0.55 && barPhase == .baselineScheduled(barIdx: curBar))
-        let targetBar = canAnswerThisBar ? curBar : max(curBar + 1, highestScheduledBar)
+        let beat2Time = grid.slotTime(barIdx: curBar, slot: 4)
+        // If we are early in the current bar with >=120ms headroom before Beat 2, commit the answer IMMEDIATELY!
+        if curBar > 0 && (beat2Time - nowJamSec) >= 0.12 && barPhase == .baselineScheduled(barIdx: curBar),
+           let decIdx = decisions.lastIndex(where: { $0.barIdx == curBar }) {
+            let (modeUsed, slots, notes, reason, batch) = buildNodAnswerSlice(barIdx: curBar)
+            replaceBarSlice(barIdx: curBar, fromSlot: 4, with: batch)
+            setMode(modeUsed, event: "cue_nod_immediate", atSec: nowJamSec, barIdx: curBar, detail: reason)
+            barPhase = .overlayCommitted(barIdx: curBar, kind: modeUsed.modeName)
+            decisions[decIdx].mode = modeUsed.modeName
+            decisions[decIdx].tier = modeUsed.tier
+            decisions[decIdx].quotedSlots = slots
+            decisions[decIdx].quotedLick = notes
+            decisions[decIdx].reason = reason
+            return "Nod! Band answering right now on Bar \(curBar + 1) Beat 2!"
+        }
+        // Otherwise lock it for the exact next unscheduled bar (100% immune to mic tap latency!)
+        let targetBar = max(1, highestScheduledBar + 1)
         pendingNodTargetBar = targetBar
         recordTransition(machine: "ArrangementFSM", from: mode.modeName, to: mode.modeName, event: "cue_nod", atSec: nowJamSec, barIdx: targetBar, detail: "target Bar \(targetBar + 1)")
-        return "Nod locked -> band will answer on Bar \(targetBar + 1)"
+        return "Nod locked -> band stepping forward with answer on Bar \(targetBar + 1)!"
     }
 
     func requestBreakdown(nowJamSec: Double) -> String {
@@ -339,7 +354,26 @@ final class LiveBandBrain {
             breakdownEnteredAtBar = nextBarIdx
             consecutiveHighBars = 0
             nextMode = .breakdown(manual: true, targetBar: nextBarIdx)
-            reason = "Manual breakdown cue -> Bar \(nextBarIdx + 1) hi-hat only"
+            reason = style == .orchestra ? "Manual breakdown -> Bar \(nextBarIdx + 1) string whisper" : "Manual breakdown cue -> Bar \(nextBarIdx + 1) hi-hat only"
+        } else if let nodTarget = pendingNodTargetBar, nextBarIdx >= nodTarget {
+            // Guaranteed lookahead Nod answer: schedule Beat-1 anchor + unmistakable featured band answer on Beats 2-4!
+            pendingNodTargetBar = nil
+            let (modeUsed, slots, notes, nodReason, answerBatch) = buildNodAnswerSlice(barIdx: nextBarIdx)
+            var fullBatch = grooveSliceEvents(barIdx: nextBarIdx, tier: max(2, mode.tier), startSlot: 0, endSlot: 4, boostBeat1: true)
+            fullBatch.append(contentsOf: answerBatch)
+            setMode(modeUsed, event: "cue_nod_bar", atSec: atSec, barIdx: nextBarIdx, detail: nodReason)
+            barPhase = .overlayCommitted(barIdx: nextBarIdx, kind: modeUsed.modeName)
+            emit(fullBatch)
+            decisions.append(BandDecision(
+                barIdx: nextBarIdx,
+                tier: modeUsed.tier,
+                mode: modeUsed.modeName,
+                reason: nodReason,
+                phaseNudgeMs: (phaseNudgeMs * 100).rounded() / 100,
+                quotedSlots: slots,
+                quotedLick: notes
+            ))
+            return
         } else if let summary = latestCompletedSummary {
             // Check whether we are currently in a breakdown and whether summary is FRESH post-breakdown evidence!
             let isCurrentlyBreakdown: Bool
@@ -729,19 +763,42 @@ final class LiveBandBrain {
             let phraseBar = barIdx % 4
 
             if tier == 1 {
-                // Chamber opening: warm strings holding the bar (or split halves) + contrabass root + gentle pulse
+                // Chamber opening: warm strings + contrabass + gentle pianissimo French Horns & floating Flute shimmer!
                 if startSlot == 0 {
                     let holdDur = hasSplitBar ? beatSec * 1.96 : barSec * 0.98
                     for n in chordA {
-                        orchOut.append(makeEvent("keys", barIdx: barIdx, slot: 0, timeSec: grid.slotTime(barIdx: barIdx, slot: 0), note: UInt8(min(84, max(45, n))), vel: 64, durSec: holdDur))
+                        orchOut.append(makeEvent("keys", barIdx: barIdx, slot: 0, timeSec: grid.slotTime(barIdx: barIdx, slot: 0), note: UInt8(min(84, max(45, n))), vel: 68, durSec: holdDur))
                     }
-                    orchOut.append(makeEvent("bass", barIdx: barIdx, slot: 0, timeSec: grid.slotTime(barIdx: barIdx, slot: 0), note: UInt8(min(55, max(31, bRoot1))), vel: 78, durSec: hasSplitBar ? beatSec * 1.9 : beatSec * 3.8))
+                    orchOut.append(makeEvent("bass", barIdx: barIdx, slot: 0, timeSec: grid.slotTime(barIdx: barIdx, slot: 0), note: UInt8(min(55, max(31, bRoot1))), vel: 80, durSec: hasSplitBar ? beatSec * 1.9 : beatSec * 3.8))
+                    // Subtle warm French Horn fifth so all 5 orchestra sections breathe from Bar 1!
+                    if !suppressBeat1Horn {
+                        let hRoot = min(69, max(48, bRoot1 + 12))
+                        orchOut.append(makeEvent("horns", barIdx: barIdx, slot: 0, timeSec: grid.slotTime(barIdx: barIdx, slot: 0), note: UInt8(hRoot), vel: 62, durSec: beatSec * 1.9))
+                        orchOut.append(makeEvent("horns", barIdx: barIdx, slot: 0, timeSec: grid.slotTime(barIdx: barIdx, slot: 0), note: UInt8(min(74, hRoot + 7)), vel: 54, durSec: beatSec * 1.9))
+                    }
+                    // Gentle floating Solo Flute chord-top shimmer on Beat 1
+                    if let top1 = chordA.last {
+                        var fn1 = top1 + 12
+                        while fn1 > 86 { fn1 -= 12 }
+                        while fn1 < 67 { fn1 += 12 }
+                        orchOut.append(makeEvent("winds", barIdx: barIdx, slot: 0, timeSec: grid.slotTime(barIdx: barIdx, slot: 0), note: UInt8(fn1), vel: 56, durSec: beatSec * 1.6))
+                    }
                 }
-                if hasSplitBar && startSlot <= 8 && endSlot > 8 {
-                    for n in chordA2 {
-                        orchOut.append(makeEvent("keys", barIdx: barIdx, slot: 8, timeSec: grid.slotTime(barIdx: barIdx, slot: 8), note: UInt8(min(84, max(45, n))), vel: 64, durSec: beatSec * 1.96))
+                if startSlot <= 8 && endSlot > 8 {
+                    if hasSplitBar {
+                        for n in chordA2 {
+                            orchOut.append(makeEvent("keys", barIdx: barIdx, slot: 8, timeSec: grid.slotTime(barIdx: barIdx, slot: 8), note: UInt8(min(84, max(45, n))), vel: 68, durSec: beatSec * 1.96))
+                        }
+                        orchOut.append(makeEvent("bass", barIdx: barIdx, slot: 8, timeSec: grid.slotTime(barIdx: barIdx, slot: 8), note: UInt8(min(55, max(31, bRoot2))), vel: 78, durSec: beatSec * 1.9))
                     }
-                    orchOut.append(makeEvent("bass", barIdx: barIdx, slot: 8, timeSec: grid.slotTime(barIdx: barIdx, slot: 8), note: UInt8(min(55, max(31, bRoot2))), vel: 76, durSec: beatSec * 1.9))
+                    // Soft Flute answer shimmer on Beat 3
+                    let cBeat3 = hasSplitBar ? chordA2 : chordB2
+                    if cBeat3.count >= 2 {
+                        var fn3 = cBeat3[min(2, cBeat3.count - 1)] + 12
+                        while fn3 > 86 { fn3 -= 12 }
+                        while fn3 < 67 { fn3 += 12 }
+                        orchOut.append(makeEvent("winds", barIdx: barIdx, slot: 8, timeSec: grid.slotTime(barIdx: barIdx, slot: 8), note: UInt8(fn3), vel: 52, durSec: beatSec * 1.4))
+                    }
                 }
                 for s in startSlot..<endSlot where s == 0 || s == 8 {
                     let t = grid.slotTime(barIdx: barIdx, slot: s)
@@ -1020,14 +1077,23 @@ final class LiveBandBrain {
             }
         }
 
-        // Funk & Blues Horn Section Stabs (Tower of Power / James Brown hits on Tier 3 peaks & bar-4 turnarounds!)
-        if style != .neosoul && tier >= 3 {
-            let hornSlots: [(Int, [Int], Int, Double)] = (phraseBar == 0 || phraseBar == 2)
-                ? [(0, chordA, 92, min(0.20, s16 * 1.4)), (6, chordB, 86, min(0.18, s16 * 1.2))]
-                : [(10, chordA, 90, min(0.20, s16 * 1.4))]
+        // Funk & Blues Horn Section Stabs (active from Tier 2 turnarounds + full Tier 3 punches!)
+        if style != .neosoul && tier >= 2 {
+            let hornSlots: [(Int, [Int], Int, Double)]
+            if tier >= 3 {
+                hornSlots = (phraseBar == 0 || phraseBar == 2)
+                    ? [(0, chordA, 92, min(0.20, s16 * 1.4)), (6, chordB, 86, min(0.18, s16 * 1.2))]
+                    : [(10, chordA, 90, min(0.20, s16 * 1.4))]
+            } else {
+                // Tasteful Tier-2 horn punches on bars 2 & 4 so horns are clearly alive during normal grooving!
+                hornSlots = (phraseBar == 1 || phraseBar == 3)
+                    ? [(10, chordB, 82, min(0.20, s16 * 1.4))]
+                    : []
+            }
             for (s, chord, vel, dur) in hornSlots where s >= startSlot && s < maxAccompSlot {
                 if suppressBeat1Horn && s == 0 { continue }
-                for n in chord.prefix(3) {
+                let activeChord = (hasSplitBar && s >= 8) ? chordA2 : chord
+                for n in activeChord.prefix(3) {
                     out.append(makeEvent("horns", barIdx: barIdx, slot: s, timeSec: grid.slotTime(barIdx: barIdx, slot: s), note: UInt8(min(79, max(52, n))), vel: vel, durSec: dur, nudgeMs: nudge * 0.5))
                 }
             }
@@ -1107,5 +1173,67 @@ final class LiveBandBrain {
             quotedNotes.append(note)
         }
         return (quotedSlots, quotedNotes, out)
+    }
+
+    /// Builds an unmistakable, joyful featured band answer for the "Nod / Answer" (`Space`) cue —
+    /// quotes the player's lead lick if available, OR unleashes a soaring Flute+Horn / Brass+Rhodes melodic flourish!
+    private func buildNodAnswerSlice(barIdx: Int) -> (mode: BandMode, slots: [Int], notes: [Int], reason: String, events: [ScheduledMIDIEvent]) {
+        if lickBarsAgo <= 2 && lastLeadLick.count >= 2 {
+            let (slots, notes, batch) = lickAndRiffAnswerEvents(barIdx: barIdx)
+            lickBarsAgo = 99
+            riffBarsAgo = 99
+            let r = style == .orchestra
+                ? "Nod -> Solo Flute + French Horn answered your \(notes.count)-note melody!"
+                : "Nod -> Band quoted your \(notes.count)-note lick + drum fill!"
+            return (.lickAnswer, slots, notes, r, batch)
+        }
+        // Featured instrumental flourish over active bar harmony (works even when strumming chords!)
+        let (br, _, chordA, chordB, _) = chordContextForBar(barIdx, slot: 8)
+        let fallbackRiff = rememberedRiff ?? (0..<16).map { [4, 6, 8, 10, 12, 14].contains($0) ? 0.75 : 0.0 }
+        let (slots, drumAndBass) = drummerRiffQuoteEvents(barIdx: barIdx, riffAccents: fallbackRiff)
+        var out = drumAndBass
+        var featuredNotes: [Int] = []
+
+        if style == .orchestra {
+            // Soaring Solo Flute ascending flourish + noble French Horn swell + lush String pad!
+            let melodySlots = [4, 6, 8, 10, 12, 14]
+            let pool = (chordA + chordB).sorted()
+            for (idx, s) in melodySlots.enumerated() {
+                var fn = pool[idx % max(1, pool.count)] + 12
+                while fn > 86 { fn -= 12 }
+                while fn < 69 { fn += 12 }
+                let t = grid.slotTime(barIdx: barIdx, slot: s)
+                out.append(makeEvent("winds", barIdx: barIdx, slot: s, timeSec: t, note: UInt8(fn), vel: 98 + (idx == 4 ? 12 : 0), durSec: beatSec * 0.65))
+                featuredNotes.append(fn)
+            }
+            let hRoot = min(69, max(48, (br > 48 ? br - 12 : br) + 12))
+            let t4 = grid.slotTime(barIdx: barIdx, slot: 4)
+            let t10 = grid.slotTime(barIdx: barIdx, slot: 10)
+            out.append(makeEvent("horns", barIdx: barIdx, slot: 4, timeSec: t4, note: UInt8(hRoot), vel: 104, durSec: beatSec * 1.4))
+            out.append(makeEvent("horns", barIdx: barIdx, slot: 4, timeSec: t4, note: UInt8(min(74, hRoot + 7)), vel: 96, durSec: beatSec * 1.4))
+            out.append(makeEvent("horns", barIdx: barIdx, slot: 10, timeSec: t10, note: UInt8(min(74, hRoot + 12)), vel: 108, durSec: beatSec * 1.4))
+            for n in chordA.prefix(3) {
+                out.append(makeEvent("keys", barIdx: barIdx, slot: 4, timeSec: t4, note: UInt8(min(84, max(48, n))), vel: 90, durSec: beatSec * 2.9))
+            }
+            return (.lickAnswer, slots, featuredNotes, "Nod -> Solo Flute flourish + French Horn swell + tom fill!", out)
+        } else {
+            // Punchy Horn Section + Rhodes call-and-response answer + tom cascade!
+            let hitSlots = [4, 7, 10, 12]
+            for (idx, s) in hitSlots.enumerated() {
+                let chord = (idx % 2 == 0) ? chordA : chordB
+                let t = grid.slotTime(barIdx: barIdx, slot: s)
+                for n in chord.prefix(3) {
+                    out.append(makeEvent("keys", barIdx: barIdx, slot: s, timeSec: t, note: UInt8(min(81, max(52, n))), vel: 92, durSec: beatSec * 0.45))
+                    if style != .neosoul {
+                        out.append(makeEvent("horns", barIdx: barIdx, slot: s, timeSec: t, note: UInt8(min(79, max(52, n))), vel: 104, durSec: beatSec * 0.38))
+                    }
+                }
+                if let top = chord.last { featuredNotes.append(top) }
+            }
+            let r = style == .neosoul
+                ? "Nod -> Rhodes chord answer + drummer fill!"
+                : "Nod -> Horn section + Rhodes punch + drummer fill!"
+            return (.riffQuote, slots, featuredNotes, r, out)
+        }
     }
 }

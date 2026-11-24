@@ -83,6 +83,10 @@ final class JamStudioViewModel: ObservableObject {
     @Published var keyName: String = "D"
     @Published var chordsText: String = "D | Am | C | G"
     @Published var recordSession: Bool = true
+    @Published var couchMode: Bool = false
+
+    // Live Bus Activity LEDs (lights up whenever a bus triggers a note!)
+    @Published var activeBusTracks: Set<String> = []
 
     // Mixer State (0.0 ... 1.5 gain scale)
     @Published var drumsVolume: Double = 1.0 { didSet { activeEngine?.setBusGainScale(track: "drums", scale: Float(drumsVolume)) } }
@@ -136,7 +140,12 @@ final class JamStudioViewModel: ObservableObject {
 
     // Internal engine ownership
     private var activeEngine: LiveJamEngine?
+    private var activeBrainForClock: LiveBandBrain?
     private var activeSessionDir: URL?
+    private var visualClockTimer: Timer?
+    private var jamClockStartHostSec: Double = 0.0
+    private var jamAudibleDelaySec: Double = 0.012
+    private var trackLastActiveHost: [String: Double] = [:]
     private nonisolated let cancelFlag = AtomicCancelFlag()
     private nonisolated let hudThrottle = HudThrottle()
     private var tapTimes: [Double] = []
@@ -189,6 +198,8 @@ final class JamStudioViewModel: ObservableObject {
         let info = inspectDefaultOutputDevice()
         outputDeviceName = info.outputName
         isBluetooth = info.isBluetooth
+        // Auto-enable Couch Mode (speaker bleed guard) when playing on built-in MacBook Speakers!
+        couchMode = info.outputName.localizedCaseInsensitiveContains("Speakers")
         availableInputDevices = listAudioInputDevices()
         let (resolved, avoided) = resolvePreferredInputDevice(devices: availableInputDevices, requestedID: selectedInputDeviceID)
         resolvedInputName = resolved?.name ?? "Default Mic"
@@ -413,7 +424,8 @@ final class JamStudioViewModel: ObservableObject {
         let curBpm = bpm
         let curKey = keyName
         let customChart = parsedChart
-        let noiseGate = calibratedNoiseThresh
+        let useCouchMode = couchMode
+        let noiseGate = useCouchMode ? max(calibratedNoiseThresh, 0.042) : calibratedNoiseThresh
         let latOffset = calibratedOffsetSec
         let shouldRecord = recordSession
         let reqInputID = selectedInputDeviceID
@@ -441,6 +453,7 @@ final class JamStudioViewModel: ObservableObject {
             guard let self = self else { return }
             let engine = LiveJamEngine()
             engine.suppressConsoleLogs = true
+            engine.couchMode = useCouchMode
             do {
                 let sr = try engine.setupAudio(recordDir: sessionDir, style: curStyle, attachMicTap: true, preferredInputDeviceID: reqInputID)
                 let (rootMidi, resolvedKey, _) = parseKeyName(curKey)
@@ -470,6 +483,23 @@ final class JamStudioViewModel: ObservableObject {
                     }
                 }
 
+                engine.onJamClockStarted = { [weak self, weak brain] startHost, outDelay in
+                    Task { @MainActor [weak self] in
+                        guard let self = self else { return }
+                        self.activeBrainForClock = brain
+                        self.startVisualAudioClock(startHostSec: startHost, audibleDelaySec: outDelay)
+                    }
+                }
+
+                engine.onTrackActivity = { [weak self] track in
+                    let now = ProcessInfo.processInfo.systemUptime
+                    Task { @MainActor [weak self] in
+                        guard let self = self, self.phase == .jamming else { return }
+                        self.trackLastActiveHost[track] = now
+                        self.activeBusTracks.insert(track)
+                    }
+                }
+
                 engine.onRouteChanged = { [weak self] in
                     Task { @MainActor [weak self] in
                         self?.pushFeed("Audio route changed — stopped cleanly")
@@ -483,14 +513,9 @@ final class JamStudioViewModel: ObservableObject {
                     }
                 }
 
-                engine.onHudUpdate = { [weak self, weak brain] ef, dec in
-                    guard let brain = brain else { return }
-                    guard throttle.shouldEmit(minInterval: 0.04) else { return }
-
-                    let curChord = brain.activeChordLabel(barIdx: ef.barIdx, beatInBar: ef.beatInBar)
-                    let nxtChord = brain.nextBarChordLabel(barIdx: ef.barIdx)
-                    let barNum = ef.barIdx + 1
-                    let beatIdx = min(3, max(0, Int(ef.beatInBar)))
+                // Mic tap updates ONLY mic meter, player role & band arrangement decisions (NEVER chord/beat clock!)
+                engine.onHudUpdate = { [weak self] ef, dec in
+                    guard throttle.shouldEmit(minInterval: 0.035) else { return }
                     let normMic = min(1.0, max(0.0, (ef.rmsDb + 54.0) / 44.0))
                     let db = ef.rmsDb
                     let role = ef.role.uppercased()
@@ -500,10 +525,6 @@ final class JamStudioViewModel: ObservableObject {
 
                     Task { @MainActor [weak self] in
                         guard let self = self, self.phase == .jamming else { return }
-                        self.currentBar = barNum
-                        self.currentBeat = beatIdx
-                        self.currentChord = curChord
-                        self.nextChord = nxtChord
                         self.micLevel = normMic
                         self.micDb = db
                         self.playerRole = role
@@ -559,6 +580,10 @@ final class JamStudioViewModel: ObservableObject {
 
     func stopJam(reason: String = "user_quit") {
         setCancelFlag(true)
+        stopVisualAudioClock()
+        activeBrainForClock = nil
+        activeBusTracks.removeAll()
+        trackLastActiveHost.removeAll()
         guard let engine = activeEngine else {
             phase = .idle
             return
@@ -683,6 +708,47 @@ final class JamStudioViewModel: ObservableObject {
         eng.sessionQueue.async { [weak self, weak eng] in
             eng?.brain?.resetRiffMemory()
             Task { @MainActor [weak self] in self?.pushFeed("Riff & lick memory cleared") }
+        }
+    }
+
+    private func startVisualAudioClock(startHostSec: Double, audibleDelaySec: Double) {
+        stopVisualAudioClock()
+        jamClockStartHostSec = startHostSec
+        jamAudibleDelaySec = audibleDelaySec
+        // 60 FPS high-precision visual sync locked directly to the audible CoreAudio output clock!
+        visualClockTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.tickVisualAudioClock()
+            }
+        }
+        tickVisualAudioClock()
+    }
+
+    private func stopVisualAudioClock() {
+        visualClockTimer?.invalidate()
+        visualClockTimer = nil
+    }
+
+    private func tickVisualAudioClock() {
+        guard phase == .jamming, let brain = activeBrainForClock else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        let audibleSec = max(0.0, now - jamClockStartHostSec - jamAudibleDelaySec)
+        let barIdx = Int(floor(audibleSec / brain.barSec))
+        let beatInBar = (audibleSec - Double(barIdx) * brain.barSec) / brain.beatSec
+        let newBar = barIdx + 1
+        let newBeat = min(3, max(0, Int(floor(beatInBar))))
+        let newCurChord = brain.activeChordLabel(barIdx: barIdx, beatInBar: beatInBar)
+        let newNxtChord = brain.nextBarChordLabel(barIdx: barIdx)
+
+        if currentBar != newBar { currentBar = newBar }
+        if currentBeat != newBeat { currentBeat = newBeat }
+        if currentChord != newCurChord { currentChord = newCurChord }
+        if nextChord != newNxtChord { nextChord = newNxtChord }
+
+        // Smoothly expire bus activity LEDs 220ms after last note-on
+        if !activeBusTracks.isEmpty {
+            let expired = activeBusTracks.filter { (now - (trackLastActiveHost[$0] ?? 0)) > 0.22 }
+            for t in expired { activeBusTracks.remove(t) }
         }
     }
 

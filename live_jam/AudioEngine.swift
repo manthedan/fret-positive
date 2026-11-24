@@ -348,11 +348,14 @@ final class LiveJamEngine: @unchecked Sendable {
     var ear: LiveMusicalEar!
     var brain: LiveBandBrain!
     var onHudUpdate: ((EarFrame, BandDecision?) -> Void)?
+    var onJamClockStarted: ((Double, Double) -> Void)?
+    var onTrackActivity: ((String) -> Void)?
     var onRouteChanged: (() -> Void)?
     var onCalibrationStep: ((String, Int, Int) -> Void)?
     var onCountInBeat: ((Int, Int) -> Void)?
     var onEndingComplete: (() -> Void)?
     var suppressConsoleLogs: Bool = false
+    var couchMode: Bool = false
 
     static func resolveStudioKitURL() -> URL? {
         let exeDir = URL(fileURLWithPath: CommandLine.arguments[0]).deletingLastPathComponent()
@@ -468,7 +471,7 @@ final class LiveJamEngine: @unchecked Sendable {
         keys.volume = unmutedKeysVolume * keysGainScale
         horns.volume = unmutedHornsVolume * hornsGainScale
         winds.volume = unmutedWindsVolume * windsGainScale
-        bandMixer.outputVolume = 0.62
+        bandMixer.outputVolume = couchMode ? 0.44 : 0.62
 
         let bankURL = URL(fileURLWithPath: "/System/Library/Components/CoreAudio.component/Contents/Resources/gs_instruments.dls")
         if !useStudioDrums {
@@ -982,6 +985,16 @@ final class LiveJamEngine: @unchecked Sendable {
             _ = sessionFSM.send(.startJam(startHostSec: startNow), atSec: 0)
             brain.scheduleOpeningBar()
         }
+        // Compute exact audible output delay so on-screen chords & beats flip at the EXACT moment audio hits your ears!
+        let hwLatency = engine.outputNode.presentationLatency
+        let outInfo = inspectDefaultOutputDevice()
+        let audibleDelay: Double
+        if outInfo.isBluetooth {
+            audibleDelay = max(hwLatency, ear?.latencyOffsetSec ?? outInfo.defaultOffsetSec)
+        } else {
+            audibleDelay = min(0.06, max(0.008, hwLatency))
+        }
+        onJamClockStarted?(startNow, audibleDelay)
 
         let barTimer = DispatchSource.makeTimerSource(queue: sessionQueue)
         barTimer.schedule(deadline: .now(), repeating: .milliseconds(25), leeway: .milliseconds(4))
@@ -1157,6 +1170,7 @@ final class LiveJamEngine: @unchecked Sendable {
                     }
                     rack.scheduleTrigger(note: ev.note, velocity: ev.vel, atHostSec: targetHost, barIdx: ev.barIdx, logicalSlot: ev.logicalSlot)
                     _ = voiceLedger.beginSounding(track: "drums", pitch: ev.note, noteId: ev.noteId)
+                    onTrackActivity?("drums")
                 }
                 continue
             }
@@ -1175,6 +1189,7 @@ final class LiveJamEngine: @unchecked Sendable {
                     scheduleSampleAccurateMIDI(unit: unit, status: 0x80, data1: ev.note, data2: 0, targetHostSec: targetHost)
                 }
                 scheduleSampleAccurateMIDI(unit: unit, status: 0x90, data1: ev.note, data2: ev.vel, targetHostSec: targetHost)
+                onTrackActivity?(ev.track)
             } else {
                 if voiceLedger.releaseIfOwner(track: ev.track, pitch: ev.note, noteId: ev.noteId) {
                     scheduleSampleAccurateMIDI(unit: unit, status: 0x80, data1: ev.note, data2: 0, targetHostSec: targetHost)
@@ -1191,6 +1206,7 @@ final class LiveJamEngine: @unchecked Sendable {
         hopAccumulator.append(contentsOf: mono)
         let nowJam = ProcessInfo.processInfo.systemUptime - jamStart
 
+        var latestFrame: EarFrame? = nil
         while (hopAccumulator.count - hopReadOffset) >= hopN {
             let hopStart = nextHopStartSec ?? bufStartSec
             let hopEndAbs = hopStart + Double(hopN) / sr
@@ -1211,8 +1227,12 @@ final class LiveJamEngine: @unchecked Sendable {
                 if let stopAt = brain.endingStopTimeSec, sessionFSM.endingStopAtJamSec == nil {
                     _ = sessionFSM.send(.scheduleEnding(stopAtJamSec: stopAt), atSec: nowJam)
                 }
-                onHudUpdate?(ef, brain.decisions.last)
+                latestFrame = ef
             }
+        }
+        // Emit the NEWEST frame in this buffer (never the 100ms-stale first hop!)
+        if let ef = latestFrame {
+            onHudUpdate?(ef, brain.decisions.last)
         }
         // Periodically compact read cursor to avoid unbounded growth
         if hopReadOffset >= hopN * 8 {
