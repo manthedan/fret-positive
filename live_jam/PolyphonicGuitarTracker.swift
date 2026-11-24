@@ -547,6 +547,11 @@ final class PolyphonicGuitarTracker {
             let minRemFrac = (iter == 1) ? 0.36 : 0.25
             if iter > 0 && tot < minRemFrac * tot0 { break }
 
+            // Precompute peak energy above the wooden acoustic body-resonance band (~205 Hz: A0 ~98Hz & T(1,1) ~182Hz)
+            // so treble/mid plucks aren't crushed when the guitar's wooden soundbox thumps at 98Hz + 182Hz!
+            let totAboveBody = remaining.reduce(0.0) { $0 + ($1.freq >= 205.0 ? $1.amp : 0.0) }
+            let totBody = tot - totAboveBody
+
             let lo = max(Self.minMidi, loMidi)
             let count = Self.maxMidi - lo + 1
             var bestScore = 0.0
@@ -559,11 +564,12 @@ final class PolyphonicGuitarTracker {
             for idx in 0..<count {
                 let m = lo + idx
                 let f0 = midiFreqs[m - Self.minMidi]
-                let H = min(10, Int(5200.0 / f0))
+                let H = min(12, Int(4800.0 / f0))
                 guard H >= 2 else { continue }
 
                 var found = [Double](repeating: 0.0, count: H)
                 var expl = 0.0
+                var explAboveBody = 0.0
                 for (fp, a) in remaining {
                     let h = Int((fp / f0).rounded())
                     if h < 1 || h > H { continue }
@@ -573,12 +579,14 @@ final class PolyphonicGuitarTracker {
                     let g = exp(-0.5 * df * df)
                     let ag = a * g
                     expl += ag
+                    if fp >= 205.0 { explAboveBody += ag }
                     if ag > found[h - 1] { found[h - 1] = ag }
                 }
 
                 var ref = 1e-12
                 for v in found where v > ref { ref = v }
-                let Hp = min(H, 8)
+                let Hp = min(H, 10)
+                var hitCount = 0
                 var hitCount6 = 0
                 var wHitSum = 0.0
                 var wSum = 0.0
@@ -586,35 +594,61 @@ final class PolyphonicGuitarTracker {
                     var wh = 1.0 / sqrt(Double(hIdx + 1))
                     if hIdx == 0 && f0 < 140.0 { wh *= 0.30 } // bass fundamental physically weaker on acoustic / laptop mics!
                     wSum += wh
-                    if found[hIdx] > 0.075 * ref {
+                    if found[hIdx] > 0.07 * ref {
                         wHitSum += wh
+                        hitCount += 1
                         if hIdx < 6 { hitCount6 += 1 }
                     }
                 }
-                let explRatio = expl / max(tot, 1e-12)
-                // Warm fingerstyle real acoustic notes (e.g. thumb/finger-plucked D4, A3) often have just
-                // 2 dominant harmonics (fundamental h=1 + octave h=2) alongside wooden body thump (~98Hz / ~185Hz)!
+                // For mid/treble notes (f0 >= 205Hz), discount sub-205Hz wooden body thump (A0 ~98Hz & T(1,1) ~182Hz)
+                // from the denominator — a treble string's harmonics all live >= 205Hz!
+                let effTot: Double
+                if f0 >= 205.0 && totAboveBody > 0.15 * tot {
+                    effTot = totAboveBody + 0.18 * totBody
+                } else {
+                    effTot = tot
+                }
+                let explRatio = (f0 >= 205.0 ? explAboveBody : expl) / max(effTot, 1e-12)
+                let maxAboveBodyAmp = remaining.reduce(0.0) { $1.freq >= 205.0 ? max($0, $1.amp) : $0 }
                 let maxRemAmp = remaining.reduce(0.0) { max($0, $1.amp) }
-                let dominantWarmPair = (iter == 0 && hitCount6 >= 2 && found[0] >= 0.65 * maxRemAmp && H >= 2 && found[1] >= 0.08 * found[0] && explRatio >= 0.34)
+                let localMaxAmp = (f0 >= 205.0 && maxAboveBodyAmp > 0) ? maxAboveBodyAmp : maxRemAmp
+
+                // Warm fingerstyle acoustic notes (e.g. thumb/finger-plucked D4, A3) often have just 2 strong partials
+                // (h=1 + h=2, or h=1 + h=4) when finger-flesh plucking rolls off intermediate harmonics!
+                let hasSecondOrFourth = (H >= 2 && found[1] >= 0.07 * found[0]) || (H >= 4 && found[3] >= 0.08 * found[0])
+                let dominantWarmPair = (iter == 0 && hitCount >= 2 && found[0] >= 0.60 * localMaxAmp && hasSecondOrFourth && explRatio >= 0.34)
                 let hasLowAnchor = (found[0] > 0.14 * ref) || (H >= 2 && found[1] > 0.14 * ref)
-                let minHitsOK = (hitCount6 >= min(3, Hp)) || dominantWarmPair || (iter == 0 && hitCount6 >= 2 && hasLowAnchor && explRatio >= 0.50)
+                let minHitsOK = (hitCount6 >= min(3, Hp)) || (hitCount >= 3 && hasLowAnchor) || dominantWarmPair || (iter == 0 && hitCount >= 2 && hasLowAnchor && explRatio >= 0.50)
                 if !minHitsOK { continue }
 
                 var pres = wHitSum / max(wSum, 1e-9)
-                // Don't crush a pure, warm 2-harmonic fingerpicked fundamental (h=1 is loudest peak + clean h=2)
-                // just because finger-flesh plucking rolls off harmonics h=3..8!
-                if dominantWarmPair && pres < 0.58 {
-                    pres = 0.58 + (pres * 0.35)
+                if dominantWarmPair && pres < 0.62 {
+                    pres = 0.62 + (pres * 0.30)
                 }
-                // Preserve crisp odd-harmonic octave accuracy (penalize sub-octave ghosts lacking h=1,3,5)
-                let oddEnergy = found[0] + (H >= 3 ? found[2] : 0.0) + (H >= 5 ? found[4] : 0.0)
-                let evenEnergy = (H >= 2 ? found[1] : 0.0) + (H >= 4 ? found[3] : 0.0) + (H >= 6 ? found[5] : 0.0)
-                let oddPenalty: Double = (oddEnergy < 0.08 * evenEnergy && f0 < 260.0) ? 0.60 : 1.0
-                // Penalize wooden body-thump false bass (Helmholtz A0 ~98Hz): a real bass string (E2..A2) has h=2 or h=4,
-                // whereas a body thump accompanying a treble pluck has lone ~98Hz + a single treble note (no h=2 & no h=4)!
-                let isLikelyBodyThump = (f0 < 115.0 && H >= 4 && found[1] < 0.15 * found[0] && found[3] < 0.08 * found[0])
-                let bodyPenalty: Double = isLikelyBodyThump ? 0.45 : 1.0
-                let score = explRatio * pow(pres, 1.25) * oddPenalty * bodyPenalty
+
+                // Upper-harmonic octave & twelfth discriminator (EXCLUDES h=1,2 in the <205Hz body-resonance zone!):
+                //  1) Sub-octave ghost check (e.g. F#3=185Hz body thump masquerading under F#4=370Hz):
+                //     Only applies inside the <205Hz body-resonance zone when h=2 is strong (>=0.55*h=1) AND odd upper partials h=3,5,7 are absent!
+                let upperOdd = (H >= 3 ? found[2] : 0.0) + (H >= 5 ? found[4] : 0.0) + (H >= 7 ? found[6] : 0.0)
+                let upperEven = (H >= 2 ? found[1] : 0.0) + (H >= 4 ? found[3] : 0.0) + (H >= 6 ? found[5] : 0.0)
+                let subOctaveGhost = (f0 < 205.0 && H >= 2 && found[1] >= 0.55 * found[0] && upperEven > 0.10 * ref && upperOdd < 0.08 * upperEven)
+
+                //  2) Sub-twelfth / Helmholtz A0 body-thump check (e.g. G2=98Hz + 196Hz body thump under D4=294Hz):
+                //     A true bass string (E2..B2) has energy at h=4,5,7,8 (non-multiples of 3*f0).
+                //     If ALL upper energy (>=210Hz) sits exclusively at multiples of 3*f0 (h=3,6,9,12) -> it's D4 + A0 thump!
+                let mult3Upper = (H >= 3 ? found[2] : 0.0) + (H >= 6 ? found[5] : 0.0) + (H >= 9 ? found[8] : 0.0) + (H >= 12 ? found[11] : 0.0)
+                let nonMult3Upper = (H >= 4 ? found[3] : 0.0) + (H >= 5 ? found[4] : 0.0) + (H >= 7 ? found[6] : 0.0) + (H >= 8 ? found[7] : 0.0) + (H >= 10 ? found[9] : 0.0)
+                let subTwelfthBodyGhost = (f0 < 120.0 && mult3Upper > 0.08 * ref && nonMult3Upper < 0.10 * mult3Upper)
+
+                //  3) Lone Helmholtz A0 body thump with NO upper harmonic series at all (no h=2..5):
+                let isLoneBodyThump = (f0 < 115.0 && H >= 5 && (found[1] + found[3] + found[4]) < 0.15 * found[0])
+
+                var ghostPenalty = 1.0
+                if subOctaveGhost { ghostPenalty *= 0.32 }
+                if subTwelfthBodyGhost { ghostPenalty *= 0.25 }
+                if isLoneBodyThump { ghostPenalty *= 0.35 }
+
+                let score = explRatio * pow(pres, 1.20) * ghostPenalty
 
                 if score > bestScore {
                     secondScore = bestScore
@@ -628,7 +662,23 @@ final class PolyphonicGuitarTracker {
                 }
             }
 
-            guard bestMidi >= 0 else { break }
+            guard bestMidi >= 0 else {
+                // Pure warm-fundamental fallback for fingerstyle re-plucks where upper harmonics were already ringing
+                // and canceled in the differential spectrum, leaving ONE razor-sharp tonal peak >= 205Hz!
+                if iter == 0 && tonality >= 14.0 && totAboveBody > 0 {
+                    let upperPeaks = remaining.filter { $0.freq >= 205.0 && $0.freq <= 680.0 }
+                    if let dom = upperPeaks.max(by: { $0.amp < $1.amp }),
+                       dom.amp >= 0.72 * totAboveBody {
+                        let mF = 69.0 + 12.0 * log2(dom.freq / 440.0)
+                        let m = Int(mF.rounded())
+                        let centsOff = abs(mF - Double(m)) * 100.0
+                        if m >= max(Self.minMidi, loMidi) && m <= 76 && centsOff <= 32.0 {
+                            results.append((m, 0.35, 1.5))
+                        }
+                    }
+                }
+                break
+            }
             // Accept EITHER:
             //   (a) clean single/fingerpicked note (score >= 0.22 on iter 0, >= 0.25 on extra strum voices), OR
             //   (b) rich harmonic member of a genuinely tonal multi-string acoustic chord strum (tonality >= 7.0, <= E5)!
