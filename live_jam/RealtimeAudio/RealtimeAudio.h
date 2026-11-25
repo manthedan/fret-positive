@@ -1,15 +1,15 @@
 #import <AVFoundation/AVFoundation.h>
 
-// Clang emits block invoke functions that pass just the context pointer to Swift.
-// Keep the owner alive with the node, outside the invocation path.
 #import <objc/runtime.h>
+
 NS_ASSUME_NONNULL_BEGIN
 static inline const AudioBuffer *LJBuffers(const AudioBufferList *list) { return list->mBuffers; }
 
 extern OSStatus LJRenderDrums(void *, const AudioTimeStamp *, AVAudioFrameCount, AudioBufferList *);
-extern OSStatus LJCaptureMic(void *, const AudioTimeStamp *, AVAudioFrameCount, const AudioBufferList *);
 
-static inline AVAudioSourceNode *LJDrumSource(AVAudioFormat *format, id owner, void *context) {
+// Each node retains its owner. The render blocks capture just its unretained address.
+static inline AVAudioSourceNode *LJDrumSource(AVAudioFormat *format, id owner) {
+    void *context = (__bridge void *)owner;
     AVAudioSourceNode *node = [[AVAudioSourceNode alloc] initWithFormat:format renderBlock:
         ^OSStatus(BOOL *silent, const AudioTimeStamp *ts, AVAudioFrameCount frames, AudioBufferList *buffers) {
             return LJRenderDrums(context, ts, frames, buffers);
@@ -19,7 +19,10 @@ static inline AVAudioSourceNode *LJDrumSource(AVAudioFormat *format, id owner, v
     return node;
 }
 
-static inline AVAudioSinkNode *LJMicSink(id owner, void *context) {
+extern OSStatus LJCaptureMic(void *, const AudioTimeStamp *, AVAudioFrameCount, const AudioBufferList *);
+
+static inline AVAudioSinkNode *LJMicSink(id owner) {
+    void *context = (__bridge void *)owner;
     AVAudioSinkNode *node = [[AVAudioSinkNode alloc] initWithReceiverBlock:
         ^OSStatus(const AudioTimeStamp *ts, AVAudioFrameCount frames, const AudioBufferList *buffers) {
             return LJCaptureMic(context, ts, frames, buffers);
@@ -29,9 +32,7 @@ static inline AVAudioSinkNode *LJMicSink(id owner, void *context) {
     return node;
 }
 
-// AVAudioEngine reports a graph mutation it cannot perform (a format the device changed under setup, a node
-// that is no longer attached) by raising an NSException, which Swift cannot catch. Run the mutation here and
-// hand the failure back as an NSError. Setup-time only: never on a render or capture callback.
+// Only for graph setup and teardown. Swift cannot catch AVAudioEngine exceptions.
 static NSString *const LJObjCExceptionDomain = @"LiveJam.ObjCException";
 static NSString *const LJObjCExceptionNameKey = @"LJExceptionName";
 

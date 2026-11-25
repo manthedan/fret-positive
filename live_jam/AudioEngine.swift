@@ -75,11 +75,11 @@ private func getAudioDeviceInputChannelCount(_ deviceID: AudioDeviceID) -> Int {
     return buffers.reduce(0) { $0 + Int($1.mNumberChannels) }
 }
 
-func getDefaultOutputDeviceID() -> AudioDeviceID {
+func defaultAudioDevice(_ selector: AudioObjectPropertySelector) -> AudioDeviceID {
     var deviceID = AudioDeviceID(0)
     var size = UInt32(MemoryLayout<AudioDeviceID>.size)
     var addr = AudioObjectPropertyAddress(
-        mSelector: kAudioHardwarePropertyDefaultOutputDevice,
+        mSelector: selector,
         mScope: kAudioObjectPropertyScopeGlobal,
         mElement: kAudioObjectPropertyElementMain
     )
@@ -104,18 +104,6 @@ func audioDeviceUID(_ deviceID: AudioDeviceID) -> String? {
     return uidRef?.takeRetainedValue() as String?
 }
 
-func getDefaultInputDeviceID() -> AudioDeviceID {
-    var deviceID = AudioDeviceID(0)
-    var size = UInt32(MemoryLayout<AudioDeviceID>.size)
-    var addr = AudioObjectPropertyAddress(
-        mSelector: kAudioHardwarePropertyDefaultInputDevice,
-        mScope: kAudioObjectPropertyScopeGlobal,
-        mElement: kAudioObjectPropertyElementMain
-    )
-    _ = AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &size, &deviceID)
-    return deviceID
-}
-
 func listAudioInputDevices() -> [AudioInputDeviceInfo] {
     var addr = AudioObjectPropertyAddress(
         mSelector: kAudioHardwarePropertyDevices,
@@ -131,7 +119,7 @@ func listAudioInputDevices() -> [AudioInputDeviceInfo] {
     guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &size, &ids) == noErr else {
         return []
     }
-    let defaultIn = getDefaultInputDeviceID()
+    let defaultIn = defaultAudioDevice(kAudioHardwarePropertyDefaultInputDevice)
     var result: [AudioInputDeviceInfo] = []
     for devID in ids {
         let channels = getAudioDeviceInputChannelCount(devID)
@@ -185,16 +173,10 @@ func resolvePreferredInputDevice(
 }
 
 func inspectDefaultOutputDevice() -> AudioDeviceInfo {
-    var deviceID = AudioDeviceID(0)
-    var size = UInt32(MemoryLayout<AudioDeviceID>.size)
-    var addr = AudioObjectPropertyAddress(
-        mSelector: kAudioHardwarePropertyDefaultOutputDevice,
-        mScope: kAudioObjectPropertyScopeGlobal,
-        mElement: kAudioObjectPropertyElementMain
-    )
+    let deviceID = defaultAudioDevice(kAudioHardwarePropertyDefaultOutputDevice)
     var name = "Default Output"
     var isBT = false
-    if AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &size, &deviceID) == noErr {
+    if deviceID != kAudioObjectUnknown {
         name = getAudioDeviceName(deviceID)
         let tr = getAudioDeviceTransport(deviceID)
         isBT = (tr == kAudioDeviceTransportTypeBluetooth || tr == kAudioDeviceTransportTypeBluetoothLE)
@@ -792,9 +774,7 @@ struct StudioBandNodes {
     let limiter: AVAudioUnitEffect
 }
 
-/// AVAudioEngine refuses a graph mutation — a format the device changed under setup, a node that is no longer
-/// attached — by raising an NSException, which would take the whole app down. Runs `body` behind the ObjC
-/// `@try` barrier and turns that into a Swift error. Setup-time only; `body` should do nothing but the calls.
+/// AVAudioEngine can raise NSException during graph setup or teardown. Keep only graph calls inside the barrier.
 func withObjCExceptionBarrier(while activity: String, _ body: () -> Void) throws {
     var caught: NSError?
     guard !LJTryObjC(body, &caught) else { return }
@@ -912,39 +892,44 @@ func loadStudioBandInstruments(
     let melodicMSB = UInt8(kAUSampler_DefaultMelodicBankMSB)
     let bankLSB = UInt8(kAUSampler_DefaultBankLSB)
 
-    /// Returns true when the EXS instrument is the one now loaded.
-    func load(_ unit: AVAudioUnitSampler, exs: URL?, gmProgram: UInt8) throws -> Bool {
-        if let exs = exs, (try? unit.loadInstrument(at: exs)) != nil { return true }
+    let instruments = URL(fileURLWithPath: "/Library/Application Support/Logic/Sampler Instruments")
+    func load(_ unit: AVAudioUnitSampler, exs: String? = nil, gmProgram: UInt8) throws -> URL? {
+        if let exs {
+            let url = instruments.appendingPathComponent(exs)
+            if FileManager.default.fileExists(atPath: url.path), (try? unit.loadInstrument(at: url)) != nil {
+                return url
+            }
+        }
         try unit.loadSoundBankInstrument(at: bankURL, program: gmProgram, bankMSB: melodicMSB, bankLSB: bankLSB)
-        return false
+        return nil
     }
 
     var labels = StudioBandInstrumentLabels()
-    if let gmDrums = gmDrums {
+    if let gmDrums {
         try gmDrums.loadSoundBankInstrument(at: bankURL, program: 0, bankMSB: UInt8(kAUSampler_DefaultPercussionBankMSB), bankLSB: bankLSB)
     }
 
-    let bassURL = LiveJamEngine.resolveStudioBassURL(style: style)
-    if try load(bass, exs: bassURL, gmProgram: 33), let url = bassURL {
+    let orchestral = style == .orchestra
+    let bassPath = orchestral || style == .neosoul
+        ? "02 Bass/01 Acoustic Bass/Upright Jazz Bass.exs" : "02 Bass/02 Electric Bass/Fingerstyle Electric Bass.exs"
+    if let url = try load(bass, exs: bassPath, gmProgram: 33) {
         labels.bass = url.deletingPathExtension().lastPathComponent + " (Logic EXS)"
         labels.bassIsGM = false
     }
-
-    if style == .orchestra {
-        let usedEXS = try load(keys, exs: LiveJamEngine.resolveStudioKeysURL(style: style), gmProgram: 48)
-        labels.keys = usedEXS ? "String Ensemble (Logic EXS)" : "Apple GM Strings"
+    if orchestral {
+        let strings = try load(keys, exs: "09 Orchestral/09 Strings/String Ensemble.exs", gmProgram: 48)
+        labels.keys = strings == nil ? "Apple GM Strings" : "String Ensemble (Logic EXS)"
     } else {
-        _ = try load(keys, exs: nil, gmProgram: 4)
+        _ = try load(keys, gmProgram: 4)
     }
-
-    let hornsURL = LiveJamEngine.resolveStudioHornsURL(style: style)
-    if try load(horns, exs: hornsURL, gmProgram: style == .orchestra ? 60 : 61), let url = hornsURL {
+    let brass = orchestral ? "French Horns Legato" : "Full Brass Staccato"
+    if let url = try load(horns, exs: "09 Orchestral/02 Brass/\(brass).exs", gmProgram: orchestral ? 60 : 61) {
         labels.horns = url.deletingPathExtension().lastPathComponent + " (Logic EXS)"
     }
-
-    let usedFluteEXS = try load(winds, exs: style == .orchestra ? LiveJamEngine.resolveStudioWindsURL() : nil, gmProgram: 73)
-    if style == .orchestra {
-        labels.winds = usedFluteEXS ? "Flute Solo Legato (Logic EXS)" : "Apple GM Flute"
+    let flutePath = orchestral ? "09 Orchestral/01 Woodwinds/Flute Solo Legato.exs" : nil
+    let flute = try load(winds, exs: flutePath, gmProgram: 73)
+    if orchestral {
+        labels.winds = flute == nil ? "Apple GM Flute" : "Flute Solo Legato (Logic EXS)"
     }
     return labels
 }
@@ -1417,22 +1402,9 @@ final class MonoRecordingWriter {
     }
 }
 
-/// Decides what an `AVAudioEngineConfigurationChange` means while the engine is being set up.
-///
-/// Setting up the capture engine changes its own configuration: binding a non-default device
-/// (`kAudioOutputUnitProperty_CurrentDevice`), asking the device for a 256-frame I/O buffer, and wiring the
-/// sink / tap all make AVAudioEngine post the same notification a pulled cable does. Treating those as a route
-/// change failed every start on a non-default input with error 17. So:
-///
-///  - A capture-engine notification while setup is still mutating that engine (`inputSetupMutating`, until
-///    `endInputSetupMutations()` just before `inputEngine.start()`) is expected, and ignored.
-///  - A capture-engine notification after the wiring is final cannot be told apart from a late echo of our
-///    own bind by its arrival alone — AVAudioEngine posts these asynchronously. It is therefore judged by its
-///    EFFECT: `finish` refuses unless the capture engine is still running on the device and format setup bound
-///    (AVAudioEngine stops an engine before it reports a real hardware change).
-///  - An output-engine notification during setup is never ours: setup fails.
-///
-/// `finish` checks what setup built whether or not any notification arrived, because one can be missed.
+/// Capture wiring posts the same notification as a disconnected device. Ignore our own mutations,
+/// then verify the bound device, format and running engines before admitting live notifications.
+/// An output change during setup always invalidates the graph.
 struct SetupRouteGate {
     enum Phase { case starting, routeChangedDuringSetup, running }
     enum Disposition: Equatable {
@@ -1443,9 +1415,7 @@ struct SetupRouteGate {
     }
 
     private(set) var phase = Phase.starting
-    private(set) var inputSetupMutating = true
-    /// Capture-engine notifications that arrived after the wiring was final (diagnostics).
-    private(set) var captureChangesAfterWiring = 0
+    var inputSetupMutating = true
     /// Counts every notification, whatever it meant. `finish(observedGeneration:)` compares it with the value
     /// read before the engines were inspected, so a change that lands DURING the inspection is never missed.
     private(set) var changeGeneration: UInt64 = 0
@@ -1456,9 +1426,6 @@ struct SetupRouteGate {
         case refused   // the route changed during setup
     }
 
-    mutating func beginInputSetupMutations() { inputSetupMutating = true }
-    mutating func endInputSetupMutations() { inputSetupMutating = false }
-
     mutating func note(fromInputEngine: Bool) -> Disposition {
         changeGeneration &+= 1
         switch phase {
@@ -1468,37 +1435,24 @@ struct SetupRouteGate {
             return .abortsSetup
         case .starting:
             if fromInputEngine {
-                if inputSetupMutating { return .expectedInputSetupMutation }
-                captureChangesAfterWiring += 1
-                return .verifiedAtFinish
+                return inputSetupMutating ? .expectedInputSetupMutation : .verifiedAtFinish
             }
             phase = .routeChangedDuringSetup
             return .abortsSetup
         }
     }
 
-    /// Ends setup. True — and the phase becomes `.running` — only if no output change was noted AND what setup
-    /// built is still standing: every engine it started is running, and the capture unit is still bound to
-    /// the device, at the format, it was wired for.
-    mutating func finish(enginesRunning: Bool, inputDeviceStillBound: Bool, inputFormatUnchanged: Bool = true) -> Bool {
-        guard phase == .starting, enginesRunning, inputDeviceStillBound, inputFormatUnchanged else {
-            if phase == .starting { phase = .routeChangedDuringSetup }
-            return false
-        }
-        phase = .running
-        return true
-    }
-
-    /// The atomic form: `observedGeneration` is `changeGeneration` as read BEFORE the engines were inspected.
-    /// Call it under the same lock as `note`. If a notification got in between, the inspection is stale —
-    /// nothing is decided and the caller inspects again; otherwise the decision and the switch to `.running`
-    /// are one step, so no notification can fall between "checked" and "live".
+    /// Called under the same lock as `note`. Retry if a notification raced the inspection.
     mutating func finish(observedGeneration: UInt64, enginesRunning: Bool, inputDeviceStillBound: Bool,
                          inputFormatUnchanged: Bool = true) -> FinishOutcome {
         guard phase == .starting else { return .refused }
         guard observedGeneration == changeGeneration else { return .recheck }
-        return finish(enginesRunning: enginesRunning, inputDeviceStillBound: inputDeviceStillBound,
-                      inputFormatUnchanged: inputFormatUnchanged) ? .running : .refused
+        guard enginesRunning, inputDeviceStillBound, inputFormatUnchanged else {
+            phase = .routeChangedDuringSetup
+            return .refused
+        }
+        phase = .running
+        return .running
     }
 
     /// The route would not hold still long enough to verify: setup fails.
@@ -1517,7 +1471,6 @@ final class LiveJamEngine: @unchecked Sendable {
     private var micDrainTimer: DispatchSourceTimer?
     // As large as the ring, so one drain always takes everything buffered and never has to grow.
     private var micDrainScratch = [Float](repeating: 0, count: micRingCapacity)
-    private var usingSinkNode: Bool = false
     let drums = AVAudioUnitSampler()
     var studioDrums: StudioDrumRack?
     var studioDrumNode: AVAudioSourceNode?
@@ -1548,7 +1501,8 @@ final class LiveJamEngine: @unchecked Sendable {
     private(set) var inputDeviceLabel: String = "Default Mic"
     private(set) var avoidedBluetoothMicName: String? = nil
     private(set) var outputSampleRate: Double = 48000.0
-    private var micTapInstalled: Bool = false
+    private var micTapInstalled = false
+    private var hasMicCapture: Bool { micTapInstalled || micSinkNode != nil }
 
     // Strict serial owners
     let sessionQueue = DispatchQueue(label: "livejam.session", qos: .userInteractive)
@@ -1723,35 +1677,6 @@ final class LiveJamEngine: @unchecked Sendable {
         return nil
     }
 
-    static func resolveStudioBassURL(style: JamStyle) -> URL? {
-        let path: String
-        switch style {
-        case .neosoul, .orchestra:
-            path = "/Library/Application Support/Logic/Sampler Instruments/02 Bass/01 Acoustic Bass/Upright Jazz Bass.exs"
-        case .funk, .blues:
-            path = "/Library/Application Support/Logic/Sampler Instruments/02 Bass/02 Electric Bass/Fingerstyle Electric Bass.exs"
-        }
-        return FileManager.default.fileExists(atPath: path) ? URL(fileURLWithPath: path) : nil
-    }
-
-    static func resolveStudioKeysURL(style: JamStyle) -> URL? {
-        guard style == .orchestra else { return nil }
-        let path = "/Library/Application Support/Logic/Sampler Instruments/09 Orchestral/09 Strings/String Ensemble.exs"
-        return FileManager.default.fileExists(atPath: path) ? URL(fileURLWithPath: path) : nil
-    }
-
-    static func resolveStudioHornsURL(style: JamStyle) -> URL? {
-        let path = (style == .orchestra)
-            ? "/Library/Application Support/Logic/Sampler Instruments/09 Orchestral/02 Brass/French Horns Legato.exs"
-            : "/Library/Application Support/Logic/Sampler Instruments/09 Orchestral/02 Brass/Full Brass Staccato.exs"
-        return FileManager.default.fileExists(atPath: path) ? URL(fileURLWithPath: path) : nil
-    }
-
-    static func resolveStudioWindsURL() -> URL? {
-        let path = "/Library/Application Support/Logic/Sampler Instruments/09 Orchestral/01 Woodwinds/Flute Solo Legato.exs"
-        return FileManager.default.fileExists(atPath: path) ? URL(fileURLWithPath: path) : nil
-    }
-
     /// Builds and starts the band (and, with `attachMicTap`, the dedicated mic engine).
     ///
     /// `configureBeforeStart` runs once the capture sample rate is known and BEFORE the mic engine, its drain
@@ -1896,7 +1821,7 @@ final class LiveJamEngine: @unchecked Sendable {
         avoidedBluetoothMicName = avoidedBT
         if let chosen = chosenIn {
             inputDeviceLabel = chosen.name
-            let sysDefIn = getDefaultInputDeviceID()
+            let sysDefIn = defaultAudioDevice(kAudioHardwarePropertyDefaultInputDevice)
             var boundID = chosen.id
             if chosen.id != sysDefIn {
                 var devID = chosen.id
@@ -1957,19 +1882,16 @@ final class LiveJamEngine: @unchecked Sendable {
             // Council low-latency capture path: attach AVAudioSinkNode directly to inputEngine.inputNode!
             // Runs at the 256-frame (~5.3ms) hardware I/O quantum instead of installTap's ~100ms chunks!
             let state = MicSinkState(ring: micRing, rate: sr, interleaved: isInterleaved, channels: chCount)
-            let sink = LJMicSink(state, Unmanaged.passUnretained(state).toOpaque())
+            let sink = LJMicSink(state)
             // The device can change format between the query above and these calls; AVAudioEngine then raises.
             try withObjCExceptionBarrier(while: "connecting the microphone") {
                 inputEngine.attach(sink)
+                self.micSinkNode = sink
                 inputEngine.connect(inNode, to: sink, format: tapInFmt)
             }
-            micSinkNode = sink
-            usingSinkNode = true
         } else {
             try installMicTap(on: inNode, sampleRate: sr, isInterleaved: isInterleaved, channelCount: chCount, format: sampleFormat)
-            usingSinkNode = false
         }
-        micTapInstalled = true
 
         // Drain the SPSC ring every 4ms on sessionQueue (zero audio-thread allocations/dispatch!). Both capture
         // paths — sink node and tap fallback — feed the same ring, so there is one consumer and one clock.
@@ -1992,23 +1914,22 @@ final class LiveJamEngine: @unchecked Sendable {
         // Everything above — the device bind, the 256-frame buffer request, the sink / tap wiring — changed the
         // capture engine's own configuration, and its notifications were ignored as ours. The wiring is final
         // now: from here on `finishSetup()` judges a capture-side change by what it did to the engine.
-        routeState.withLockUnchecked { $0.gate.endInputSetupMutations() }
+        routeState.withLockUnchecked { $0.gate.inputSetupMutating = false }
         do {
             try inputEngine.start()
         } catch {
             // If AVAudioSinkNode ever hits an exotic device constraint, fall back seamlessly to installTap!
-            guard usingSinkNode else { throw error }
-            routeState.withLockUnchecked { $0.gate.beginInputSetupMutations() } // re-wiring is ours again
-            if let s = micSinkNode {
-                micSinkNode = nil
-                try withObjCExceptionBarrier(while: "re-wiring the microphone") {
-                    inputEngine.disconnectNodeInput(s)
-                    inputEngine.detach(s)
-                }
+            guard let sink = micSinkNode else {
+                throw error
             }
-            usingSinkNode = false
+            routeState.withLockUnchecked { $0.gate.inputSetupMutating = true } // re-wiring is ours again
+            try withObjCExceptionBarrier(while: "re-wiring the microphone") {
+                inputEngine.disconnectNodeInput(sink)
+                inputEngine.detach(sink)
+            }
+            micSinkNode = nil
             try installMicTap(on: inNode, sampleRate: sr, isInterleaved: isInterleaved, channelCount: chCount, format: sampleFormat)
-            routeState.withLockUnchecked { $0.gate.endInputSetupMutations() }
+            routeState.withLockUnchecked { $0.gate.inputSetupMutating = false }
             try inputEngine.start()
         }
         return sampleRate
@@ -2034,6 +1955,7 @@ final class LiveJamEngine: @unchecked Sendable {
         try withObjCExceptionBarrier(while: "tapping the microphone") {
             inNode.installTap(onBus: 0, bufferSize: 512, format: nil, block: tap)
         }
+        micTapInstalled = true
     }
 
     /// The slowest capture rate the analysis is built for: below it the tracker's and the ear's windows no
@@ -2147,11 +2069,11 @@ final class LiveJamEngine: @unchecked Sendable {
     private func probeSetup() -> SetupProbe {
         // A notification is only a hint, and one can be missed. Look at what setup actually built.
         var probe = SetupProbe(
-            enginesRunning: (isMicOnlyMonitor || engine.isRunning) && (!micTapInstalled || inputEngine.isRunning),
-            inputDeviceStillBound: !micTapInstalled || boundInputDeviceID == nil
+            enginesRunning: (isMicOnlyMonitor || engine.isRunning) && (!hasMicCapture || inputEngine.isRunning),
+            inputDeviceStillBound: !hasMicCapture || boundInputDeviceID == nil
                 || boundDeviceID(of: inputEngine.inputNode.audioUnit) == boundInputDeviceID,
             inputFormatUnchanged: true)
-        if micTapInstalled, let wired = wiredInputFormat {
+        if hasMicCapture, let wired = wiredInputFormat {
             let now = inputEngine.inputNode.outputFormat(forBus: 0)
             probe.inputFormatUnchanged = now.sampleRate == wired.sampleRate && now.channelCount == wired.channelCount
         }
@@ -2297,7 +2219,9 @@ final class LiveJamEngine: @unchecked Sendable {
             if !final { processCalibrationBuffer(mono: mono, bufStartSec: bufStartSec, sr: sr) }
             return
         }
-        guard sessionFSM.isAnalysisAllowed, let startHost = sessionFSM.jamStartHostSec else { return }
+        guard let startHost = sessionFSM.jamStartHostSec else {
+            return
+        }
 
         enqueueRecording(mono: mono, bufStartSec: bufStartSec, jamStart: startHost, dropped: dropped, synchronously: final)
         // The audio still queued at Stop is part of the take, so the ear hears it too (its onsets and bar
@@ -2471,30 +2395,13 @@ final class LiveJamEngine: @unchecked Sendable {
 
     // MARK: - Live Jam Lifecycle
 
-    func setKeysMuted(_ muted: Bool) {
-        syncOnSession { brain?.keysMuted = muted }
-        setTrackMuted("keys", muted)
-    }
-
-    func setHornsMuted(_ muted: Bool) {
-        syncOnSession { brain?.hornsMuted = muted }
-        setTrackMuted("horns", muted)
-    }
-
-    func setWindsMuted(_ muted: Bool) {
-        syncOnSession { brain?.windsMuted = muted }
-        setTrackMuted("winds", muted)
-    }
-
-    func setDrumsMuted(_ muted: Bool) {
-        setTrackMuted("drums", muted)
-    }
-
-    func setBassMuted(_ muted: Bool) {
-        setTrackMuted("bass", muted)
-    }
-
-    private func setTrackMuted(_ track: String, _ muted: Bool) {
+    func setTrackMuted(_ track: String, _ muted: Bool) {
+        switch track {
+        case "keys": syncOnSession { brain?.keysMuted = muted }
+        case "horns": syncOnSession { brain?.hornsMuted = muted }
+        case "winds": syncOnSession { brain?.windsMuted = muted }
+        default: break
+        }
         midiQueue.async { [weak self] in
             guard let self = self else { return }
             switch track {
@@ -2561,11 +2468,6 @@ final class LiveJamEngine: @unchecked Sendable {
             }
             self.applyBusVolumeOnMidiQueue(track)
         }
-    }
-
-    /// Safe to call from any thread, including `sessionQueue` itself.
-    func currentJamTimeSec() -> Double {
-        return syncOnSession { currentJamTimeSecLocked() }
     }
 
     /// Call ONLY when ALREADY executing on `sessionQueue`.
@@ -2733,7 +2635,7 @@ final class LiveJamEngine: @unchecked Sendable {
             while drainMicRing(sampleRate: captureRate, final: true) { /* drain every run through the cutoff */ }
             // Audio lost after the last chunk the writer saw has no later buffer to show up in front of: an
             // overrun still in progress when capture stopped, or chunks skipped for a disk that never caught up.
-            if sessionFSM.isAnalysisAllowed && sessionFSM.jamStartHostSec != nil {
+            if sessionFSM.jamStartHostSec != nil {
                 trailingDropout = micRing.unreportedDroppedFrames + writerSkippedFrames
             }
             writerSkippedFrames = 0
@@ -2779,24 +2681,28 @@ final class LiveJamEngine: @unchecked Sendable {
                 Thread.sleep(forTimeInterval: 0.003)
             }
         }
-        if micTapInstalled {
-            if !usingSinkNode {
-                try? withObjCExceptionBarrier(while: "removeTap") { inputEngine.inputNode.removeTap(onBus: 0) }
+        if hasMicCapture {
+            if micTapInstalled {
+                try? withObjCExceptionBarrier(while: "removing the microphone tap") {
+                    inputEngine.inputNode.removeTap(onBus: 0)
+                }
+                micTapInstalled = false
             }
-            inputEngine.stop()
-            if let s = micSinkNode {
-                try? withObjCExceptionBarrier(while: "detachMicSink") {
-                    inputEngine.disconnectNodeInput(s)
-                    inputEngine.detach(s)
+            try? withObjCExceptionBarrier(while: "stopping microphone capture") {
+                inputEngine.stop()
+            }
+            if let sink = micSinkNode {
+                try? withObjCExceptionBarrier(while: "detaching the microphone") {
+                    inputEngine.detach(sink)
                 }
                 micSinkNode = nil
             }
-            usingSinkNode = false
-            micTapInstalled = false
         }
         restoreInputBufferFrameSize()
 
-        engine.stop()
+        try? withObjCExceptionBarrier(while: "stopping the band") {
+            engine.stop()
+        }
         if let node = studioDrumNode, node.engine === engine {
             try? withObjCExceptionBarrier(while: "detachStudioDrums") { engine.detach(node) }
             studioDrumNode = nil
@@ -3348,11 +3254,17 @@ func renderOfflineStudioMix(
 
     let maxChunk: AVAudioFrameCount = 512
     try engine.enableManualRenderingMode(.offline, format: fmt, maximumFrameCount: maxChunk)
-    try engine.start()
     defer {
-        engine.stop()
-        if let studioDrumNode { engine.detach(studioDrumNode) }
+        try? withObjCExceptionBarrier(while: "stopping the offline mix") {
+            engine.stop()
+        }
+        if let studioDrumNode {
+            try? withObjCExceptionBarrier(while: "detaching the offline drums") {
+                engine.detach(studioDrumNode)
+            }
+        }
     }
+    try engine.start()
 
     let labels = try loadStudioBandInstruments(style: style, gmDrums: useStudioDrums ? nil : fallbackDrums, bass: bass, keys: keys, horns: horns, winds: winds)
     if labels.bassIsGM { bass.volume = StudioBandLevels.gmBassFallback }

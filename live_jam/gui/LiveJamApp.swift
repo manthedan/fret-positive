@@ -181,19 +181,34 @@ struct LiveJamStudioApp: App {
             switch chars {
             case " ":
                 if event.isARepeat { return nil }
-                if vm.phase == .jamming { vm.cueNodAnswer(); return nil }
-                if vm.phase == .idle { vm.startJam(); return nil }
+                if vm.phase == .jamming {
+                    vm.sendCue(.nod)
+                } else if vm.phase == .idle {
+                    vm.startJam()
+                }
                 return nil
             case "n":
                 // A second Nod key: easier to find than Space with a guitar in your lap.
                 if event.isARepeat { return nil }
-                if vm.phase == .jamming { vm.cueNodAnswer(); return nil }
+                if vm.phase == .jamming {
+                    vm.sendCue(.nod)
+                    return nil
+                }
             case "b":
-                if vm.phase == .jamming { vm.cueBreakdown(); return nil }
+                if vm.phase == .jamming {
+                    vm.sendCue(.breakdown)
+                    return nil
+                }
             case "e":
-                if vm.phase == .jamming { vm.cueSharedEnding(); return nil }
+                if vm.phase == .jamming {
+                    vm.sendCue(.ending)
+                    return nil
+                }
             case "r":
-                if vm.phase == .jamming { vm.cueResetRiff(); return nil }
+                if vm.phase == .jamming {
+                    vm.sendCue(.reset)
+                    return nil
+                }
             case "1", "2", "3", "4", "5":
                 if vm.phase == .soloMonitor { return event }
                 if let n = Int(chars) { vm.toggleMute(player: n - 1) }

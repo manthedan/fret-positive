@@ -243,16 +243,12 @@ final class RousseauVisualizerState: ObservableObject {
     // MARK: Keyboard geometry & names
 
     /// ASCII note name ("F#4") — also the spelling written to `solo_events.json` (from the engine's queue).
-    nonisolated static func midiNoteName(_ midi: Int) -> String {
-        let names = ["C", "C#", "D", "Eb", "E", "F", "F#", "G", "Ab", "A", "Bb", "B"]
+    nonisolated static func midiNoteName(_ midi: Int, pretty: Bool = false) -> String {
         let pc = ((midi % 12) + 12) % 12
         let oct = (midi / 12) - 1
-        return "\(names[pc])\(oct)"
-    }
-
-    /// Display spelling with real accidentals ("F♯4").
-    static func prettyNoteName(_ midi: Int) -> String {
-        midiNoteName(midi).replacingOccurrences(of: "#", with: "♯").replacingOccurrences(of: "b", with: "♭")
+        let name = ChordSymbol.noteNames[pc]
+        let spelling = pretty ? name.replacingOccurrences(of: "#", with: "♯").replacingOccurrences(of: "b", with: "♭") : name
+        return "\(spelling)\(oct)"
     }
 
     static func isBlackKey(_ midi: Int) -> Bool {
@@ -1260,7 +1256,7 @@ struct GlowStageHeader: View {
                 Image(systemName: "music.note")
                     .font(.system(size: 11.5, weight: .bold))
                     .foregroundStyle(theme.accent.opacity(sounding.isEmpty ? 0.70 : 1.0))
-                Text(shown.map { RousseauVisualizerState.prettyNoteName($0) }.joined(separator: "  •  "))
+                Text(shown.map { RousseauVisualizerState.midiNoteName($0, pretty: true) }.joined(separator: "  •  "))
                     .font(.system(size: 15, weight: .semibold, design: .rounded))
                     .monospacedDigit()
                     .foregroundStyle(Color.white.opacity(sounding.isEmpty ? 0.74 : 0.95))

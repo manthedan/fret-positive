@@ -166,10 +166,10 @@ cd live_jam
 swiftc -I RealtimeAudio -target "$(uname -m)-apple-macosx15.0" -O -DACCELERATE_NEW_LAPACK -Xcc -DACCELERATE_NEW_LAPACK \
   -framework AVFoundation -framework CoreAudio -framework AudioToolbox -framework Accelerate \
   StateMachines.swift ChordChart.swift StudioDrumRack.swift LiveMusicalEar.swift JITMPECore.swift \
-  PolyphonicGuitarTracker.swift LiveBandBrain.swift AudioEngine.swift main.swift -o live_jam
+  PolyphonicGuitarTracker.swift LiveBandBrain.swift AudioEngine.swift SelfTests.swift main.swift -o live_jam
 cd ..
 
-./live_jam/live_jam --self-test          # 86 checks of the audio graph, drum kits, state machines and chart parser
+./live_jam/live_jam --self-test          # 89 checks of the audio graph, drum kits, state machines and chart parser
 ./live_jam/live_jam --style orchestra --chords "D | Am | C | G" \
   --replay fixtures/chicago_acoustic_d_126bpm.wav --render-mix mix.wav
 ```

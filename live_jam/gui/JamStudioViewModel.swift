@@ -4,6 +4,7 @@ import AVFoundation
 import CoreAudio
 import AppKit
 import os
+import Synchronization
 
 // MARK: - Studio Presets & Debrief Model
 
@@ -135,11 +136,16 @@ enum BandCue: String {
     case nod, breakdown, ending, reset
 }
 
-private final class AtomicCancelFlag: @unchecked Sendable {
-    private let lock = NSLock()
-    private var value = false
-    func set(_ v: Bool) { lock.lock(); value = v; lock.unlock() }
-    func get() -> Bool { lock.lock(); let v = value; lock.unlock(); return v }
+private final class AtomicCancelFlag: Sendable {
+    private let cancelled = Atomic(false)
+
+    func cancel() {
+        cancelled.store(true, ordering: .releasing)
+    }
+
+    func isCancelled() -> Bool {
+        cancelled.load(ordering: .acquiring)
+    }
 }
 
 /// HAL can already have queued a call when removal completes: the proc looks its never-reused cookie up in
@@ -416,10 +422,6 @@ final class JamStudioViewModel: ObservableObject {
     /// after the engine has stopped. Every take gets its own instance.
     private var soloEventLog = TakeEventLog<SoloLoggedEvent>()
     private nonisolated let lifetime = LifetimeBox()
-    private var visualClockTimer: Timer? {
-        get { lifetime.visualClockTimer }
-        set { lifetime.visualClockTimer = newValue }
-    }
     private var jamClockStartHostSec: Double = 0.0
     private var jamAudibleDelaySec: Double = 0.012
     /// One flag per start: a stop only ever cancels the session that was live when it was pressed.
@@ -438,21 +440,15 @@ final class JamStudioViewModel: ObservableObject {
     private var tapTimes: [Double] = []
     /// Every engine start and stop runs here, one at a time, in the order it was asked for.
     private let engineWork = EngineWork()
-    private var workQueue: DispatchQueue { engineWork.queue }
     private var pendingTeardowns = 0
     private var terminating = false
     /// File decoding + chord detection: never in front of a session start or stop.
     private let analysisQueue = DispatchQueue(label: "livejam.gui.analysis", qos: .userInitiated)
     @Published private var permissionIntent: AtomicCancelFlag?
-    private var hasPendingMicIntent: Bool { permissionIntent != nil }
     private var detectionCancel: AtomicCancelFlag?
     private var deviceRefreshScheduled = false
     private var deviceRefreshOwed = false
     private var captionCounter = 0
-    private var captionExpiry: Task<Void, Never>? {
-        get { lifetime.captionExpiry }
-        set { lifetime.captionExpiry = newValue }
-    }
     private var isRestoring = false
     private var lastAutoCouchOutput: String? = nil
     private let defaults = UserDefaults.standard
@@ -465,7 +461,7 @@ final class JamStudioViewModel: ObservableObject {
         signal.setIdle(bpm: bpm)
         installHardwareListeners()
         let parent = Self.sessionsParent
-        workQueue.async { recoverSessionRecordings(in: parent) }
+        engineWork.queue.async { recoverSessionRecordings(in: parent) }
     }
 
     deinit {
@@ -480,7 +476,7 @@ final class JamStudioViewModel: ObservableObject {
         }
     }
 
-    var isLiveOrBusy: Bool { phase != .idle || hasPendingMicIntent }
+    var isLiveOrBusy: Bool { phase != .idle || permissionIntent != nil }
 
     /// Audio is being written to disk right now (the only state that earns a live red dot): the take's
     /// recorder is really open, not merely "recording was switched on".
@@ -501,7 +497,7 @@ final class JamStudioViewModel: ObservableObject {
     /// Every start gets a fresh cancel flag and generation; whatever is still running for an older session
     /// sees both as stale.
     private func beginSession() -> (generation: UInt64, cancel: AtomicCancelFlag) {
-        cancelFlag.set(true)
+        cancelFlag.cancel()
         let cancel = AtomicCancelFlag()
         cancelFlag = cancel
         sessionGeneration &+= 1
@@ -539,7 +535,7 @@ final class JamStudioViewModel: ObservableObject {
     private func micPermissionGranted(_ intent: AtomicCancelFlag, orRetry retry: @escaping @MainActor @Sendable (JamStudioViewModel) -> Void) -> Bool {
         // Authorization can change before an earlier completion reaches the main actor.
         if let previous = permissionIntent {
-            previous.set(true)
+            previous.cancel()
             permissionIntent = nil
         }
         let permission = currentMicPermission()
@@ -552,7 +548,7 @@ final class JamStudioViewModel: ObservableObject {
                 Task { @MainActor [weak self] in
                     guard let self, self.permissionIntent === intent else { return }
                     self.permissionIntent = nil
-                    guard !intent.get(), !self.terminating else { return }
+                    guard !intent.isCancelled(), !self.terminating else { return }
                     if granted {
                         retry(self)
                     } else {
@@ -983,7 +979,7 @@ final class JamStudioViewModel: ObservableObject {
     private func currentCalibrationRoute() -> CalibrationRoute? {
         let input = resolvePreferredInputDevice(devices: availableInputDevices, requestedID: selectedInputDeviceID).0
         return CalibrationRoute(
-            outputUID: audioDeviceUID(getDefaultOutputDeviceID()),
+            outputUID: audioDeviceUID(defaultAudioDevice(kAudioHardwarePropertyDefaultOutputDevice)),
             inputUID: input.flatMap { audioDeviceUID($0.id) },
             inputChannel: selectedInputChannel
         )
@@ -1021,7 +1017,7 @@ final class JamStudioViewModel: ObservableObject {
         deviceRefreshScheduled = true
         Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: 300_000_000)
-            guard let self = self else { return }
+            guard let self else { return }
             self.deviceRefreshScheduled = false
             self.deviceRefreshOwed = true
             self.settleOwedDeviceRefresh()
@@ -1205,15 +1201,7 @@ final class JamStudioViewModel: ObservableObject {
 
     private func pushEffectiveMute(_ index: Int) {
         guard let engine = activeEngine else { return }
-        let silent = isSilenced(player: index)
-        switch index {
-        case 0: engine.setDrumsMuted(silent)
-        case 1: engine.setBassMuted(silent)
-        case 2: engine.setKeysMuted(silent)
-        case 3: engine.setHornsMuted(silent)
-        case 4: engine.setWindsMuted(silent)
-        default: break
-        }
+        engine.setTrackMuted(StageSignal.trackNames[index], isSilenced(player: index))
     }
 
     // MARK: - Stem-aware narration (never credit a player you cannot hear)
@@ -1315,8 +1303,8 @@ final class JamStudioViewModel: ObservableObject {
         caption = StageCaption(id: id, text: text, symbol: symbol, tone: tone)
         cueFeed.insert(text, at: 0)
         if cueFeed.count > 6 { cueFeed.removeLast() }
-        captionExpiry?.cancel()
-        captionExpiry = Task { @MainActor [weak self] in
+        lifetime.captionExpiry?.cancel()
+        lifetime.captionExpiry = Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: UInt64(hold * 1_000_000_000))
             guard !Task.isCancelled, let self = self, self.caption?.id == id else { return }
             self.caption = nil
@@ -1364,7 +1352,7 @@ final class JamStudioViewModel: ObservableObject {
     // MARK: - On-Device Local Audio File -> Auto Chord Detection
 
     private func cancelChordDetection() {
-        detectionCancel?.set(true)
+        detectionCancel?.cancel()
         detectionCancel = nil
         if isDetectingChords { isDetectingChords = false }
     }
@@ -1381,8 +1369,8 @@ final class JamStudioViewModel: ObservableObject {
         analysisQueue.async { [weak self] in
             // Bounded, validated decode (any channel count, capped length) shared with the CLI.
             let outcome = Result { () -> (chart: ChordChart, cycleLen: Int)? in
-                let audio = try loadMonoAudioBounded(url: url, maxDurationSec: AudioImportLimits.chordDetectMaxSec, cancelCheck: cancel.get)
-                return ChordChart.detect(fromMono: audio.samples, sampleRate: audio.sampleRate, bpm: targetBpm, cancelCheck: cancel.get)
+                let audio = try loadMonoAudioBounded(url: url, maxDurationSec: AudioImportLimits.chordDetectMaxSec, cancelCheck: cancel.isCancelled)
+                return ChordChart.detect(fromMono: audio.samples, sampleRate: audio.sampleRate, bpm: targetBpm, cancelCheck: cancel.isCancelled)
                     .map { (chart: $0.chart, cycleLen: $0.cycleLen) }
             }
             Task { @MainActor [weak self] in
@@ -1434,12 +1422,14 @@ final class JamStudioViewModel: ObservableObject {
 
         let signal = self.signal
         let work = engineWork
-        workQueue.async { [weak self] in
-            if cancel.get() { return }
+        engineWork.queue.async { [weak self] in
+            if cancel.isCancelled() {
+                return
+            }
             let engine = work.launch(selectedChannel: channel)
             engine.suppressConsoleLogs = true
             engine.onCalibrationStep = { [weak self] stage, beat, total in
-                guard !cancel.get() else { return }
+                guard !cancel.isCancelled() else { return }
                 let step: CalibrationStep
                 switch stage {
                 case "noise":    step = .noise
@@ -1452,14 +1442,14 @@ final class JamStudioViewModel: ObservableObject {
                 default:             signal.freeze()
                 }
                 Task { @MainActor [weak self] in
-                    guard let self = self, self.isCurrentSession(generation), case .calibrating = self.phase else { return }
+                    guard let self, self.isCurrentSession(generation), case .calibrating = self.phase else { return }
                     self.phase = .calibrating(step: step, beat: beat, total: total)
                 }
             }
             do {
                 _ = try engine.setupAudio(recordDir: nil, style: curStyle, attachMicTap: true, preferredInputDeviceID: reqInputID) { _ in
                     engine.onRouteChanged = { [weak self] in
-                        cancel.set(true)
+                        cancel.cancel()
                         Task { @MainActor [weak self] in
                             guard let self, self.isCurrentSession(generation) else { return }
                             self.stopJam(reason: "calibration_route_changed")
@@ -1474,20 +1464,23 @@ final class JamStudioViewModel: ObservableObject {
                         }
                     }
                 }
-                if cancel.get() { engine.stop(reason: "cancelled_during_setup"); return }
+                if cancel.isCancelled() {
+                    engine.stop(reason: "cancelled_during_setup")
+                    return
+                }
                 let measuredRoute = CalibrationRoute(engine: engine)
                 Task { @MainActor [weak self] in
-                    guard let self = self, self.isCurrentSession(generation) else { return }
+                    guard let self, self.isCurrentSession(generation) else { return }
                     self.activeEngine = engine
                 }
                 let (nt, off, matched) = engine.runInteractiveCalibration(bpm: curBpm, routeFallbackOffsetSec: fallbackOffset) {
-                    cancel.get()
+                    cancel.isCancelled()
                 }
                 engine.stop(reason: "calibration_complete")
                 _ = work.take()
-                guard !cancel.get() else { return }
+                guard !cancel.isCancelled() else { return }
                 Task { @MainActor [weak self] in
-                    guard let self = self else { return }
+                    guard let self else { return }
                     if self.activeEngine === engine { self.activeEngine = nil }
                     guard self.isCurrentSession(generation) else { return }
                     self.phase = .idle
@@ -1509,7 +1502,7 @@ final class JamStudioViewModel: ObservableObject {
                 engine.stop(reason: "calibration_error")
                 _ = work.take()
                 Task { @MainActor [weak self] in
-                    guard let self = self, self.isCurrentSession(generation) else { return }
+                    guard let self, self.isCurrentSession(generation) else { return }
                     self.activeEngine = nil
                     self.phase = .idle
                     self.signal.setIdle(bpm: self.bpm)
@@ -1577,11 +1570,7 @@ final class JamStudioViewModel: ObservableObject {
         let reqInputID = selectedInputDeviceID
         let channel = selectedInputChannel
 
-        let mixerSnapshot = (
-            dVol: Float(drumsVolume), bVol: Float(bassVolume), kVol: Float(keysVolume), hVol: Float(hornsVolume), wVol: Float(windsVolume),
-            dMute: isSilenced(player: 0), bMute: isSilenced(player: 1), kMute: isSilenced(player: 2),
-            hMute: isSilenced(player: 3), wMute: isSilenced(player: 4)
-        )
+        let initialMixer = mixerSettings
 
         let sessionDir: URL? = shouldRecord ? makeSessionDir(prefix: "jam") : nil
         activeSessionDir = sessionDir
@@ -1589,8 +1578,8 @@ final class JamStudioViewModel: ObservableObject {
         let throttle = hudThrottle
         let signal = self.signal
         let work = engineWork
-        workQueue.async { [weak self] in
-            if cancel.get() {
+        engineWork.queue.async { [weak self] in
+            if cancel.isCancelled() {
                 // Stopped before the engine was even built: there is no take, so there is no take folder.
                 if let dir = sessionDir { discardEmptyTakeDirectory(dir) }
                 return
@@ -1616,10 +1605,10 @@ final class JamStudioViewModel: ObservableObject {
                         signal.ingestEar(level: level, onset: false, onsetStrength: 0, role: 0, pitchMidi: nil, pitchConf: 0)
                     }
                     engine.onCountInBeat = { [weak self] beat, total in
-                        guard !cancel.get() else { return }
+                        guard !cancel.isCancelled() else { return }
                         signal.step(index: beat - 1, beatSec: 60.0 / curBpm)
                         Task { @MainActor [weak self] in
-                            guard let self = self, self.isCurrentSession(generation), self.phase != .idle else { return }
+                            guard let self, self.isCurrentSession(generation), self.phase != .idle else { return }
                             self.phase = .countingIn(beat: beat, total: total)
                             self.currentBeat = beat - 1
                         }
@@ -1627,11 +1616,11 @@ final class JamStudioViewModel: ObservableObject {
 
                     // 60 FPS visual clock locked to the audible CoreAudio output (Mach host time + output delay).
                     engine.onJamClockStarted = { [weak self, weak brain] startHost, outDelay in
-                        guard !cancel.get() else { return }
+                        guard !cancel.isCancelled() else { return }
                         let delay = min(0.35, max(0.0, outDelay))
                         signal.goLive(jamStartUptime: startHost, beatSec: 60.0 / curBpm, visualLatencySec: delay)
                         Task { @MainActor [weak self] in
-                            guard let self = self, self.isCurrentSession(generation) else { return }
+                            guard let self, self.isCurrentSession(generation) else { return }
                             self.activeBrainForClock = brain
                             self.startVisualAudioClock(startHostSec: startHost, audibleDelaySec: delay)
                         }
@@ -1639,12 +1628,12 @@ final class JamStudioViewModel: ObservableObject {
 
                     // Guitar tracker -> immediate pick ripples (lock-only) + Rousseau ribbons (main actor).
                     engine.onGuitarVisualEvents = { [weak self] events, jamStartHost in
-                        guard !cancel.get() else { return }
+                        guard !cancel.isCancelled() else { return }
                         for ev in events {
                             if case .onsetPulse(let strength) = ev.kind { signal.pluck(strength: strength) }
                         }
                         Task { @MainActor [weak self] in
-                            guard let self = self, self.isCurrentSession(generation), self.phase == .jamming else { return }
+                            guard let self, self.isCurrentSession(generation), self.phase == .jamming else { return }
                             self.rousseauVis.ingest(events: events, jamStartHostSec: jamStartHost)
                         }
                     }
@@ -1652,13 +1641,13 @@ final class JamStudioViewModel: ObservableObject {
                     // Band note-ons -> player activity lamps (lock-only, never touches the main thread).
                     // The MIDI pump commits each note ~45 ms before it sounds.
                     engine.onTrackActivity = { track in
-                        guard !cancel.get() else { return }
+                        guard !cancel.isCancelled() else { return }
                         signal.noteOn(track: track, velocity: 104, soundUptime: ProcessInfo.processInfo.systemUptime + 0.045)
                     }
 
                     engine.onRouteChanged = { [weak self] in
                         Task { @MainActor [weak self] in
-                            guard let self = self, self.isCurrentSession(generation) else { return }
+                            guard let self, self.isCurrentSession(generation) else { return }
                             self.stopJam(reason: "route_changed")
                             self.refreshOutputDevice()
                             self.say("Audio route changed — stopped cleanly", symbol: "headphones", tone: .info, hold: 6.0)
@@ -1667,7 +1656,7 @@ final class JamStudioViewModel: ObservableObject {
 
                     engine.onEndingComplete = { [weak self] in
                         Task { @MainActor [weak self] in
-                            guard let self = self, self.isCurrentSession(generation) else { return }
+                            guard let self, self.isCurrentSession(generation) else { return }
                             self.stopJam(reason: "shared_ending_complete")
                         }
                     }
@@ -1676,7 +1665,7 @@ final class JamStudioViewModel: ObservableObject {
                     engine.onWarning = { [weak self, weak engine] message in
                         let stillRecording = engine?.isRecordingActive ?? false
                         Task { @MainActor [weak self] in
-                            guard let self = self, self.isCurrentSession(generation) else { return }
+                            guard let self, self.isCurrentSession(generation) else { return }
                             if !stillRecording { self.isRecordingActiveToDisk = false }
                             self.say(message, symbol: "exclamationmark.triangle.fill", tone: .info, hold: 8.0)
                         }
@@ -1684,7 +1673,7 @@ final class JamStudioViewModel: ObservableObject {
 
                     // Mic tap updates ONLY the mic meter, player role & band arrangement decisions (NEVER the chord/beat clock!)
                     engine.onHudUpdate = { [weak self] ef, dec in
-                        guard !cancel.get() else { return }
+                        guard !cancel.isCancelled() else { return }
                         // Continuous data goes straight to the render-side signal...
                         let normMic = min(1.0, max(0.0, (ef.rmsDb + 54.0) / 44.0))
                         let roleCode = ef.role == "lead" ? 2 : (ef.role == "comping" ? 1 : 0)
@@ -1697,35 +1686,37 @@ final class JamStudioViewModel: ObservableObject {
                         let tier = dec?.tier ?? 1
                         let reason = dec?.reason ?? ""
                         Task { @MainActor [weak self] in
-                            guard let self = self, self.isCurrentSession(generation) else { return }
+                            guard let self, self.isCurrentSession(generation) else { return }
                             self.applyHud(role: role, mode: modeStr, tier: tier, reason: reason)
                         }
                     }
                 }
 
-                if cancel.get() { engine.stop(reason: "cancelled_during_setup"); return }
+                if cancel.isCancelled() {
+                    engine.stop(reason: "cancelled_during_setup")
+                    return
+                }
 
                 // Mixer levels & mutes as they were when Start was pressed (re-applied on publish, below).
-                engine.setBusGainScale(track: "drums", scale: mixerSnapshot.dVol)
-                engine.setBusGainScale(track: "bass", scale: mixerSnapshot.bVol)
-                engine.setBusGainScale(track: "keys", scale: mixerSnapshot.kVol)
-                engine.setBusGainScale(track: "horns", scale: mixerSnapshot.hVol)
-                engine.setBusGainScale(track: "winds", scale: mixerSnapshot.wVol)
-                if mixerSnapshot.dMute { engine.setDrumsMuted(true) }
-                if mixerSnapshot.bMute { engine.setBassMuted(true) }
-                if mixerSnapshot.kMute { engine.setKeysMuted(true) }
-                if mixerSnapshot.hMute { engine.setHornsMuted(true) }
-                if mixerSnapshot.wMute { engine.setWindsMuted(true) }
+                for bus in initialMixer {
+                    engine.setBusGainScale(track: bus.track, scale: bus.gain)
+                    if bus.muted {
+                        engine.setTrackMuted(bus.track, true)
+                    }
+                }
 
                 let engineLabels = [engine.drumSourceLabel, engine.bassSourceLabel, engine.keysSourceLabel, engine.hornsSourceLabel, engine.windsSourceLabel]
                 let inputLabel = engine.inputDeviceLabel
                 let avoidedBT = engine.avoidedBluetoothMicName
 
                 Task { @MainActor [weak self] in
-                    guard let self = self, self.isCurrentSession(generation) else { return }
+                    guard let self, self.isCurrentSession(generation) else { return }
                     self.activeEngine = engine
                     // A fader or mute moved while the engine was loading had no engine to reach: apply it now.
-                    self.pushMixerState(to: engine)
+                    for bus in self.mixerSettings {
+                        engine.setBusGainScale(track: bus.track, scale: bus.gain)
+                        engine.setTrackMuted(bus.track, bus.muted)
+                    }
                     self.isRecordingActiveToDisk = engine.isRecordingActive
                     self.showCalibration(for: CalibrationRoute(engine: engine), fallback: fallbackOffset)
                     self.applyEngineLabels(engineLabels, style: curStyle)
@@ -1737,12 +1728,12 @@ final class JamStudioViewModel: ObservableObject {
                     }
                 }
 
-                engine.startLiveJam { cancel.get() }
+                engine.startLiveJam { cancel.isCancelled() }
 
-                if cancel.get() {
+                if cancel.isCancelled() {
                     engine.stop(reason: "cancelled_during_countin")
                     Task { @MainActor [weak self] in
-                        guard let self = self else { return }
+                        guard let self else { return }
                         if self.activeEngine === engine { self.activeEngine = nil }
                     }
                     return
@@ -1763,7 +1754,7 @@ final class JamStudioViewModel: ObservableObject {
                 // Setup never reached bar 1: do not leave an empty take folder behind.
                 if let dir = sessionDir { discardEmptyTakeDirectory(dir) }
                 Task { @MainActor [weak self] in
-                    guard let self = self, self.isCurrentSession(generation) else { return }
+                    guard let self, self.isCurrentSession(generation) else { return }
                     self.activeEngine = nil
                     if self.activeSessionDir == sessionDir { self.activeSessionDir = nil }
                     self.phase = .idle
@@ -1774,12 +1765,10 @@ final class JamStudioViewModel: ObservableObject {
         }
     }
 
-    /// Faders and mutes as they stand right now, onto a freshly published engine.
-    private func pushMixerState(to engine: LiveJamEngine) {
+    private var mixerSettings: [(track: String, gain: Float, muted: Bool)] {
         let volumes = [drumsVolume, bassVolume, keysVolume, hornsVolume, windsVolume]
-        for (index, track) in ["drums", "bass", "keys", "horns", "winds"].enumerated() {
-            engine.setBusGainScale(track: track, scale: Float(volumes[index]))
-            pushEffectiveMute(index)
+        return StageSignal.trackNames.enumerated().map { index, track in
+            (track, Float(volumes[index]), isSilenced(player: index))
         }
     }
 
@@ -1868,8 +1857,8 @@ final class JamStudioViewModel: ObservableObject {
         activeSessionDir = soloDir
 
         let work = engineWork
-        workQueue.async { [weak self] in
-            if cancel.get() {
+        engineWork.queue.async { [weak self] in
+            if cancel.isCancelled() {
                 if let dir = soloDir { discardEmptyTakeDirectory(dir) }
                 return
             }
@@ -1882,13 +1871,13 @@ final class JamStudioViewModel: ObservableObject {
                     engine.ear = LiveMusicalEar(bpm: 120.0, style: .orchestra, sampleRate: sr, silenceThresh: soloGate, latencyOffsetSec: 0.0)
                     engine.polyTracker = PolyphonicGuitarTracker(sampleRate: sr, noiseFloorRMS: soloGate)
                     engine.onHudUpdate = { [weak self] ef, _ in
-                        guard !cancel.get() else { return }
+                        guard !cancel.isCancelled() else { return }
                         let normMic = min(1.0, max(0.0, (ef.rmsDb + 54.0) / 44.0))
                         signal.ingestEar(level: normMic, onset: false, onsetStrength: 0.0, role: 0, pitchMidi: nil, pitchConf: 0.0)
                         guard throttle.shouldEmit(minInterval: 0.1) else { return }
                         let role = ef.role.uppercased()
                         Task { @MainActor [weak self] in
-                            guard let self = self, self.isCurrentSession(generation), self.phase == .soloMonitor else { return }
+                            guard let self, self.isCurrentSession(generation), self.phase == .soloMonitor else { return }
                             if self.playerRole != role { self.playerRole = role }
                         }
                     }
@@ -1901,18 +1890,18 @@ final class JamStudioViewModel: ObservableObject {
                             // The map already holds any gap in front of the buffer these events came from.
                             soloLog.append(contentsOf: events.map { SoloLoggedEvent($0, timeline: timeline) })
                         }
-                        guard !cancel.get() else { return }
+                        guard !cancel.isCancelled() else { return }
                         for ev in events {
                             if case .onsetPulse(let strength) = ev.kind { signal.pluck(strength: strength) }
                         }
                         Task { @MainActor [weak self] in
-                            guard let self = self, self.isCurrentSession(generation), self.phase == .soloMonitor else { return }
+                            guard let self, self.isCurrentSession(generation), self.phase == .soloMonitor else { return }
                             self.rousseauVis.ingest(events: events, jamStartHostSec: streamStartHost)
                         }
                     }
                     engine.onRouteChanged = { [weak self] in
                         Task { @MainActor [weak self] in
-                            guard let self = self, self.isCurrentSession(generation), self.phase == .soloMonitor else { return }
+                            guard let self, self.isCurrentSession(generation), self.phase == .soloMonitor else { return }
                             self.stopJam(reason: "route_changed")
                             self.refreshOutputDevice()
                             self.say("Audio route changed — Solo Glow stopped cleanly", symbol: "headphones", tone: .info, hold: 6.0)
@@ -1921,14 +1910,17 @@ final class JamStudioViewModel: ObservableObject {
                     engine.onWarning = { [weak self, weak engine] message in
                         let stillRecording = engine?.isRecordingActive ?? false
                         Task { @MainActor [weak self] in
-                            guard let self = self, self.isCurrentSession(generation) else { return }
+                            guard let self, self.isCurrentSession(generation) else { return }
                             if !stillRecording { self.isRecordingActiveToDisk = false }
                             // Solo Glow has no stage caption: the dismissible banner is visible through every lens.
                             self.errorBanner = [self.errorBanner, message].compactMap { $0 }.joined(separator: "\n")
                         }
                     }
                 }
-                if cancel.get() { engine.stop(reason: "cancelled_during_setup"); return }
+                if cancel.isCancelled() {
+                    engine.stop(reason: "cancelled_during_setup")
+                    return
+                }
                 let inLabel = engine.inputDeviceLabel
                 let avoidedBT = engine.avoidedBluetoothMicName
                 Task { @MainActor [weak self] in
@@ -1937,14 +1929,16 @@ final class JamStudioViewModel: ObservableObject {
                     self.isRecordingActiveToDisk = engine.isRecordingActive
                     self.resolvedInputName = inLabel
                     self.avoidedBluetoothMicName = avoidedBT
-                    self.startSoloDecayTimer()
+                    self.startVisualClock(hz: 30) { studio in
+                        studio.rousseauVis.prune(now: ProcessInfo.processInfo.systemUptime)
+                    }
                 }
             } catch {
                 engine.stop(reason: "solo_monitor_failed")
                 _ = work.take()
                 if let dir = soloDir { discardEmptyTakeDirectory(dir) }
                 Task { @MainActor [weak self] in
-                    guard let self = self, self.isCurrentSession(generation) else { return }
+                    guard let self, self.isCurrentSession(generation) else { return }
                     self.activeEngine = nil
                     if self.activeSessionDir == soloDir { self.activeSessionDir = nil }
                     self.phase = .idle
@@ -1953,18 +1947,6 @@ final class JamStudioViewModel: ObservableObject {
                 }
             }
         }
-    }
-
-    private func startSoloDecayTimer() {
-        stopVisualAudioClock()
-        let timer = Timer(timeInterval: 1.0 / 30.0, repeats: true) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                guard let self = self else { return }
-                self.rousseauVis.prune(now: ProcessInfo.processInfo.systemUptime)
-            }
-        }
-        RunLoop.main.add(timer, forMode: .common)
-        visualClockTimer = timer
     }
 
     /// Solo Glow → band in one click: the chords the tracker just heard become the chart, Solo Glow
@@ -2003,7 +1985,7 @@ final class JamStudioViewModel: ObservableObject {
 
     func startMicTest() {
         guard !terminating, phase == .idle, !isMicTesting else { return }
-        cancelFlag.set(true)
+        cancelFlag.cancel()
         micTestGeneration &+= 1
         let generation = micTestGeneration
         let cancel = AtomicCancelFlag()
@@ -2016,8 +1998,10 @@ final class JamStudioViewModel: ObservableObject {
         let measurement = self.measurement
         let signal = self.signal
         let work = engineWork
-        workQueue.async { [weak self] in
-            if cancel.get() { return }
+        engineWork.queue.async { [weak self] in
+            if cancel.isCancelled() {
+                return
+            }
             let engine = work.launch(selectedChannel: channel)
             engine.suppressConsoleLogs = true
             do {
@@ -2025,24 +2009,27 @@ final class JamStudioViewModel: ObservableObject {
                     let gate = measurement?.monitorGate(for: engine) ?? 0.004
                     engine.ear = LiveMusicalEar(bpm: 120.0, style: .orchestra, sampleRate: sr, silenceThresh: gate, latencyOffsetSec: 0.0)
                     engine.onHudUpdate = { ef, _ in
-                        guard !cancel.get() else { return }
+                        guard !cancel.isCancelled() else { return }
                         let normMic = min(1.0, max(0.0, (ef.rmsDb + 54.0) / 44.0))
                         signal.ingestEar(level: normMic, onset: false, onsetStrength: 0.0, role: 0, pitchMidi: nil, pitchConf: 0.0)
                     }
                     // The microphone under test was unplugged (or the route moved): close the test, re-read the route.
                     engine.onRouteChanged = { [weak self] in
                         Task { @MainActor [weak self] in
-                            guard let self = self, self.micTestGeneration == generation else { return }
+                            guard let self, self.micTestGeneration == generation else { return }
                             self.deviceRefreshOwed = true
                             self.stopMicTest()
                         }
                     }
                 }
-                if cancel.get() { engine.stop(reason: "cancelled_during_setup"); return }
+                if cancel.isCancelled() {
+                    engine.stop(reason: "cancelled_during_setup")
+                    return
+                }
                 let inLabel = engine.inputDeviceLabel
                 Task { @MainActor [weak self] in
                     // Only the test that is still the current one may publish its engine.
-                    guard let self = self, self.micTestGeneration == generation, self.isMicTesting, self.phase == .idle else {
+                    guard let self, self.micTestGeneration == generation, self.isMicTesting, self.phase == .idle else {
                         return
                     }
                     self.micTestEngine = engine
@@ -2052,7 +2039,7 @@ final class JamStudioViewModel: ObservableObject {
                 engine.stop(reason: "mic_test_failed")
                 _ = work.take()
                 Task { @MainActor [weak self] in
-                    guard let self = self, self.micTestGeneration == generation else { return }
+                    guard let self, self.micTestGeneration == generation else { return }
                     self.isMicTesting = false
                     self.errorBanner = error.localizedDescription
                 }
@@ -2063,13 +2050,13 @@ final class JamStudioViewModel: ObservableObject {
     func stopMicTest() {
         if permissionIntent === micTestCancel { permissionIntent = nil }
         micTestGeneration &+= 1
-        micTestCancel.set(true)
+        micTestCancel.cancel()
         guard isMicTesting || micTestEngine != nil else { return }
         isMicTesting = false
         micTestEngine = nil
         pendingTeardowns += 1
         let work = engineWork
-        workQueue.async { [self] in
+        engineWork.queue.async { [self] in
             work.take()?.stop(reason: "mic_test_stop")
             Task { @MainActor in self.pendingTeardowns -= 1 }
         }
@@ -2081,12 +2068,12 @@ final class JamStudioViewModel: ObservableObject {
     /// and the session's JSON is on disk.
     func stopJamForTermination(completion: @escaping @MainActor @Sendable () -> Void) -> Bool {
         terminating = true
-        permissionIntent?.set(true)
+        permissionIntent?.cancel()
         permissionIntent = nil
         guard phase != .idle || activeEngine != nil || micTestEngine != nil || isMicTesting || pendingTeardowns > 0 else { return false }
         stopJam(reason: "app_quit")
-        // `workQueue` is serial: this runs after the teardown `stopJam` just queued (and after any start still unwinding).
-        workQueue.async {
+        // `engineWork.queue` is serial: this runs after the teardown `stopJam` just queued (and after any start still unwinding).
+        engineWork.queue.async {
             Task { @MainActor in completion() }
         }
         return true
@@ -2095,7 +2082,7 @@ final class JamStudioViewModel: ObservableObject {
     func stopJam(reason: String = "user_quit") {
         stopMicTest()
         permissionIntent = nil
-        cancelFlag.set(true)
+        cancelFlag.cancel()
         sessionGeneration &+= 1
         let stopGeneration = sessionGeneration
         stopVisualAudioClock()
@@ -2122,7 +2109,7 @@ final class JamStudioViewModel: ObservableObject {
 
         pendingTeardowns += 1
         let work = engineWork
-        workQueue.async { [self] in
+        engineWork.queue.async { [self] in
             defer { Task { @MainActor in self.pendingTeardowns -= 1 } }
             guard let engine = work.take() else {
                 // Stopped before an engine existed (or its setup already failed): nothing was recorded.
@@ -2251,7 +2238,7 @@ final class JamStudioViewModel: ObservableObject {
                     sessionDir: sessionJSONSaved && result.savedAudio ? savedDir : nil
                 )
                 Task { @MainActor [weak self] in
-                    guard let self = self else { return }
+                    guard let self else { return }
                     let current = self.isCurrentSession(stopGeneration)
                     if let dir = savedDir {
                         self.reportSave(result, dir: dir, generation: stopGeneration, failedJSON: sessionJSONSaved ? [] : ["session_events.json"],
@@ -2290,71 +2277,51 @@ final class JamStudioViewModel: ObservableObject {
 
     // MARK: - Live Band Cues
 
-    private func pulse(_ cue: BandCue) {
+    func sendCue(_ cue: BandCue) {
+        guard phase == .jamming, let engine = activeEngine else {
+            return
+        }
+        let generation = sessionGeneration
         cuePulse[cue, default: 0] += 1
-    }
-
-    func cueNodAnswer() {
-        guard phase == .jamming, let eng = activeEngine else { return }
-        let generation = sessionGeneration
-        pulse(.nod)
-        signal.fire(.nod)
-        eng.sessionQueue.async { [weak self, weak eng] in
-            guard let eng, !eng.isStopped else { return }
-            let now = eng.currentJamTimeSecLocked()
-            guard let msg = eng.brain?.requestNodAnswer(nowJamSec: now) else { return }
-            Task { @MainActor [weak self] in
-                // A cue answered after Stop belongs to a session that is over: say nothing on the idle stage.
-                guard let self, self.isCurrentSession(generation) else { return }
-                self.say("Nod — \(msg)", symbol: "hand.wave.fill", tone: .cue)
-            }
+        if cue == .nod {
+            signal.fire(.nod)
         }
-    }
-
-    func cueBreakdown() {
-        guard phase == .jamming, let eng = activeEngine else { return }
-        let generation = sessionGeneration
-        pulse(.breakdown)
-        eng.sessionQueue.async { [weak self, weak eng] in
-            guard let eng, !eng.isStopped else { return }
-            let now = eng.currentJamTimeSecLocked()
-            guard let msg = eng.brain?.requestBreakdown(nowJamSec: now) else { return }
-            // The brain's line already opens with "Breakdown locked": no second "Breakdown —" in front of it.
-            Task { @MainActor [weak self] in
-                // A cue answered after Stop belongs to a session that is over: say nothing on the idle stage.
-                guard let self, self.isCurrentSession(generation) else { return }
-                self.say(msg.replacingOccurrences(of: " -> ", with: " — "), symbol: "arrow.down.to.line", tone: .cue)
+        engine.sessionQueue.async { [weak self, weak engine] in
+            guard let engine, !engine.isStopped else {
+                return
             }
-        }
-    }
-
-    func cueSharedEnding() {
-        guard phase == .jamming, let eng = activeEngine else { return }
-        let generation = sessionGeneration
-        pulse(.ending)
-        eng.sessionQueue.async { [weak self, weak eng] in
-            guard let eng, !eng.isStopped else { return }
-            let now = eng.currentJamTimeSecLocked()
-            guard let msg = eng.brain?.requestEnding(nowJamSec: now) else { return }
-            Task { @MainActor [weak self] in
-                // A cue answered after Stop belongs to a session that is over: say nothing on the idle stage.
-                guard let self, self.isCurrentSession(generation) else { return }
-                self.say("Finale — \(msg)", symbol: "flag.checkered", tone: .cue, hold: 6.0)
+            let message: String
+            let symbol: String
+            let now = engine.currentJamTimeSecLocked()
+            switch cue {
+            case .nod:
+                guard let reply = engine.brain?.requestNodAnswer(nowJamSec: now) else {
+                    return
+                }
+                message = "Nod — \(reply)"
+                symbol = "hand.wave.fill"
+            case .breakdown:
+                guard let reply = engine.brain?.requestBreakdown(nowJamSec: now) else {
+                    return
+                }
+                message = reply.replacingOccurrences(of: " -> ", with: " — ")
+                symbol = "arrow.down.to.line"
+            case .ending:
+                guard let reply = engine.brain?.requestEnding(nowJamSec: now) else {
+                    return
+                }
+                message = "Finale — \(reply)"
+                symbol = "flag.checkered"
+            case .reset:
+                engine.brain?.resetRiffMemory()
+                message = "Riff & lick memory cleared"
+                symbol = "arrow.counterclockwise"
             }
-        }
-    }
-
-    func cueResetRiff() {
-        guard phase == .jamming, let eng = activeEngine else { return }
-        let generation = sessionGeneration
-        pulse(.reset)
-        eng.sessionQueue.async { [weak self, weak eng] in
-            guard let eng, !eng.isStopped else { return }
-            eng.brain?.resetRiffMemory()
             Task { @MainActor [weak self] in
-                // A cue answered after Stop belongs to a session that is over: say nothing on the idle stage.
-                guard let self, self.isCurrentSession(generation) else { return }
-                self.say("Riff & lick memory cleared", symbol: "arrow.counterclockwise", tone: .cue)
+                guard let self, isCurrentSession(generation) else {
+                    return
+                }
+                say(message, symbol: symbol, tone: .cue)
             }
         }
     }
@@ -2362,22 +2329,28 @@ final class JamStudioViewModel: ObservableObject {
     // MARK: - 60 FPS Audible Clock (bar · beat · chord flip exactly when the sound reaches your ears)
 
     private func startVisualAudioClock(startHostSec: Double, audibleDelaySec: Double) {
-        stopVisualAudioClock()
         jamClockStartHostSec = startHostSec
         jamAudibleDelaySec = audibleDelaySec
-        let timer = Timer(timeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                self?.tickVisualAudioClock()
-            }
-        }
-        RunLoop.main.add(timer, forMode: .common)
-        visualClockTimer = timer
+        startVisualClock(hz: 60) { $0.tickVisualAudioClock() }
         tickVisualAudioClock()
     }
 
+    private func startVisualClock(hz: Double, tick: @escaping @Sendable @MainActor (JamStudioViewModel) -> Void) {
+        stopVisualAudioClock()
+        let timer = Timer(timeInterval: 1 / hz, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated {
+                if let self {
+                    tick(self)
+                }
+            }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        lifetime.visualClockTimer = timer
+    }
+
     private func stopVisualAudioClock() {
-        visualClockTimer?.invalidate()
-        visualClockTimer = nil
+        lifetime.visualClockTimer?.invalidate()
+        lifetime.visualClockTimer = nil
     }
 
     private func tickVisualAudioClock() {

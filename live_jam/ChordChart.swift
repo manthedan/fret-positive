@@ -144,8 +144,8 @@ struct ChordSymbol: Codable, Equatable {
         return (String(token[..<slash]), bass)
     }
 
-    /// What a symbol's spelling adds to its quality family: the tones `ChordQuality` alone cannot carry.
-    struct QualityDetails: Equatable {
+    private struct QualityDetails {
+        var alteredDominant = false
         /// A written sixth on a minor chord (`Am6`): the major sixth joins the triad.
         var addsSixth = false
         /// A seventh written before a suspension (`C7sus2`, `C9sus4`): the minor seventh stays in the chord.
@@ -160,17 +160,13 @@ struct ChordSymbol: Codable, Equatable {
         var naturalThirteenth = false
         /// A major seventh written on an augmented triad (`Caugmaj7`, `C+maj7`).
         var addsMajorSeventh = false
-        /// An added fourth / eleventh (`Cadd11`, `Cadd4`).
+        /// Natural fourth / eleventh, including C11, Cm11 and add4.
         var addsEleventh = false
     }
 
     /// Strict quality grammar: `[family][extension][alterations]`, consumed to the last character.
     /// Anything left over (`Ambanana`, `Cfoo7bar`) is not a chord.
-    static func parseQuality(_ qualRaw: String) -> ChordQuality? {
-        parseQualityDetails(qualRaw)?.quality
-    }
-
-    static func parseQualityDetails(_ qualRaw: String) -> (quality: ChordQuality, details: QualityDetails)? {
+    private static func parseQualityDetails(_ qualRaw: String) -> (quality: ChordQuality, details: QualityDetails)? {
         var depth = 0
         for ch in qualRaw {
             if ch == "(" { depth += 1 }
@@ -216,13 +212,25 @@ struct ChordSymbol: Codable, Equatable {
                 guard let sign = eat("add", "#", "b", "+", "-"), let degree = eat("13", "11", "9", "6", "5", "4", "2") else {
                     return false
                 }
-                let flat = sign == "b" || sign == "-", sharp = sign == "#" || sign == "+"
-                if degree == "5" { details.flatFive = details.flatFive || flat; details.sharpFive = details.sharpFive || sharp }
-                if degree == "11" && sharp { details.sharpEleven = true }
-                if sign == "add" && (degree == "11" || degree == "4") { details.addsEleventh = true }
-                if degree == "13" && flat { details.flatThirteen = true }
-                if degree == "9" { details.flatNine = details.flatNine || flat; details.sharpNine = details.sharpNine || sharp }
+                switch (sign, degree) {
+                case ("b", "5"), ("-", "5"): details.flatFive = true
+                case ("#", "5"), ("+", "5"): details.sharpFive = true
+                case ("b", "9"), ("-", "9"): details.flatNine = true
+                case ("#", "9"), ("+", "9"): details.sharpNine = true
+                case ("#", "11"), ("+", "11"): details.sharpEleven = true
+                case ("b", "13"), ("-", "13"): details.flatThirteen = true
+                case ("add", "4"), ("add", "11"): details.addsEleventh = true
+                default: break
+                }
             }
+            return true
+        }
+        func eatSeventh() -> Bool {
+            guard let degree = eat("13", "11", "9", "7") else {
+                return false
+            }
+            details.naturalThirteenth = degree == "13"
+            details.addsEleventh = degree == "11"
             return true
         }
         func result(_ quality: ChordQuality?) -> (quality: ChordQuality, details: QualityDetails)? {
@@ -244,8 +252,7 @@ struct ChordSymbol: Codable, Equatable {
             return result(alterationsOnly() ? .aug : nil)
         }
         if eat("maj") != nil {
-            if let extensionName = eat("13", "11", "9", "7") {
-                details.naturalThirteenth = extensionName == "13"
+            if eatSeventh() {
                 return result(alterationsOnly() ? .major7 : nil)
             }
             let six = eat("6/9", "69", "6") != nil
@@ -254,28 +261,30 @@ struct ChordSymbol: Codable, Equatable {
         if eat("min", "mi", "m", "-") != nil {
             // m(maj7) / mMaj7 is a MINOR triad with a major seventh: it must never be read as a major chord.
             if eat("maj") != nil {
-                guard eat("13", "11", "9", "7") != nil else { return nil }
+                guard eatSeventh() else {
+                    return nil
+                }
                 return result(alterationsOnly() ? .minorMajor7 : nil)
             }
             if eat("7b5", "7-5") != nil { return result(alterationsOnly() ? .halfDim : nil) }
-            if let extensionName = eat("13", "11", "9", "7") {
-                details.naturalThirteenth = extensionName == "13"
+            if eatSeventh() {
                 return result(alterationsOnly() ? .minor7 : nil)
             }
             details.addsSixth = eat("6/9", "69", "6") != nil
             return result(alterationsOnly() ? .minor : nil)
         }
-        let extensionName = eat("13", "11", "9", "7")
-        let hasSeventh = extensionName != nil
+        let hasSeventh = eatSeventh()
         if eat("sus") != nil {
             let kind = eat("2", "4")
             details.addsMinorSeventh = hasSeventh
             return result(alterationsOnly() ? (kind == "2" ? .sus2 : .sus4) : nil)
         }
         if hasSeventh {
-            if rest == "alt" { return result(.dominant7) }
+            if rest == "alt" {
+                details.alteredDominant = true
+                return result(.dominant7)
+            }
             if rest == "+" { details.addsMinorSeventh = true; return result(.aug) }
-            details.naturalThirteenth = extensionName == "13"
             return result(alterationsOnly() ? .dominant7 : nil)
         }
         if rest == "5" { return result(.power) }
@@ -292,28 +301,29 @@ struct ChordSymbol: Codable, Equatable {
         let (mainStr, bassStr) = splitSlashBass(trimmed)
         guard let (rPC, consumed) = parseNotePC(mainStr) else { return nil }
         let bPC = bassStr.flatMap { parseNotePC($0)?.pc } ?? rPC
-        guard let quality = parseQuality(String(mainStr.dropFirst(consumed))) else { return nil }
-        return ChordSymbol(rawSymbol: trimmed, rootPC: rPC, bassPC: bPC, quality: quality)
+        guard let parsed = parseQualityDetails(String(mainStr.dropFirst(consumed))) else {
+            return nil
+        }
+        return ChordSymbol(rawSymbol: trimmed, rootPC: rPC, bassPC: bPC, quality: parsed.quality)
+    }
+
+    var qualitySuffix: Substring {
+        let main = Self.splitSlashBass(Self.normalizeAccidentals(rawSymbol)).main
+        return main.dropFirst(Self.parseNotePC(main)?.consumed ?? 0)
     }
 
     var spellsNaturalNinth: Bool {
-        let main = Self.splitSlashBass(Self.normalizeAccidentals(rawSymbol)).main
-        let quality = main.dropFirst(Self.parseNotePC(main)?.consumed ?? 0).lowercased()
-        return quality.contains("9") && !["add9", "6/9", "69", "b9", "#9", "-9", "+9"].contains { quality.contains($0) }
+        let suffix = qualitySuffix.lowercased()
+        return suffix.contains("9") && !["add9", "6/9", "69", "b9", "#9", "-9", "+9"].contains { suffix.contains($0) }
     }
 
     var bassRootMidi: Int {
-        // Place bass note comfortably in E1..D#3 (MIDI 36..47)
         let candidate = 36 + bassPC
         return candidate > 47 ? candidate - 12 : candidate
     }
 
-    /// The spelling-level tones of this symbol (see `QualityDetails`). Detected and hand-built symbols with a
-    /// plain name have none.
-    var qualityDetails: QualityDetails {
-        let main = Self.splitSlashBass(Self.normalizeAccidentals(rawSymbol)).main
-        guard let consumed = Self.parseNotePC(main)?.consumed,
-              let parsed = Self.parseQualityDetails(String(main.dropFirst(consumed))), parsed.quality == quality else {
+    private var qualityDetails: QualityDetails {
+        guard let parsed = Self.parseQualityDetails(String(qualitySuffix)), parsed.quality == quality else {
             return QualityDetails()
         }
         return parsed.details
@@ -325,81 +335,111 @@ struct ChordSymbol: Codable, Equatable {
         return intervals.map { $0 % 12 == 7 ? $0 - 7 + (details.flatFive ? 6 : 8) : $0 }
     }
 
-    /// The chord tones as written: the quality's own, plus what the spelling adds or alters.
-    var primaryIntervals: [Int] {
-        let details = qualityDetails
+    private func primaryIntervals(_ d: QualityDetails) -> [Int] {
         var intervals = quality.primaryIntervals
-        // The doubled octave is the slot a fourth chord tone takes.
-        if quality == .aug, details.addsMinorSeventh { intervals = [0, 4, 8, 10] }
-        if quality == .aug, details.addsMajorSeventh { intervals = [0, 4, 8, 11] }
-        if quality == .minor, details.addsSixth { intervals = [0, 3, 7, 9] }
-        if quality == .major, details.addsEleventh { intervals = [0, 4, 7, 17] }
-        if quality == .minor, details.addsEleventh, !details.addsSixth { intervals = [0, 3, 7, 17] }
-        if quality == .sus2, details.addsMinorSeventh { intervals = [0, 2, 7, 10] }
-        if quality == .sus4, details.addsMinorSeventh { intervals = [0, 5, 7, 10] }
-        return Self.alteringFifth(intervals, details)
-    }
-
-    var chordPCs: [Int] {
-        var pcs: [Int] = []
-        for iv in primaryIntervals {
-            let pc = (rootPC + iv) % 12
-            if !pcs.contains(pc) { pcs.append(pc) }
+        switch quality {
+        case .dominant7 where d.alteredDominant: return [0, 4, 8, 10]
+        case .dominant7 where d.addsEleventh && !d.sharpEleven: intervals = [0, 5, 7, 10]
+        case .minor7 where d.addsEleventh && !d.sharpEleven: intervals = [0, 3, 10, 17]
+        case .aug where d.addsMajorSeventh: intervals[3] = 11
+        case .aug, .sus2, .sus4:
+            if d.addsMinorSeventh {
+                intervals[3] = 10
+            }
+        case .minor where d.addsSixth: intervals[3] = 9
+        case .major, .minor:
+            if d.addsEleventh {
+                intervals[3] = 17
+            }
+        default: break
         }
-        return pcs
+        return Self.alteringFifth(intervals, d)
     }
 
-    var colorIntervals: [Int] {
-        if quality == .major6 && (rawSymbol.contains("6/9") || rawSymbol.contains("69")) { return [2, 4, 7, 9] }
-        let details = qualityDetails
+    private func colorIntervals(_ d: QualityDetails) -> [Int] {
         var intervals = quality.colorIntervals
         switch quality {
-        case .dominant7:
-            // Only the ninth that was written: `C7b9` / `C7-9` and `C7#9` / `C7+9` never get a natural 9 too.
-            if details.flatNine { intervals = [4, 7, 10, 13] } else if details.sharpNine { intervals = [4, 7, 10, 15] }
-            if details.sharpEleven || details.flatThirteen || details.naturalThirteenth {
-                intervals = [4, 10]
-                if details.flatNine { intervals.append(13) }
-                if details.sharpNine { intervals.append(15) }
-                if details.sharpEleven { intervals.append(18) }
-                if details.flatThirteen { intervals.append(20) } else if details.naturalThirteenth { intervals.append(21) }
-                // A plain thirteenth is voiced 3-♭7-9-13; any other shell keeps its fifth.
-                if intervals.count < 4 { intervals.insert(details.naturalThirteenth ? 14 : 7, at: details.naturalThirteenth ? 2 : 1) }
+        case .dominant7 where d.alteredDominant:
+            return [4, 10, 13, 18]
+        case .dominant7, .major7, .minor7, .minorMajor7:
+            // Keep the third and seventh. Written tensions take the ninth and fifth slots.
+            let seventh = quality == .major7 || quality == .minorMajor7 ? 11 : 10
+            let third = quality == .minor7 || quality == .minorMajor7 ? 3 : 4
+            let suspended = quality == .dominant7 && d.addsEleventh && !d.sharpEleven
+            var tensions: [Int] = []
+            if d.flatNine {
+                tensions.append(13)
             }
-        case .major7 where details.sharpEleven || details.naturalThirteenth:
-            // The written ♯11 / 13 is the colour: it takes the fifth's slot (and then the ninth's).
-            intervals = [4, 11]
-            if !(details.sharpEleven && details.naturalThirteenth) { intervals.append(14) }
-            if details.sharpEleven { intervals.append(18) }
-            if details.naturalThirteenth { intervals.append(21) }
-        case .minor7 where details.naturalThirteenth:
-            intervals = [3, 10, 14, 21]
-        case .aug where details.addsMinorSeventh:
-            intervals = [4, 8, 10, 12]
-        case .aug where details.addsMajorSeventh:
-            intervals = [4, 8, 11, 12]
-        case .major where details.addsEleventh:
-            intervals = [4, 7, 12, 17]
-        case .minor where details.addsEleventh && !details.addsSixth:
-            intervals = [3, 7, 12, 17]
-        case .minor where details.addsSixth:
-            intervals = [3, 7, 9, 14]   // m6/9 colour
-        case .sus2 where details.addsMinorSeventh:
-            intervals = [2, 7, 10, 14]
-        default:
-            break
+            if d.sharpNine {
+                tensions.append(15)
+            }
+            if d.sharpEleven {
+                tensions.append(18)
+            } else if d.addsEleventh && !suspended {
+                tensions.append(17)
+            }
+            if d.flatThirteen {
+                tensions.append(20)
+            } else if d.naturalThirteenth {
+                tensions.append(21)
+            }
+            if !tensions.isEmpty || suspended {
+                if tensions.isEmpty || (tensions.count == 1 && !d.flatNine && !d.sharpNine
+                    && (d.naturalThirteenth || quality != .dominant7)) {
+                    tensions.insert(14, at: 0)
+                }
+                intervals = [suspended ? 5 : third, seventh] + tensions
+                if intervals.count == 3 {
+                    intervals.insert(7, at: 1)
+                }
+            }
+        case .major6 where rawSymbol.contains("6/9") || rawSymbol.contains("69"): intervals = [2, 4, 7, 9]
+        case .aug where d.addsMinorSeventh: intervals = [4, 8, 10, 12]
+        case .aug where d.addsMajorSeventh: intervals = [4, 8, 11, 12]
+        case .minor where d.addsSixth: intervals = [3, 7, 9, 14]
+        case .major where d.addsEleventh: intervals = [4, 7, 12, 17]
+        case .minor where d.addsEleventh: intervals = [3, 7, 12, 17]
+        case .sus2 where d.addsMinorSeventh: intervals = [2, 7, 10, 14]
+        default: break
         }
-        return Self.alteringFifth(intervals, details)
+        return Self.alteringFifth(intervals, d)
     }
 
     var scalePCs: [Int] {
-        let details = qualityDetails
+        let d = qualityDetails
         var intervals = quality.scaleIntervals
-        // A suspended dominant is still a dominant: its scale has the ♭7, not the major seventh.
-        if details.addsMinorSeventh, quality == .sus2 || quality == .sus4 { intervals = [0, 2, 4, 5, 7, 9, 10] }
-        // An augmented major seventh has the major seventh in its scale (lydian augmented), not the whole-tone ♭7.
-        if details.addsMajorSeventh, quality == .aug { intervals = [0, 2, 4, 6, 8, 9, 11] }
-        return Self.alteringFifth(intervals, details).map { (rootPC + $0) % 12 }
+        if d.alteredDominant {
+            intervals = [0, 1, 3, 4, 6, 8, 10]
+        } else {
+            if d.addsMinorSeventh, quality == .sus2 || quality == .sus4 {
+                intervals = ChordQuality.dominant7.scaleIntervals
+            } else if d.addsMajorSeventh, quality == .aug {
+                intervals = [0, 2, 4, 6, 8, 9, 11]
+            }
+            intervals = Self.alteringFifth(intervals, d)
+            if d.flatNine || d.sharpNine || d.sharpEleven || d.flatThirteen {
+                var pcs = Set(intervals)
+                if d.flatNine || d.sharpNine {
+                    pcs.remove(2)
+                }
+                if d.flatNine {
+                    pcs.insert(1)
+                }
+                if d.sharpNine {
+                    pcs.insert(3)
+                }
+                if d.sharpEleven {
+                    pcs.remove(5)
+                    pcs.insert(6)
+                }
+                if d.flatThirteen {
+                    pcs.remove(9)
+                    pcs.insert(8)
+                }
+                intervals = pcs.sorted()
+            }
+        }
+        return intervals.map { (rootPC + $0) % 12 }
     }
 
     /// Smoothly voice-led 4-note voicing centered near `centerMidi` (avoids jarring octave leaps!).
@@ -422,7 +462,8 @@ struct ChordSymbol: Codable, Equatable {
             }
             return notes
         }
-        return (buildVoicing(primaryIntervals), buildVoicing(colorIntervals))
+        let details = qualityDetails
+        return (buildVoicing(primaryIntervals(details)), buildVoicing(colorIntervals(details)))
     }
 
     var displayName: String {
@@ -680,72 +721,44 @@ struct ChordChart: Codable, Equatable {
             barChords.append(ChordSymbol(rawSymbol: name, rootPC: bestRoot, bassPC: bestRoot, quality: bestQual))
         }
 
-        // Nothing but silence (or too little audio to analyse): there is no progression to report.
-        guard let fallback = barChords.compactMap({ $0 }).first else { return nil }
-
-        // Fill any silent bar with its harmonic neighbor (for full-sequence display)
+        guard let fallback = barChords.lazy.compactMap({ $0 }).first else {
+            return nil
+        }
         var filled: [ChordSymbol] = []
-        for idx in 0..<barChords.count {
-            if let c = barChords[idx] {
-                filled.append(c)
-            } else {
-                // If repeating 4-bar cycle already exists earlier, mirror bar (idx - 4)
-                if idx >= 4 {
-                    filled.append(filled[idx - 4])
-                } else {
-                    filled.append(filled.last ?? fallback)
-                }
-            }
+        for (i, chord) in barChords.enumerated() {
+            let neighbor = i >= 4 ? filled[i - 4] : filled.last ?? fallback
+            filled.append(chord ?? neighbor)
         }
 
         // Check if active bars strongly match a clean repeating cycle (4 bars, 2 bars, or 8 bars)
-        var bestCycle = min(filled.count, 4)
-        var bestCycleAcc = -1.0
-        for candLen in [4, 2, 8] where filled.count >= candLen {
-            // Vote most frequent chord at each phase slot (from non-silent bars!)
-            var voted: [ChordSymbol] = []
+        var bestCycle: [ChordSymbol] = []
+        var bestScore = -1.0
+        let activeCount = barChords.lazy.compactMap { $0 }.count
+        for length in [4, 2, 8] where filled.count >= length {
+            var cycle: [ChordSymbol] = []
             var matches = 0
-            var totalActive = 0
-            for slot in 0..<candLen {
-                var counts: [String: (ChordSymbol, Int)] = [:]
-                for b in stride(from: slot, to: barChords.count, by: candLen) {
-                    if let c = barChords[b] {
-                        let k = c.displayName
-                        counts[k] = (c, (counts[k]?.1 ?? 0) + 1)
+            for slot in 0..<length {
+                var counts: [String: (chord: ChordSymbol, count: Int)] = [:]
+                for bar in stride(from: slot, to: barChords.count, by: length) {
+                    guard let chord = barChords[bar] else {
+                        continue
                     }
+                    counts[chord.displayName, default: (chord, 0)].count += 1
                 }
-                let winner = counts.values.max(by: { $0.1 < $1.1 })?.0 ?? filled[slot]
-                voted.append(winner)
+                let winner = counts.values.max { $0.count < $1.count }
+                cycle.append(winner?.chord ?? filled[slot])
+                matches += winner?.count ?? 0
             }
-            for b in 0..<barChords.count {
-                if let c = barChords[b] {
-                    totalActive += 1
-                    if c.displayName == voted[b % candLen].displayName { matches += 1 }
-                }
-            }
-            let acc = Double(matches) / Double(max(1, totalActive))
-            // Prefer 4-bar cycle when accuracy >= 0.72 (most pop/indie/rock/folk progressions!)
-            let bonus = (candLen == 4) ? 0.08 : 0.0
-            if acc + bonus > bestCycleAcc && acc >= 0.65 {
-                bestCycleAcc = acc + bonus
-                bestCycle = candLen
+            let accuracy = Double(matches) / Double(activeCount)
+            let score = accuracy + (length == 4 ? 0.08 : 0)
+            if accuracy >= 0.65, score > bestScore {
+                bestScore = score
+                bestCycle = cycle
             }
         }
-
-        if bestCycleAcc >= 0.65 {
-            var cycleBars: [ChordBar] = []
-            for slot in 0..<bestCycle {
-                var counts: [String: (ChordSymbol, Int)] = [:]
-                for b in stride(from: slot, to: barChords.count, by: bestCycle) {
-                    if let c = barChords[b] {
-                        let k = c.displayName
-                        counts[k] = (c, (counts[k]?.1 ?? 0) + 1)
-                    }
-                }
-                let winner = counts.values.max(by: { $0.1 < $1.1 })?.0 ?? filled[slot]
-                cycleBars.append(ChordBar(first: winner, second: nil))
-            }
-            return (ChordChart(bars: cycleBars, sourceLabel: "On-Device Detected (\(bestCycle)-bar cycle)"), filled, bestCycle)
+        if !bestCycle.isEmpty {
+            let bars = bestCycle.map { ChordBar(first: $0, second: nil) }
+            return (ChordChart(bars: bars, sourceLabel: "On-Device Detected (\(bars.count)-bar cycle)"), filled, bars.count)
         }
 
         let fullBars = filled.map { ChordBar(first: $0, second: nil) }

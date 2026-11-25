@@ -417,7 +417,7 @@ struct BarEditor: View {
                     LazyVGrid(columns: Array(repeating: GridItem(.fixed(36), spacing: 5), count: 6), spacing: 5) {
                         ForEach(0..<12, id: \.self) { pc in
                             chip(ChordParts.prettyNote(BarEditor.roots[pc]), selected: sym?.rootPC == pc, theme: theme, width: 36) {
-                                applyRoot(pc)
+                                replaceActive(with: BarEditor.roots[pc] + (sym?.qualitySuffix ?? ""))
                             }
                         }
                     }
@@ -426,7 +426,8 @@ struct BarEditor: View {
                         ForEach(BarEditor.qualities, id: \.suffix) { q in
                             let kind = ChordSymbol.parse("C" + q.suffix).map { GuitarShapes.kind(for: $0) }
                             chip(q.title, selected: kind != nil && kind == activeKind, theme: theme, width: 44) {
-                                applyQuality(q.suffix)
+                                let root = sym.map { BarEditor.roots[$0.rootPC] } ?? "C"
+                                replaceActive(with: root + q.suffix)
                             }
                         }
                     }
@@ -480,19 +481,6 @@ struct BarEditor: View {
         .buttonStyle(StagePressStyle())
     }
 
-    /// ASCII suffix of a chord label, without its root or slash bass ("F#m7/A" -> "m7").
-    private func rawSuffix(_ label: String) -> String {
-        var main = label
-        if let slash = label.lastIndex(of: "/") {
-            let after = label[label.index(after: slash)...]
-            if let c = after.first, "ABCDEFG".contains(c) { main = String(label[..<slash]) }
-        }
-        var chars = Array(main)
-        if !chars.isEmpty { chars.removeFirst() }
-        if let c = chars.first, c == "#" || c == "b" || c == "♯" || c == "♭" { chars.removeFirst() }
-        return String(chars)
-    }
-
     private func replaceActive(with label: String) {
         var labels = slotLabels
         guard !labels.isEmpty else { return }
@@ -502,15 +490,6 @@ struct BarEditor: View {
 
     private func commit(labels: [String]) {
         vm.setBar(at: index, label: labels.joined(separator: " "))
-    }
-
-    private func applyRoot(_ pc: Int) {
-        replaceActive(with: BarEditor.roots[pc] + rawSuffix(activeLabel))
-    }
-
-    private func applyQuality(_ suffix: String) {
-        let root = ChordSymbol.parse(activeLabel).map { BarEditor.roots[$0.rootPC] } ?? "C"
-        replaceActive(with: root + suffix)
     }
 
     private func applyTyped() {

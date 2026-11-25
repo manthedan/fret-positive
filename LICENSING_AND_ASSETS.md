@@ -159,7 +159,7 @@ git rev-list --all --objects | grep -E '\.(wav|caf|aif|aiff|exs|sf2|dls)$'
 | What | Effect of the removal | Fix |
 | --- | --- | --- |
 | The app and release builds | None. They already play the built-in kit when no external kit is found | Nothing to do |
-| Self-tests 43, 52 and 68 (`live_jam/main.swift`) | They fail: each builds its fixture from `LiveJamEngine.resolveStudioKitURL()` and throws when there is no external kit | Install the kit under Application Support as above, or port the three fixtures to `loadBuiltInAcousticKit()` |
+| Self-tests 43, 52 and 68 (`live_jam/SelfTests.swift`) | They fail: each builds its fixture from `LiveJamEngine.resolveStudioKitURL()` and throws when there is no external kit | Install the kit under Application Support as above, or port the three fixtures to `loadBuiltInAcousticKit()` |
 | Self-tests 10 and 21 | None. They fall back to the built-in kit | Nothing to do |
 | Drum section of `evals/run_bench_hotpaths.sh --check-golden` | Skipped: it loads `live_jam/kit_socal` by path, and its golden hash is of SoCal audio | Re-point it at the built-in kit and regenerate that golden |
 | `evals/eval_ear.py` | Loses 1 case (`drop_the_funk`), or 5 if `acoustic_bench/` goes too | Replace them with the owner's own recordings and re-baseline |

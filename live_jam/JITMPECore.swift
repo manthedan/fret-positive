@@ -194,10 +194,7 @@ final class JITMPECore {
             URL(fileURLWithPath: FileManager.default.currentDirectoryPath).appendingPathComponent("live_jam/models/jit_mpe_s1.bin"),
             URL(fileURLWithPath: FileManager.default.currentDirectoryPath).appendingPathComponent("models/jit_mpe_s1.bin"),
         ])
-        for c in candidates where FileManager.default.fileExists(atPath: c.path) {
-            return c
-        }
-        return nil
+        return candidates.first { FileManager.default.fileExists(atPath: $0.path) }
     }
 
     init?(sampleRate: Double = 48000.0, weightsURL: URL? = JITMPECore.resolveWeightsURL()) {
@@ -267,14 +264,18 @@ final class JITMPECore {
         self.l0Bias = take(C)
 
         var dwK: [Float] = [], dwB: [Float] = [], pwL: [Float] = [], pwB: [Float] = []
-        for _ in 1...7 {
-            dwK.append(contentsOf: Self.padKernels(take(C * 21)))
+        for _ in Self.dilations.dropFirst() {
+            let kernels = take(C * 21)
+            for row in stride(from: 0, to: kernels.count, by: 7) {
+                dwK.append(contentsOf: kernels[row..<row + 7])
+                dwK.append(0) // pad each seven-tap kernel to eight lanes
+            }
             dwB.append(contentsOf: take(C))
             pwL.append(contentsOf: Self.leftOperand(take(C * C), rows: C, inner: C))
             pwB.append(contentsOf: take(C))
         }
         self.dwKernels = dwK; self.dwBias = dwB; self.pwLeft = pwL; self.pwBias = pwB
-        self.tapRuns = Self.dilations.dropFirst().map { Self.makeTapRuns(dilation: $0) }
+        tapRuns = Self.dilations.dropFirst().map(Self.makeTapRuns)
 
         // Harmonic gather. File layout [432, 64]: v[p, d] = Σ_j gathered[p, j] · W[j, d], i.e. vT = Wᵀ · gatheredT.
         let KC = Self.harmonicBands.count * C
@@ -345,12 +346,7 @@ final class JITMPECore {
             }
         }
         self.onsetWeightT = onsetWT
-        let onsetBias = take(N * K)
-        var onsetBT = [Float](repeating: 0, count: K * N)
-        for p in 0..<N {
-            for k in 0..<K { onsetBT[k * N + p] = onsetBias[p * K + k] }
-        }
-        self.onsetBiasT = onsetBT
+        onsetBiasT = Self.transpose(take(N * K), rows: N, cols: K)
         self.calibrationBias = take(N * Self.numDelays)
 
         // Frontend setup (asymmetric windows matching jit_mpe/frontend.py at native sampleRate!)
@@ -433,7 +429,7 @@ final class JITMPECore {
         self.bank0 = makeLogFreqBank(nfft: nf0)
         self.bank1 = makeLogFreqBank(nfft: nf1)
 
-        self.audioHistCap = max(w1.count, nf1)
+        audioHistCap = nf1
         self.audioRing = [Float](repeating: 0, count: 2 * self.audioHistCap)
         self.real0 = [Float](repeating: 0, count: nf0 / 2)
         self.imag0 = [Float](repeating: 0, count: nf0 / 2)
@@ -473,13 +469,6 @@ final class JITMPECore {
         usesBLAS ? transpose(natural, rows: rows, cols: inner) : natural
     }
 
-    /// Re-packs conv kernels from [n, 3 (time), 7 (freq)] to [n, 3, 8] with a zero pad per row.
-    private static func padKernels(_ w: [Float]) -> [Float] {
-        var out = [Float](repeating: 0, count: w.count / 7 * 8)
-        for i in 0..<w.count { out[(i / 7) * 8 + i % 7] = w[i] }
-        return out
-    }
-
     /// Splits the 300 output bands of a dilated 7-tap conv row into runs with the same in-range taps
     /// (tap `kf` reads band `f + (kf - 3)·dilation`; the row is zero-padded in frequency).
     private static func makeTapRuns(dilation d: Int) -> [TapRun] {
@@ -511,7 +500,20 @@ final class JITMPECore {
     func stepAudioFrame(_ hopSamples: UnsafeBufferPointer<Float>) {
         markStage()
         pushAudio(hopSamples)
-        computeFrontendFeatures()
+        // Window 0 (85.3ms, 10ms fall)
+        computeWindowBands(
+            winLen: winLen0, nfft: nfft0, log2n: log2n0, fft: fft0,
+            winEven: winEven0, winOdd: winOdd0, bank: bank0,
+            real: &real0, imag: &imag0, mag: &mag0,
+            outOffset: 0
+        )
+        // Window 1 (341.3ms, 20ms fall)
+        computeWindowBands(
+            winLen: winLen1, nfft: nfft1, log2n: log2n1, fft: fft1,
+            winEven: winEven1, winOdd: winOdd1, bank: bank1,
+            real: &real1, imag: &imag1, mag: &mag1,
+            outOffset: Self.numBands
+        )
         lap(0)
         stepFeatures(featBuf)
     }
@@ -532,23 +534,6 @@ final class JITMPECore {
             }
         }
         audioHead = (head + h) % cap
-    }
-
-    private func computeFrontendFeatures() {
-        // Window 0 (85.3ms, 10ms fall)
-        computeWindowBands(
-            winLen: winLen0, nfft: nfft0, log2n: log2n0, fft: fft0,
-            winEven: winEven0, winOdd: winOdd0, bank: bank0,
-            real: &real0, imag: &imag0, mag: &mag0,
-            outOffset: 0
-        )
-        // Window 1 (341.3ms, 20ms fall)
-        computeWindowBands(
-            winLen: winLen1, nfft: nfft1, log2n: log2n1, fft: fft1,
-            winEven: winEven1, winOdd: winOdd1, bank: bank1,
-            real: &real1, imag: &imag1, mag: &mag1,
-            outOffset: Self.numBands
-        )
     }
 
     private func computeWindowBands(

@@ -242,8 +242,10 @@ final class LiveBandBrain {
             let first = resolveHarmony(i)
             let second = chordChart?.bar(at: i).second == nil ? first : resolveHarmony(i, slot: 8)
             harmonies.append((first, second))
-            if let chart = chordChart {
-                chartScaleMasks.append((pitchClassMask(chart.chord(at: i, slot: 0).scalePCs), pitchClassMask(chart.chord(at: i, slot: 8).scalePCs)))
+            if let bar = chordChart?.bar(at: i) {
+                let firstMask = pitchClassMask(bar.first.scalePCs)
+                let secondMask = bar.second.map { pitchClassMask($0.scalePCs) } ?? firstMask
+                chartScaleMasks.append((firstMask, secondMask))
             }
         }
         if style != .orchestra {
@@ -879,7 +881,7 @@ final class LiveBandBrain {
         if style == .orchestra {
             // Full Symphonic Indie-Orchestral Arrangement (supports BOTH built-in Chicago D-Am-C-G AND any --chords chart, including 2-chord split bars!)
             let hasSplitBar = (chordChart?.bar(at: barIdx).second != nil)
-            let (br2, _, chordA2, chordB2, _) = hasSplitBar ? chordContextForBar(barIdx, slot: 8) : (br, 0, chordA, chordB, isMaj)
+            let (br2, _, chordA2, chordB2, _) = chordContextForBar(barIdx, slot: 8)
             let bRoot1 = br > 48 ? br - 12 : br
             let bRoot2 = br2 > 48 ? br2 - 12 : br2
             let phraseBar = ((barIdx % 4) + 4) % 4
@@ -1061,7 +1063,7 @@ final class LiveBandBrain {
         // Leave beat 4 clean during drum fills so bass/keys don't clutter the fill
         let maxAccompSlot = doFill ? min(endSlot, 12) : endSlot
         let hasSplitBar = (chordChart?.bar(at: barIdx).second != nil)
-        let (br2, _, chordA2, _, isMaj2) = hasSplitBar ? chordContextForBar(barIdx, slot: 8) : (br, 0, chordA, chordB, isMaj)
+        let (br2, _, chordA2, _, isMaj2) = chordContextForBar(barIdx, slot: 8)
         // After a Beat-3 chord change the bass line takes its third / fifth from the SECOND chord's quality.
         let pattern2 = isMaj2 == isMaj ? pattern : patterns[((min(3, tier) - 1) * 2 + (isMaj2 ? 1 : 0)) * 4 + phraseBar]
         for half in 0..<2 {
@@ -1076,7 +1078,7 @@ final class LiveBandBrain {
                     let chordRootBase = 36 + sym.rootPC
                     anchorMidi = chordRootBase >= 45 ? chordRootBase - 12 : chordRootBase
                 } else {
-                    anchorMidi = (hasSplitBar && late ? br2 : br)
+                    anchorMidi = late ? br2 : br
                 }
                 let adjNote = anchorMidi + interval
                 out.append(makeEvent("bass", barIdx: barIdx, slot: s, timeSec: grid.slotTime(barIdx: barIdx, slot: s), note: UInt8(min(72, max(28, adjNote))), vel: vel, durSec: dur, nudgeMs: humanMicroMs(slot: s, track: "bass")))

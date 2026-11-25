@@ -32,7 +32,7 @@ final class StageSignal: @unchecked Sendable {
 
     /// The five band-lane pulse levels (drums, bass, keys, horns, winds) stored inline, so a `Frame` is a
     /// plain value: sampling one per rendered frame never touches the heap.
-    struct InlinePulses: ExpressibleByArrayLiteral, Equatable {
+    struct InlinePulses: ExpressibleByArrayLiteral {
         static let count = 5
         private var storage: (Double, Double, Double, Double, Double) = (0, 0, 0, 0, 0)
 
@@ -40,10 +40,10 @@ final class StageSignal: @unchecked Sendable {
 
         /// Missing elements stay 0; extras are ignored.
         init(arrayLiteral elements: Double...) {
-            for (i, v) in elements.prefix(Self.count).enumerated() { self[i] = v }
+            for (i, value) in elements.prefix(Self.count).enumerated() {
+                self[i] = value
+            }
         }
-
-        var count: Int { Self.count }
 
         subscript(index: Int) -> Double {
             get {
@@ -66,11 +66,6 @@ final class StageSignal: @unchecked Sendable {
                 default: break
                 }
             }
-        }
-
-        static func == (a: InlinePulses, b: InlinePulses) -> Bool {
-            a.storage.0 == b.storage.0 && a.storage.1 == b.storage.1 && a.storage.2 == b.storage.2
-                && a.storage.3 == b.storage.3 && a.storage.4 == b.storage.4
         }
     }
 
@@ -117,7 +112,7 @@ final class StageSignal: @unchecked Sendable {
         var role: Int = 0                  // 0 space, 1 comping, 2 lead
         var pitchMidi: Int? = nil
         var ripples = InlineRipples()
-        var pulses: InlinePulses = [0, 0, 0, 0, 0]   // drums, bass, keys, horns, winds
+        var pulses = InlinePulses()   // drums, bass, keys, horns, winds
         var energy: Double = 0.5           // eased room brightness 0..1
         var moment: Moment = .none
         var momentAge: Double = 99
@@ -200,7 +195,14 @@ final class StageSignal: @unchecked Sendable {
         tier = 1
         role = 0
         pitchMidi = nil
-        for i in 0..<hits.count { hits[i].removeAll(keepingCapacity: true) }
+        clearHits()
+    }
+
+    // Caller holds the lock.
+    private func clearHits() {
+        for i in hits.indices {
+            hits[i].removeAll(keepingCapacity: true)
+        }
     }
 
     /// Lands the idle metronome's nearest beat exactly "now" (Tap Tempo feedback).
@@ -230,7 +232,7 @@ final class StageSignal: @unchecked Sendable {
         role = 0
         pitchMidi = nil
         ripples.removeAll(keepingCapacity: true)
-        for i in 0..<hits.count { hits[i].removeAll(keepingCapacity: true) }
+        clearHits()
     }
 
     /// Count-in / calibration beat `index` (0-based) sounded right now.
@@ -253,7 +255,7 @@ final class StageSignal: @unchecked Sendable {
         visualLatencySec = min(0.35, max(0.0, latency))
         anchorUptime = jamStartUptime + visualLatencySec
         ripples.removeAll(keepingCapacity: true)
-        for i in 0..<hits.count { hits[i].removeAll(keepingCapacity: true) }
+        clearHits()
         tier = 1
         mood = .groove
     }

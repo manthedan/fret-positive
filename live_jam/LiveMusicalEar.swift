@@ -118,7 +118,6 @@ final class LiveMusicalEar {
     // Acoustic-safe 75 Hz 2nd-order Butterworth High-Pass Filter
     private let hpfB0: Float
     private let hpfB1: Float
-    private let hpfB2: Float
     private let hpfA1: Float
     private let hpfA2: Float
     private var hpfZ1: Float = 0.0
@@ -132,12 +131,7 @@ final class LiveMusicalEar {
     private var yinX: [Float]
     private var yinPadX: [Float]
     private var yinPadX0: [Float]
-    private var yinXR: [Float]
-    private var yinXI: [Float]
-    private var yinYR: [Float]
-    private var yinYI: [Float]
-    private var yinZR: [Float]
-    private var yinZI: [Float]
+    private var yinSpectra: [Float] // three complex spectra, each stored as real then imaginary
     private var yinCorr: [Float]
     private var yinCsum: [Double]
     private var yinD: [Double]
@@ -231,19 +225,13 @@ final class LiveMusicalEar {
         let a0 = 1.0 + alpha
         self.hpfB0 = Float(((1.0 + cosW) / 2.0) / a0)
         self.hpfB1 = Float((-(1.0 + cosW)) / a0)
-        self.hpfB2 = Float(((1.0 + cosW) / 2.0) / a0)
         self.hpfA1 = Float((-2.0 * cosW) / a0)
         self.hpfA2 = Float((1.0 - alpha) / a0)
 
         self.yinX = [Float](repeating: 0, count: self.winSize)
         self.yinPadX = [Float](repeating: 0, count: self.yinFFTSize)
         self.yinPadX0 = [Float](repeating: 0, count: self.yinFFTSize)
-        self.yinXR = [Float](repeating: 0, count: self.yinHalf)
-        self.yinXI = [Float](repeating: 0, count: self.yinHalf)
-        self.yinYR = [Float](repeating: 0, count: self.yinHalf)
-        self.yinYI = [Float](repeating: 0, count: self.yinHalf)
-        self.yinZR = [Float](repeating: 0, count: self.yinHalf)
-        self.yinZI = [Float](repeating: 0, count: self.yinHalf)
+        yinSpectra = [Float](repeating: 0, count: 3 * yinFFTSize)
         self.yinCorr = [Float](repeating: 0, count: self.yinFFTSize)
         self.yinCsum = [Double](repeating: 0, count: self.winSize + 1)
         self.yinD = [Double](repeating: 0, count: self.halfN)
@@ -293,7 +281,7 @@ final class LiveMusicalEar {
                 let x: Float = i < copyCount ? hop[i] : 0.0
                 let y = hpfB0 * x + z1
                 z1 = hpfB1 * x - hpfA1 * y + z2
-                z2 = hpfB2 * x - hpfA2 * y
+                z2 = hpfB0 * x - hpfA2 * y
                 fresh[i] = y
                 mirror[i] = y
             }
@@ -616,48 +604,36 @@ final class LiveMusicalEar {
         memcpy(&yinPadX, &yinX, n * MemoryLayout<Float>.size)
         memcpy(&yinPadX0, &yinX, w * MemoryLayout<Float>.size)
 
-        yinXR.withUnsafeMutableBufferPointer { xrp in
-            yinXI.withUnsafeMutableBufferPointer { xip in
-                yinYR.withUnsafeMutableBufferPointer { yrp in
-                    yinYI.withUnsafeMutableBufferPointer { yip in
-                        yinZR.withUnsafeMutableBufferPointer { zrp in
-                            yinZI.withUnsafeMutableBufferPointer { zip in
-                                var sx = DSPSplitComplex(realp: xrp.baseAddress!, imagp: xip.baseAddress!)
-                                var sy = DSPSplitComplex(realp: yrp.baseAddress!, imagp: yip.baseAddress!)
-                                var sz = DSPSplitComplex(realp: zrp.baseAddress!, imagp: zip.baseAddress!)
+        yinSpectra.withUnsafeMutableBufferPointer { storage in
+            let base = storage.baseAddress!
+            var x = DSPSplitComplex(realp: base, imagp: base + half)
+            var y = DSPSplitComplex(realp: base + fftN, imagp: base + fftN + half)
+            var product = DSPSplitComplex(realp: base + 2 * fftN, imagp: base + 2 * fftN + half)
 
-                                yinPadX.withUnsafeBufferPointer { b in
-                                    b.baseAddress!.withMemoryRebound(to: DSPComplex.self, capacity: half) {
-                                        vDSP_ctoz($0, 2, &sx, 1, vDSP_Length(half))
-                                    }
-                                }
-                                yinPadX0.withUnsafeBufferPointer { b in
-                                    b.baseAddress!.withMemoryRebound(to: DSPComplex.self, capacity: half) {
-                                        vDSP_ctoz($0, 2, &sy, 1, vDSP_Length(half))
-                                    }
-                                }
-                                vDSP_fft_zrip(yinFFTSetup, &sx, 1, yinLog2n, FFTDirection(FFT_FORWARD))
-                                vDSP_fft_zrip(yinFFTSetup, &sy, 1, yinLog2n, FFTDirection(FFT_FORWARD))
-
-                                let dc = xrp[0] * yrp[0]
-                                let nyq = xip[0] * yip[0]
-                                vDSP_zvcmul(&sy, 1, &sx, 1, &sz, 1, vDSP_Length(half))
-                                zrp[0] = dc
-                                zip[0] = nyq
-
-                                vDSP_fft_zrip(yinFFTSetup, &sz, 1, yinLog2n, FFTDirection(FFT_INVERSE))
-                                yinCorr.withUnsafeMutableBufferPointer { b in
-                                    let corr = b.baseAddress!
-                                    corr.withMemoryRebound(to: DSPComplex.self, capacity: half) {
-                                        vDSP_ztoc(&sz, 1, $0, 2, vDSP_Length(half))
-                                    }
-                                    var invScale = 1.0 / Float(4 * fftN)
-                                    vDSP_vsmul(corr, 1, &invScale, corr, 1, vDSP_Length(maxLag))
-                                }
-                            }
-                        }
+            func forward(_ padded: [Float], into spectrum: inout DSPSplitComplex) {
+                padded.withUnsafeBufferPointer { buffer in
+                    buffer.baseAddress!.withMemoryRebound(to: DSPComplex.self, capacity: half) {
+                        vDSP_ctoz($0, 2, &spectrum, 1, vDSP_Length(half))
                     }
                 }
+                vDSP_fft_zrip(yinFFTSetup, &spectrum, 1, yinLog2n, FFTDirection(FFT_FORWARD))
+            }
+            forward(yinPadX, into: &x)
+            forward(yinPadX0, into: &y)
+            // zrip packs DC and Nyquist into the two halves of bin zero.
+            let dc = x.realp[0] * y.realp[0]
+            let nyquist = x.imagp[0] * y.imagp[0]
+            vDSP_zvcmul(&y, 1, &x, 1, &product, 1, vDSP_Length(half))
+            product.realp[0] = dc
+            product.imagp[0] = nyquist
+            vDSP_fft_zrip(yinFFTSetup, &product, 1, yinLog2n, FFTDirection(FFT_INVERSE))
+            yinCorr.withUnsafeMutableBufferPointer { buffer in
+                let corr = buffer.baseAddress!
+                corr.withMemoryRebound(to: DSPComplex.self, capacity: half) {
+                    vDSP_ztoc(&product, 1, $0, 2, vDSP_Length(half))
+                }
+                var invScale = 1.0 / Float(4 * fftN)
+                vDSP_vsmul(corr, 1, &invScale, corr, 1, vDSP_Length(maxLag))
             }
         }
 
