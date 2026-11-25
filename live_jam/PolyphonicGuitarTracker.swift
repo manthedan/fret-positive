@@ -30,7 +30,6 @@ struct GuitarVisualEvent {
 final class PolyphonicGuitarTracker {
     static let minMidi = 40  // E2 (82.41 Hz)
     static let maxMidi = 84  // C6 (1046.5 Hz)
-    static let numPitches = maxMidi - minMidi + 1
 
     let sampleRate: Double
     let hopSize: Int         // 256 @ 48kHz (5.33 ms!)
@@ -50,7 +49,7 @@ final class PolyphonicGuitarTracker {
     private var accumFill = 0
 
     // 62 Hz 2nd-order Butterworth HPF (preserves low E2=82.4Hz while removing sub-60Hz rumble)
-    private let hpfB0: Float, hpfB1: Float, hpfB2: Float, hpfA1: Float, hpfA2: Float
+    private let hpfB0: Float, hpfB1: Float, hpfA1: Float, hpfA2: Float
     private var hpfZ1: Float = 0.0, hpfZ2: Float = 0.0
 
     // Short-window SuperFlux onset FFT (1024 @ 48kHz)
@@ -197,12 +196,9 @@ final class PolyphonicGuitarTracker {
         let a0 = 1.0 + alpha
         self.hpfB0 = Float(((1.0 + cosW) / 2.0) / a0)
         self.hpfB1 = Float((-(1.0 + cosW)) / a0)
-        self.hpfB2 = Float(((1.0 + cosW) / 2.0) / a0)
         self.hpfA1 = Float((-2.0 * cosW) / a0)
         self.hpfA2 = Float((1.0 - alpha) / a0)
 
-        self.onsetHann = [Float](repeating: 0, count: self.onsetWin)
-        vDSP_hann_window(&onsetHann, vDSP_Length(self.onsetWin), Int32(vDSP_HANN_DENORM))
         self.onsetWinBuf = [Float](repeating: 0, count: self.onsetWin)
         self.onsetReal = [Float](repeating: 0, count: self.onsetHalfN)
         self.onsetImag = [Float](repeating: 0, count: self.onsetHalfN)
@@ -223,6 +219,7 @@ final class PolyphonicGuitarTracker {
             vDSP_hann_window(&w, vDSP_Length(n), Int32(vDSP_HANN_DENORM))
             return w
         }
+        onsetHann = makeHann(onsetWin)
         self.idHann1024 = makeHann(1024 * scale)
         self.idHann2048 = makeHann(2048 * scale)
         self.idHann3072 = makeHann(3072 * scale)
@@ -283,7 +280,7 @@ final class PolyphonicGuitarTracker {
                     let x = src[k]
                     let y = hpfB0 * x + z1
                     z1 = hpfB1 * x - hpfA1 * y + z2
-                    z2 = hpfB2 * x - hpfA2 * y
+                    z2 = hpfB0 * x - hpfA2 * y
                     dst[k] = y
                 }
                 hpfZ1 = z1

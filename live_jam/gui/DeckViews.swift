@@ -438,16 +438,16 @@ struct CuePadRow: View {
         let t = vm.theme
         HStack(spacing: 8) {
             CuePad(title: "Nod", detail: "Ask the band to answer you", confirm: "Nod sent — listen for the answer", symbol: "hand.wave.fill", keycap: "space",
-                   theme: t, pulse: vm.cuePulse[.nod] ?? 0, action: vm.cueNodAnswer)
+                   theme: t, pulse: vm.cuePulse[.nod] ?? 0, action: { vm.sendCue(.nod) })
             // Breakdown and Shared Ending latch: while the band is in that mode the pad stays lit.
             CuePad(title: "Breakdown", detail: "Drop to a hush next bar", confirm: "Breakdown cued", symbol: "arrow.down.to.line", keycap: "B",
                    theme: t, pulse: vm.cuePulse[.breakdown] ?? 0,
-                   latchedDetail: vm.bandMode == "BREAKDOWN" ? "On — the band is hushed" : nil, action: vm.cueBreakdown)
+                   latchedDetail: vm.bandMode == "BREAKDOWN" ? "On — the band is hushed" : nil, action: { vm.sendCue(.breakdown) })
             CuePad(title: "Shared Ending", detail: "Land the last chord together", confirm: "Ending cued — land it", symbol: "flag.checkered", keycap: "E",
                    theme: t, pulse: vm.cuePulse[.ending] ?? 0,
-                   latchedDetail: vm.bandMode == "ENDING" ? "On — landing the last chord" : nil, action: vm.cueSharedEnding)
+                   latchedDetail: vm.bandMode == "ENDING" ? "On — landing the last chord" : nil, action: { vm.sendCue(.ending) })
             CuePad(title: "Reset Riff", detail: "Forget the riff I taught you", confirm: "Riff memory cleared", symbol: "arrow.counterclockwise", keycap: "R",
-                   theme: t, pulse: vm.cuePulse[.reset] ?? 0, action: vm.cueResetRiff)
+                   theme: t, pulse: vm.cuePulse[.reset] ?? 0, action: { vm.sendCue(.reset) })
         }
         .frame(height: DeckMetrics.rowHeight)
     }

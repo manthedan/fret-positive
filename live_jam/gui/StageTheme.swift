@@ -1,16 +1,5 @@
 import SwiftUI
 
-// MARK: - Venue Themes
-//
-// Every backing style is a room with its own light: a warm concert hall, an electric funk studio,
-// a smoky blues lounge, a midnight neo-soul session. One theme value drives the backdrop lighting,
-// the single primary accent, the five player tints and the hero chord typography.
-//
-// Token rules (v2.0):
-//   • one clear primary accent per venue; `accent2` is a close harmonic sibling, never a competing hue
-//   • surfaces are dark neutrals with a `white 0.10` hairline and a 12 pt corner radius
-//   • text sits on three ink levels that all clear WCAG AA (4.5:1) on those surfaces
-
 /// A plain sRGB triple, so venue colours can be mixed (player tints, note ribbons) without AppKit.
 struct RGB: Equatable {
     let r: Double

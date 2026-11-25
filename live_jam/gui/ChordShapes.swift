@@ -13,40 +13,24 @@ struct ChordParts: Equatable {
 
     init(_ label: String) {
         let trimmed = label.trimmingCharacters(in: .whitespacesAndNewlines)
-        var main = trimmed
-        var bassRaw = ""
-        if let slash = trimmed.lastIndex(of: "/") {
-            let after = String(trimmed[trimmed.index(after: slash)...])
-            if let c = after.first, "ABCDEFGabcdefg".contains(c) {
-                main = String(trimmed[..<slash])
-                bassRaw = after
-            }
-        }
-        var chars = Array(main)
-        var r = ""
-        var acc = ""
-        if let first = chars.first {
-            r = String(first).uppercased()
-            chars.removeFirst()
-            if let second = chars.first, second == "#" || second == "♯" {
-                acc = "♯"; chars.removeFirst()
-            } else if let second = chars.first, second == "b" || second == "♭" {
-                acc = "♭"; chars.removeFirst()
-            }
-        }
-        root = r
-        accidental = acc
-        suffix = ChordParts.prettySuffix(String(chars))
-        bass = ChordParts.prettyNote(bassRaw)
+        let (main, slashBass) = ChordSymbol.splitSlashBass(trimmed)
+        let note = Self.prettyNote(main)
+        root = main.first.map { String($0).uppercased() } ?? ""
+        accidental = String(note.dropFirst(root.count))
+        suffix = Self.prettySuffix(String(main.dropFirst(1 + accidental.count)))
+        bass = slashBass.map(Self.prettyNote) ?? ""
     }
 
     static func prettyNote(_ s: String) -> String {
-        guard let first = s.first else { return "" }
-        var out = String(first).uppercased()
-        let rest = s.dropFirst()
-        if rest.hasPrefix("#") || rest.hasPrefix("♯") { out += "♯" }
-        else if rest.hasPrefix("b") || rest.hasPrefix("♭") { out += "♭" }
-        return out
+        guard let first = s.first else {
+            return ""
+        }
+        let root = String(first).uppercased()
+        switch s.dropFirst().first {
+        case "#", "♯": return root + "♯"
+        case "b", "♭": return root + "♭"
+        default: return root
+        }
     }
 
     static func prettySuffix(_ s: String) -> String {
@@ -165,14 +149,10 @@ enum GuitarShapes {
         var out: [String: [Int]] = [:]
         for (name, grip) in openBook {
             guard let sym = ChordSymbol.parse(name) else { continue }
-            out[key(sym)] = parseGrip(grip)
+            out[key(sym)] = grip.map { $0.wholeNumberValue ?? -1 }
         }
         return out
     }()
-
-    private static func parseGrip(_ s: String) -> [Int] {
-        s.map { ch in ch == "x" ? -1 : (Int(String(ch)) ?? -1) }
-    }
 
     static func kind(for sym: ChordSymbol) -> Kind {
         let hasNine = sym.spellsNaturalNinth

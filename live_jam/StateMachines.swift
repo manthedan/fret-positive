@@ -151,19 +151,6 @@ struct SessionLifecycleFSM {
 
     var isCalibratingNoise: Bool { state == .calibratingNoise }
     var isCalibratingTaps: Bool { state == .calibratingTaps }
-    var isRecordingAllowed: Bool {
-        switch state {
-        case .jamming, .ending: return true
-        default: return false
-        }
-    }
-    var isAnalysisAllowed: Bool { isRecordingAllowed }
-    var isMidiDispatchAllowed: Bool {
-        switch state {
-        case .calibratingCountIn, .calibratingTaps, .countingIn, .jamming, .ending: return true
-        default: return false
-        }
-    }
     var jamStartHostSec: Double? {
         switch state {
         case .jamming(let s), .ending(let s, _): return s
@@ -347,14 +334,6 @@ enum BarSchedulePhase: Equatable {
 
 // MARK: - FSM 5: MIDI Voice Lifecycle Ledger
 
-enum MidiNoteLifecycle: Equatable {
-    case scheduled
-    case sounding(noteId: UInt64)
-    case released
-    case canceled
-    case droppedLate
-}
-
 struct MidiVoiceStats: Codable {
     var scheduledCount: Int = 0
     var soundedCount: Int = 0
@@ -390,11 +369,6 @@ struct MidiVoiceLedger {
         active[track]?.removeValue(forKey: pitch)
         stats.releasedCount += 1
         return true
-    }
-
-    /// Pitches currently sounding on `track` (read-only: ownership is unchanged).
-    func activePitches(forTrack track: String) -> [UInt8] {
-        active[track].map { Array($0.keys) } ?? []
     }
 
     mutating func drainAllActive(forTrack track: String? = nil) -> [(track: String, pitch: UInt8)] {

@@ -104,7 +104,6 @@ final class StudioDrumRack {
     /// Where the previous quantum ended on the host clock: a quantum that arrives without a usable timestamp
     /// continues from here instead of losing the clock. Nil until the first timestamped quantum.
     private var clockContinuationHostSec: Double?
-    private var renderVolume: Float = StudioDrumRack.defaultVolume
     private var mixedVolume: Float = StudioDrumRack.defaultVolume // volume the previous quantum ended on
 
     // Producers serialize only with other producers. A slot is immutable from publication until
@@ -131,7 +130,7 @@ final class StudioDrumRack {
         set { sharedVolume.store(newValue.bitPattern, ordering: .relaxed) }
     }
 
-    private(set) var isLoaded = false
+    var isLoaded: Bool { pcm != nil }
 
     init(sampleRate: Double = 48000.0) {
         self.sampleRate = sampleRate
@@ -192,23 +191,20 @@ final class StudioDrumRack {
     /// Display name of the kit `loadBuiltInAcousticKit()` installs.
     static let builtInAcousticKitName = "Built-in Acoustic"
 
-    /// Installs the built-in acoustic kit: every one-shot is synthesised in memory (see `BuiltInAcousticKit`
-    /// below), so it needs no sample files at all. It is original work under this project's MIT licence, which
-    /// makes it the kit every redistributable build plays. Like `loadKit`, it is a one-shot call made BEFORE the
-    /// rack renders: the one-shots land in the same contiguous `pcm` / `samples` / `noteSamples` blocks, so the
-    /// render path is the same code, reading the same kind of memory, whichever kit is loaded.
+    /// Both kits install into the same immutable PCM bank before rendering starts.
     func loadBuiltInAcousticKit() -> Bool {
         guard !isLoaded else { return false }
         var loaded = [[LoadedWav]](repeating: [], count: 128)
-        for (note, shots) in BuiltInAcousticKit.oneShots(sampleRate: sampleRate) { loaded[Int(note)] = shots }
+        for (note, shots) in BuiltInAcousticKit.oneShots(sampleRate: sampleRate) {
+            loaded[Int(note)] = shots
+        }
         return install(loaded, kitName: Self.builtInAcousticKitName)
     }
 
     /// Validates the 11 required articulations, then packs every one-shot into the rack's sample bank.
     /// The rack is untouched unless the whole kit is accepted.
     private func install(_ loaded: [[LoadedWav]], kitName: String) -> Bool {
-        guard !isLoaded, loaded.count == 128 else { return false }
-        // Validate EVERY required articulation exists so no drum piece ever falls silent!
+        assert(!isLoaded && loaded.count == 128)
         for req in StudioDrumRack.requiredNotes {
             guard !loaded[Int(req)].isEmpty else { return false }
         }
@@ -237,7 +233,6 @@ final class StudioDrumRack {
         }
         pcm = block
         samples = table
-        isLoaded = true
         loadedKitName = kitName
         return true
     }
@@ -296,7 +291,7 @@ final class StudioDrumRack {
     /// therefore outlives every render call, and its sample block is released wherever the node is torn down —
     /// never by a render call dropping the last reference on the audio thread.
     func makeSourceNode(format: AVAudioFormat) -> AVAudioSourceNode {
-        LJDrumSource(format, self, Unmanaged.passUnretained(self).toOpaque())
+        LJDrumSource(format, self)
     }
 
     fileprivate func renderCallback(_ timestamp: UnsafePointer<AudioTimeStamp>, _ frameCount: UInt32,
@@ -338,7 +333,7 @@ final class StudioDrumRack {
         let end = head.load(ordering: .acquiring)
         let reset = resetThrough.load(ordering: .acquiring)
         let cancel = cancelThrough.load(ordering: .acquiring)
-        renderVolume = volume
+        let targetVolume = volume
         let pending = pendingScheduled
         if reset == read && lastAppliedReset < reset { releaseVoices(); pendingCount = 0; lastAppliedReset = reset }
         if cancel == read { pendingCount = 0 }
@@ -417,7 +412,7 @@ final class StudioDrumRack {
         guard let pcm = pcm, let samples = samples else { return }
         // The master volume scales every voice while mixing, so a fader move reaches ringing cymbals too. A change
         // is ramped across this quantum; at a steady volume the product below is exactly the old baked-in gain.
-        let volFrom = mixedVolume, volTo = renderVolume
+        let volFrom = mixedVolume, volTo = targetVolume
         mixedVolume = volTo
         let volStep = (volTo - volFrom) / Float(max(1, frames))
         for vIdx in 0..<renderVoiceCount {

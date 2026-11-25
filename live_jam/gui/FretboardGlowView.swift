@@ -489,8 +489,6 @@ struct FretboardGeometry {
         return centre + (CGFloat(p.string) - 2.5) * gap
     }
 
-    /// X where the sounding length of a string starts (the fret wire it is pressed against, or the nut).
-    func soundingStartX(_ p: FretPosition) -> CGFloat { fretX(p.fret) }
 }
 
 // MARK: - Palette
@@ -578,8 +576,8 @@ private struct SplitMix64 {
 fileprivate struct GemLabelCache {
     private struct Entry {
         let text: GraphicsContext.ResolvedText
-        let width: CGFloat, height: CGFloat, baseline: CGFloat
-        func sameBox(as other: Entry) -> Bool { width == other.width && height == other.height && baseline == other.baseline }
+        let size: CGSize
+        let baseline: CGFloat
     }
 
     private var table: [Int: Entry] = [:]
@@ -616,7 +614,7 @@ fileprivate struct GemLabelCache {
         let text = ctx.resolve(Self.text(pitchClass, size: CGFloat(step) / Self.stepsPerPoint))
         let room = CGSize(width: 4096, height: 4096)
         let box = text.measure(in: room)
-        let made = Entry(text: text, width: box.width, height: box.height, baseline: text.firstBaseline(in: room))
+        let made = Entry(text: text, size: box, baseline: text.firstBaseline(in: room))
         table[key] = made
         return made
     }
@@ -634,7 +632,7 @@ fileprivate struct GemLabelCache {
         var lo = Int(exact) / Self.coarse * Self.coarse
         var width = Self.coarse
         var below = entry(pc, lo, in: ctx), above = entry(pc, lo + width, in: ctx)
-        while !below.sameBox(as: above) {
+        while below.size != above.size || below.baseline != above.baseline {
             guard width > 1 else {
                 // Within 1/8192 pt of a rounding step: let SwiftUI lay this one out.
                 ctx.draw(Self.text(pc, size: size), at: point, anchor: .center)
@@ -642,7 +640,12 @@ fileprivate struct GemLabelCache {
             }
             width /= 2
             let middle = entry(pc, lo + width, in: ctx)
-            if exact >= CGFloat(lo + width) { lo += width; below = middle } else { above = middle }
+            if exact >= CGFloat(lo + width) {
+                lo += width
+                below = middle
+            } else {
+                above = middle
+            }
         }
         let k = exact / CGFloat(lo)
         let base = ctx.transform
@@ -650,7 +653,7 @@ fileprivate struct GemLabelCache {
         ctx.scaleBy(x: k, y: k)
         // The box SwiftUI would centre on `point` is below's box (unscaled); the glyphs sit at its leading
         // edge, `baseline` under its top.
-        ctx.draw(below.text, at: CGPoint(x: -below.width / (2 * k), y: (below.baseline - below.height / 2) / k - below.baseline),
+        ctx.draw(below.text, at: CGPoint(x: -below.size.width / (2 * k), y: (below.baseline - below.size.height / 2) / k - below.baseline),
                  anchor: .topLeading)
         ctx.transform = base
     }
@@ -1640,7 +1643,7 @@ struct FretboardScene {
 
     /// Peak transverse amplitude in points for this frame.
     private func amplitude(_ sv: StringVoice) -> CGFloat {
-        let x0 = geo.soundingStartX(sv.pos)
+        let x0 = geo.fretX(sv.pos.fret)
         let full = geo.saddleX - geo.nutX
         let lenFactor = max(0.50, min(1.0, sqrt(Double((geo.saddleX - x0) / full))))
         let tau = FretboardPalette.sustainTau[sv.pos.string]
@@ -1682,7 +1685,7 @@ struct FretboardScene {
             let sv = cache.stringVoices[s]
             let amp: CGFloat = sv.map { amplitude($0) } ?? 0
             let vibrating = amp > 0.25 * u
-            let x0: CGFloat = sv.map { geo.soundingStartX($0.pos) } ?? geo.nutX
+            let x0: CGFloat = sv.map { geo.fretX($0.pos.fret) } ?? geo.nutX
 
             // Headstock stub fading out to the left.
             ctx.stroke(paints.stubs[s], with: .linearGradient(
