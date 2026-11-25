@@ -4,8 +4,6 @@ import Darwin
 import os
 import Synchronization
 
-// MARK: - CLI Argument Parsing
-
 struct CLIOptions {
     var style: JamStyle = .funk
     var bpm = 115.0
@@ -21,7 +19,6 @@ struct CLIOptions {
     var selfTest = false
 }
 
-/// A malformed command line must never fall through into live microphone mode: say what is wrong and exit non-zero.
 func usageError(_ message: String) -> Never {
     fputs("Error: \(message)\nRun 'live_jam --help' to see every option.\n", stderr)
     exit(64) // EX_USAGE
@@ -32,7 +29,6 @@ func parseCLI(_ args: [String] = Array(CommandLine.arguments.dropFirst())) -> CL
     var requestedBPM: Double?
     var requestedKey: String?
     var i = 0
-    /// The value that must follow the flag at `args[i]`.
     func value() -> String {
         let flag = args[i]
         guard i + 1 < args.count, !args[i + 1].hasPrefix("--") else { usageError("\(flag) needs a value.") }
@@ -119,8 +115,6 @@ func parseCLI(_ args: [String] = Array(CommandLine.arguments.dropFirst())) -> CL
     return opts
 }
 
-// MARK: - Safe Terminal State Manager
-
 final class TerminalGuard {
     private var origTermios = termios()
     private var origFlags: Int32 = 0
@@ -149,8 +143,8 @@ final class TerminalGuard {
     }
 }
 
-/// Keyboard mutations run entirely on the session queue. Cancellation and the queue barrier
-/// finish before the caller restores blocking terminal I/O or inspects the debrief.
+/// Keyboard mutations run on the session queue. Cancellation and the queue barrier finish before the caller
+/// restores blocking terminal I/O.
 final class SessionInputSource {
     private let source: DispatchSourceRead
     private let queue: DispatchQueue
@@ -175,8 +169,6 @@ final class SessionInputSource {
         queue.sync {}
     }
 }
-
-// MARK: - Post-Jam Pocket & Phrasing Debrief
 
 func printDebrief(ear: LiveMusicalEar, brain: LiveBandBrain, midiStats: MidiVoiceStats?, sessionTransitions: [StateTransitionRecord], sessionDir: URL?, recording: RecordingResult? = nil) {
     print("\n\n=== Post-Jam Pocket & Phrasing Debrief ===")
@@ -213,7 +205,6 @@ func printDebrief(ear: LiveMusicalEar, brain: LiveBandBrain, midiStats: MidiVoic
             let style: String
             let latencyOffsetMs: Double
             let midiStats: MidiVoiceStats?
-            /// Present only when `mic_dry.wav` is missing audio (capture overrun / disk backlog).
             let audioDropout: AudioDropoutInfo?
             let transitions: [StateTransitionRecord]
             let decisions: [BandDecision]
@@ -235,12 +226,10 @@ func printDebrief(ear: LiveMusicalEar, brain: LiveBandBrain, midiStats: MidiVoic
         )
         let enc = JSONEncoder()
         enc.outputFormatting = [.prettyPrinted]
-        // Only claim "Saved" once the bytes are really on disk.
         do {
             try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
             try enc.encode(dump).write(to: dir.appendingPathComponent("session_events.json"), options: .atomic)
             if let recording, recording.savedAudio {
-                // A take with a hole in it is kept, and says so: never an unqualified "Saved session".
                 print("\(recording.savedStatus("Saved session")): \(dir.path)")
                 if let dropout = recording.dropoutInfo {
                     fputs(String(format: "Warning: %.1f ms of microphone audio was lost in %d gap%@ (see audioDropout in session_events.json).\n",
@@ -254,8 +243,6 @@ func printDebrief(ear: LiveMusicalEar, brain: LiveBandBrain, midiStats: MidiVoic
         }
     }
 }
-
-// MARK: - Standalone On-Device Local Audio Chord Detector
 
 func runDetectChords(wavPath: String, opts: CLIOptions) throws {
     let url = URL(fileURLWithPath: wavPath)
@@ -273,11 +260,6 @@ func runDetectChords(wavPath: String, opts: CLIOptions) throws {
     print("  Jam live now:   ./live_jam/live_jam --style \(opts.style.rawValue) --bpm \(Int(opts.bpm)) --chords \"\(chart.summaryString)\"")
 }
 
-// MARK: - Offline Replay Verification Mode (Exact Live Lookahead Parity + Clean EOF!)
-
-/// Everything that can be known about a `--render-mix` destination BEFORE the replay runs: the input exists,
-/// the output is not the input (or a hard link to it), and the output can actually be written — so a typo in
-/// the path fails in a millisecond instead of after minutes of analysis and rendering.
 func validateMixDestination(input: URL, output: URL) throws {
     func fail(_ code: Int, _ message: String) -> NSError {
         NSError(domain: "StudioMix", code: code, userInfo: [NSLocalizedDescriptionKey: message])
@@ -311,8 +293,6 @@ func validateMixDestination(input: URL, output: URL) throws {
     }
 }
 
-/// `s` padded with spaces to at least `width` characters (never truncated). `String(format: "%-11s", ...)`
-/// needs a C string, which meant force-unwrapping `NSString.utf8String`, and pads by bytes, not characters.
 func padRight(_ s: String, _ width: Int) -> String {
     s.count >= width ? s : s + String(repeating: " ", count: width - s.count)
 }
@@ -351,7 +331,6 @@ func runOfflineReplay(wavPath: String, opts: CLIOptions) throws {
 
     let barSec = (60.0 / opts.bpm) * 4.0
     let totalDurSec = Double(n) / sr
-    // Preserve partial final bars without creating a phantom extra bar on exact bar boundaries!
     let totalBars = max(1, Int(ceil(totalDurSec / barSec - 1e-4)))
 
     let t0 = ProcessInfo.processInfo.systemUptime
@@ -371,7 +350,6 @@ func runOfflineReplay(wavPath: String, opts: CLIOptions) throws {
         chunk.withUnsafeBufferPointer { ptr in
             let (ef, completedBars) = ear.processHop(ptr, rawTimeSec: endSec)
             for bar in completedBars { brain.onBarComplete(bar) }
-            // Drive with the EXACT same lookahead scheduler as live (capped at totalBars)!
             brain.ensureBarScheduledAhead(forNowJamSec: endSec, lookaheadSec: 0.16, maxBars: totalBars)
             brain.onFrame(ef, nowJamSec: endSec, isFinalBarHint: ef.barIdx == totalBars - 1)
         }
@@ -409,8 +387,6 @@ func runOfflineReplay(wavPath: String, opts: CLIOptions) throws {
         )
     }
 }
-
-// MARK: - Main Entry Point
 
 let opts = parseCLI()
 if opts.selfTest {
@@ -501,12 +477,10 @@ func shutdownRequested() -> Bool {
 }
 
 let liveEngine = LiveJamEngine(selectedChannel: opts.selectedChannel)
-// Ctrl-C / SIGTERM must end the first-launch microphone prompt too, not only a running jam.
 liveEngine.setupCancelCheck = shutdownRequested
 let sr: Double
 do {
-    // Every callback the engine can fire is in place BEFORE the microphone starts: a route change or a
-    // recording problem during setup / calibration is reported instead of racing an assignment.
+    // Every engine callback is in place before the microphone starts, so setup-time route changes are reported, not raced.
     sr = try liveEngine.setupAudio(recordDir: sessionDir, style: opts.style, attachMicTap: true, configureBeforeStart: { _ in
         liveEngine.onRouteChanged = {
             requestShutdown("route_changed", message: "Audio route changed -> stopping session cleanly so you can restart on the new device.")
@@ -516,7 +490,6 @@ do {
         }
     })
 } catch {
-    // Nothing was recorded: do not leave an empty take folder behind.
     if let dir = sessionDir { discardEmptyTakeDirectory(dir) }
     if (error as NSError).code == LiveJamEngine.setupCancelledErrorCode {
         fputs("\nCancelled before the microphone was available.\n", stderr)
@@ -638,7 +611,6 @@ sigTermSrc.cancel()
 termGuard.restore()
 let finalReason = shutdown.withLock { $0 ?? "user_quit" }
 
-// Everything the take leaves behind besides the WAV: the debrief and `session_events.json`.
 var takePersisted = false
 var stoppedBeforeBarOne = false
 let persistTake: (RecordingResult) -> Void = { recording in
@@ -647,7 +619,6 @@ let persistTake: (RecordingResult) -> Void = { recording in
     hudQueue.sync {}
     _ = ear.finalizeRemaining()
     let sessionTransitions = liveEngine.sessionQueue.sync { liveEngine.sessionFSM.transitions }
-    // Quit during calibration or the count-in: there is no take. Nothing is written and the folder is removed.
     if sessionEndedBeforeBarOne(framesWritten: recording.framesWritten, barsCompleted: ear.barSummaries.count,
                                 eventsLogged: brain.allScheduledEvents.count) {
         if let dir = sessionDir { discardEmptyTakeDirectory(dir) }
@@ -659,14 +630,10 @@ let persistTake: (RecordingResult) -> Void = { recording in
     fflush(stdout)
 }
 
-/// CoreAudio teardown is synchronous and can hang on a device that is going away. By the time it starts the
-/// take is already on disk, so it is never allowed to hold the terminal hostage.
 var teardownWatchdog: DeadlineOneShot?
 let recording = liveEngine.stop(reason: finalReason) { recording in
     // Still deaf to Ctrl-C here: a second one must not cut the session log off mid-write.
     persistTake(recording)
-    // Only the audio teardown is left. Ctrl-C / SIGTERM end the process the default way again, and a
-    // teardown that never returns is abandoned after a few seconds.
     signal(SIGINT, SIG_DFL)
     signal(SIGTERM, SIG_DFL)
     teardownWatchdog = DeadlineOneShot(timeoutSec: 8, queue: .global(qos: .userInitiated), onTimeout: {
@@ -675,6 +642,5 @@ let recording = liveEngine.stop(reason: finalReason) { recording in
     }, action: {})
 }
 teardownWatchdog?.cancel()
-// A stop that something else already performed ran no hook.
 if !takePersisted { persistTake(recording) }
 if stoppedBeforeBarOne { exit(0) }

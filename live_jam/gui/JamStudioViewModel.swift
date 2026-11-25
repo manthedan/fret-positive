@@ -6,8 +6,6 @@ import AppKit
 import os
 import Synchronization
 
-// MARK: - Studio Presets & Debrief Model
-
 struct JamPreset: Identifiable, Hashable {
     let id = UUID()
     let name: String
@@ -40,7 +38,6 @@ struct JamDebrief: Identifiable {
     let iqrLowMs: Double?
     let iqrHighMs: Double?
     let pocketFeel: String
-    /// Histogram of pick timing vs. the grid: 24 bins of 5 ms spanning -60 ms (ahead) ... +60 ms (behind).
     let offsetHistogram: [Int]
     let compingBars: Int
     let leadBars: Int
@@ -61,12 +58,9 @@ enum StudioPhase: Equatable {
     case calibrating(step: CalibrationStep, beat: Int, total: Int)
     case countingIn(beat: Int, total: Int)
     case jamming
-    /// Solo Glow: mic only, zero backing band — the guitar lights up the piano or the fretboard.
     case soloMonitor
 }
 
-/// The stage lens: one stage frame, three ways to look at the jam — the soundhole teleprompter, the
-/// Rousseau piano, or the vibrating six-string fretboard.
 enum StageDisplayMode: String, CaseIterable {
     case teleprompter = "Stage"
     case rousseau = "Piano"
@@ -90,14 +84,12 @@ enum StageDisplayMode: String, CaseIterable {
         }
     }
 
-    /// Reads a saved lens, including the name the piano lens was stored under before there were three.
     init?(stored: String) {
         if stored == "Piano Glow" { self = .rousseau; return }
         self.init(rawValue: stored)
     }
 }
 
-/// What the guitar lights up in Solo Glow — and the two note visualizers behind the Piano / Fretboard lenses.
 enum SoloVisualizerMode: String, CaseIterable {
     case piano = "Piano"
     case fretboard = "Fretboard"
@@ -112,7 +104,6 @@ enum SoloVisualizerMode: String, CaseIterable {
     }
 }
 
-/// One bar of the chart as the stage shows it (split bars carry two chords).
 struct ChartBar: Identifiable, Equatable {
     let id: Int
     let first: String
@@ -121,7 +112,6 @@ struct ChartBar: Identifiable, Equatable {
     var label: String { second.map { "\(first) \($0)" } ?? first }
 }
 
-/// The single line of narration under the stage: band reasoning, cue confirmations, band moments.
 struct StageCaption: Equatable, Identifiable {
     enum Tone: Equatable {
         case info, cue, moment, success
@@ -148,8 +138,7 @@ private final class AtomicCancelFlag: Sendable {
     }
 }
 
-/// HAL can already have queued a call when removal completes: the proc looks its never-reused cookie up in
-/// the registry (which holds the closure for the duration of that call), so a late call finds nothing.
+/// A HAL call can already be queued when removal completes: its never-reused cookie then resolves to nothing.
 private let hardwareListeners = ListenerCookieRegistry<AudioObjectPropertySelector>()
 
 private let hardwareChangeProc: AudioObjectPropertyListenerProc = { _, _, _, context in
@@ -175,7 +164,6 @@ private final class LifetimeBox: @unchecked Sendable {
 
     func addHardwareListeners(for selectors: [AudioObjectPropertySelector], onChange: @escaping @Sendable () -> Void) {
         guard hardwareCookie == nil else { return }
-        // A removal the HAL refused earlier gets another chance before anything new is registered.
         hardwareListeners.sweepOrphans(removeListener: removeHardwareListener)
         let cookie = hardwareListeners.register(onChange)
         hardwareCookie = cookie
@@ -186,9 +174,6 @@ private final class LifetimeBox: @unchecked Sendable {
         }
     }
 
-    /// The callback is retired whether or not the HAL lets every listener go. A listener it would not remove
-    /// keeps a cookie that resolves to nothing and is retried (a bounded number of times) by later sweeps —
-    /// it no longer pins the closure, the cookie and this box's bookkeeping for the life of the process.
     func removeHardwareListeners() {
         guard let cookie = hardwareCookie else { return }
         hardwareListeners.retire(cookie: cookie, keys: registeredSelectors, removeListener: removeHardwareListener)
@@ -197,7 +182,6 @@ private final class LifetimeBox: @unchecked Sendable {
     }
 }
 
-/// The serial queue owns the hardware lease even before the main actor publishes an engine.
 private final class EngineWork: @unchecked Sendable {
     let queue = DispatchQueue(label: "livejam.gui.work", qos: .userInitiated)
     private var workEngine: LiveJamEngine?
@@ -223,7 +207,6 @@ private struct RouteCalibration {
     let offset: Double
     let hits: Int
 
-    /// The measured noise gate applies only to the microphone path — device AND channel — it was measured on.
     func monitorGate(for engine: LiveJamEngine) -> Double {
         route.isInput(uid: engine.boundInputUID, channel: engine.micRing.selectedChannel) ? min(gate, 0.004) : 0.004
     }
@@ -252,9 +235,7 @@ private struct SoloLoggedEvent: Codable {
     let confidence: Double?
     let chord: String?
 
-    /// `timeline` moves the tracker's times onto the take's timeline — the one `mic_dry.wav` is written on —
-    /// so a logged note lines up with the audio. Each time is mapped on its own: a note confirmed just after
-    /// a capture gap but struck just before it keeps its onset in front of the silence.
+    /// Each time is mapped onto the take timeline on its own: a note struck just before a capture gap stays in front of it.
     init(_ event: GuitarVisualEvent, timeline: TakeTimelineMap) {
         commitTimeSec = timeline.takeSeconds(event.commitTimeSec)
         var onset: Double? = nil, note: Int? = nil, level: Double? = nil, conf: Double? = nil, label: String? = nil
@@ -281,11 +262,8 @@ private struct SoloLoggedEvent: Codable {
     }
 }
 
-// MARK: - MainActor ViewModel Driving LiveJamEngine Directly
-
 @MainActor
 final class JamStudioViewModel: ObservableObject {
-    // Configuration
     @Published var style: JamStyle = .orchestra {
         didSet {
             // Patch subtitles ALWAYS follow the style, whichever path changed it.
@@ -309,11 +287,9 @@ final class JamStudioViewModel: ObservableObject {
         }
     }
     @Published var recordSession: Bool = true { didSet { persist() } }
-    /// Speaker-bleed guard: raises the pick gate and trims the band when the Mac's own speakers are the output.
     @Published var couchMode: Bool = false
     @Published var showDiagrams: Bool = true { didSet { persist() } }
-    /// Capo position (0 = off … 7). Purely a reading aid: the band and the chart stay in concert pitch,
-    /// only the grip diagrams move down to the shape the hand really plays behind the capo.
+    /// A reading aid only: band and chart stay in concert pitch; grip diagrams move to the shape played behind the capo.
     @Published var capoFret: Int = 0 {
         didSet {
             let clamped = min(7, max(0, capoFret))
@@ -322,47 +298,38 @@ final class JamStudioViewModel: ObservableObject {
         }
     }
     @Published var stageDisplayMode: StageDisplayMode = .teleprompter { didSet { persist() } }
-    /// Solo Glow's own lens. Switching it never touches the microphone or the take in progress.
     @Published var soloVisualizer: SoloVisualizerMode = .piano { didSet { persist() } }
     @Published var showShortcuts: Bool = false
     @Published var isEditingChartText: Bool = false
 
-    /// 120 Hz note state (ribbons, key glow, LED horizon) fed by the hybrid JIT-MPE + SuperFlux tracker.
-    /// The piano and the fretboard are two renderings of this one state.
     let rousseauVis = RousseauVisualizerState()
 
-    // Mixer State (0.0 ... 1.5 gain scale)
     @Published var drumsVolume: Double = 1.0 { didSet { activeEngine?.setBusGainScale(track: "drums", scale: Float(drumsVolume)); persist() } }
     @Published var bassVolume: Double = 1.0  { didSet { activeEngine?.setBusGainScale(track: "bass", scale: Float(bassVolume)); persist() } }
     @Published var keysVolume: Double = 1.0  { didSet { activeEngine?.setBusGainScale(track: "keys", scale: Float(keysVolume)); persist() } }
     @Published var hornsVolume: Double = 1.0 { didSet { activeEngine?.setBusGainScale(track: "horns", scale: Float(hornsVolume)); persist() } }
     @Published var windsVolume: Double = 1.0 { didSet { activeEngine?.setBusGainScale(track: "winds", scale: Float(windsVolume)); persist() } }
 
-    // Explicit mutes (the `M` buttons). What the engine hears is the *effective* mute: a strip is silent
-    // when it is muted, or when another strip is soloed and it is not.
+    // The engine hears the effective mute: muted, or left out of another strip's solo. Solo never rewrites the mutes.
     @Published var drumsMuted: Bool = false { didSet { pushEffectiveMute(0) } }
     @Published var bassMuted: Bool = false  { didSet { pushEffectiveMute(1) } }
     @Published var keysMuted: Bool = false  { didSet { pushEffectiveMute(2) } }
     @Published var hornsMuted: Bool = false { didSet { pushEffectiveMute(3) } }
     @Published var windsMuted: Bool = false { didSet { pushEffectiveMute(4) } }
-    /// Soloed strips (the `S` buttons). Solo never rewrites the mutes above, so un-soloing restores them.
     @Published private(set) var soloedPlayers: Set<Int> = []
 
-    // Live Instrument Patch Labels (always synced to `style`; refined with what the engine really loaded)
     @Published var drumSourceLabel: String = JamStudioViewModel.expectedDrumKitLabel
     @Published var bassSourceLabel: String = "Upright Jazz Bass"
     @Published var keysSourceLabel: String = "String Ensemble"
     @Published var hornsSourceLabel: String = "French Horns Legato"
     @Published var windsSourceLabel: String = "Flute Solo Legato"
 
-    // Hardware & Calibration
     @Published var outputDeviceName: String = "Default Output"
     @Published var isBluetooth: Bool = false {
         // An uncalibrated route always carries ITS OWN estimate (Bluetooth ≈ 145 ms, never the wired 15 ms).
         didSet { if oldValue != isBluetooth, !hasCalibrated { calibratedOffsetSec = routeDefaultOffsetSec } }
     }
     @Published var availableInputDevices: [AudioInputDeviceInfo] = []
-    /// `nil` = Smart Auto (automatically uses Mac Built-In Mic or USB Interface when AirPods are active!)
     @Published private(set) var selectedInputChannel: Int?
     @Published private(set) var resolvedInputChannelCount = 0
 
@@ -371,7 +338,6 @@ final class JamStudioViewModel: ObservableObject {
         let restart = isMicTesting
         if restart { stopMicTest() }
         selectedInputChannel = channel
-        // Another channel is another microphone path: a calibration measured on the old one is not shown for it.
         showCalibration(for: currentCalibrationRoute(), fallback: routeDefaultOffsetSec)
         if restart { startMicTest() }
     }
@@ -379,7 +345,6 @@ final class JamStudioViewModel: ObservableObject {
     @Published var selectedInputDeviceID: AudioDeviceID? = nil
     @Published var resolvedInputName: String = "MacBook Microphone"
     @Published var avoidedBluetoothMicName: String? = nil
-    /// Audio Route popover "Test mic": the input is open only to drive the level bar (no band, no take).
     @Published private(set) var isMicTesting: Bool = false
     private var micTestEngine: LiveJamEngine?
     @Published var calibratedNoiseThresh: Double = 0.008
@@ -387,11 +352,10 @@ final class JamStudioViewModel: ObservableObject {
     @Published var hasCalibrated: Bool = false {
         didSet { if oldValue, !hasCalibrated { calibratedOffsetSec = routeDefaultOffsetSec } }
     }
-    /// The route a calibration was measured on: a measurement never follows you to a different output or mic.
+    /// A measurement never follows you to a different output or microphone.
     private var measurement: RouteCalibration?
     @Published var calibrationSummary: String = "Not calibrated (using route default)"
 
-    // Live Stage Telemetry (discrete — only published when the value actually changes)
     @Published var phase: StudioPhase = .idle
     @Published var currentBar: Int = 1
     @Published var currentBeat: Int = 0
@@ -411,30 +375,24 @@ final class JamStudioViewModel: ObservableObject {
     @Published private(set) var chartBars: [ChartBar] = []
     @Published private(set) var isChordTextValid: Bool = true
 
-    /// Continuous realtime telemetry (mic envelope, beat clock, band note-ons) sampled by the render loop.
     let signal = StageSignal()
 
-    // Internal engine ownership
     private var activeEngine: LiveJamEngine?
     private var activeBrainForClock: LiveBandBrain?
     private var activeSessionDir: URL?
-    /// The current Solo Glow take's event log: appended on the engine's session queue, drained by `stopJam`
-    /// after the engine has stopped. Every take gets its own instance.
     private var soloEventLog = TakeEventLog<SoloLoggedEvent>()
     private nonisolated let lifetime = LifetimeBox()
     private var jamClockStartHostSec: Double = 0.0
     private var jamAudibleDelaySec: Double = 0.012
     /// One flag per start: a stop only ever cancels the session that was live when it was pressed.
     private var cancelFlag = AtomicCancelFlag()
-    /// Bumped by every start AND every stop. A completion that captured an older value belongs to a session
-    /// that is over: it may not publish an engine, stop the jam or show a debrief.
+    /// Bumped by every start and stop: a completion holding an older value may not publish an engine or show a debrief.
     private var sessionGeneration: UInt64 = 0
     private var micTestGeneration: UInt64 = 0
     private var micTestCancel = AtomicCancelFlag()
     /// Bumped on every chart edit, so a slow chord detection never overwrites what was typed meanwhile.
     private var chartRevision: UInt64 = 0
-    /// Audio is reaching `mic_dry.wav` right now: the session's recorder really has the file open. False if it
-    /// could not be created, and false from the moment a write fails mid-take — never merely "recording is armed".
+    /// The recorder really has `mic_dry.wav` open: false if it could not be created or a write failed, never merely "armed".
     @Published private(set) var isRecordingActiveToDisk: Bool = false
     private nonisolated let hudThrottle = HudThrottle()
     private var tapTimes: [Double] = []
@@ -442,7 +400,6 @@ final class JamStudioViewModel: ObservableObject {
     private let engineWork = EngineWork()
     private var pendingTeardowns = 0
     private var terminating = false
-    /// File decoding + chord detection: never in front of a session start or stop.
     private let analysisQueue = DispatchQueue(label: "livejam.gui.analysis", qos: .userInitiated)
     @Published private var permissionIntent: AtomicCancelFlag?
     private var detectionCancel: AtomicCancelFlag?
@@ -478,24 +435,15 @@ final class JamStudioViewModel: ObservableObject {
 
     var isLiveOrBusy: Bool { phase != .idle || permissionIntent != nil }
 
-    /// Audio is being written to disk right now (the only state that earns a live red dot): the take's
-    /// recorder is really open, not merely "recording was switched on".
     var isRecordingLive: Bool { isRecordingActiveToDisk && (phase == .jamming || phase == .soloMonitor) }
 
-    /// What Solo Glow's footer may honestly say about the take.
     enum SoloRecordingStatus { case off, starting, saving, stopped }
     var soloRecordingStatus: SoloRecordingStatus {
         guard recordSession else { return .off }
         if isRecordingActiveToDisk { return .saving }
-        // The engine is up and recording is armed, yet nothing is being written: the file could not be
-        // created, or a write failed mid-take.
         return activeEngine != nil ? .stopped : .starting
     }
 
-    // MARK: - Session identity (stale completions can never touch a newer session)
-
-    /// Every start gets a fresh cancel flag and generation; whatever is still running for an older session
-    /// sees both as stale.
     private func beginSession() -> (generation: UInt64, cancel: AtomicCancelFlag) {
         cancelFlag.cancel()
         let cancel = AtomicCancelFlag()
@@ -506,7 +454,6 @@ final class JamStudioViewModel: ObservableObject {
 
     private func isCurrentSession(_ generation: UInt64) -> Bool { sessionGeneration == generation }
 
-    /// Encodes and writes atomically. False — never a silent `try?` — when the file did not reach the disk.
     private nonisolated static func writeJSON<T: Encodable>(_ value: T, to url: URL) -> Bool {
         do {
             try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
@@ -519,9 +466,6 @@ final class JamStudioViewModel: ObservableObject {
         }
     }
 
-    // MARK: - Microphone permission (never parks a queue behind the system prompt)
-
-    /// The banner on screen is "microphone access is turned off" — the one error System Settings can fix.
     var errorBannerOffersMicSettings: Bool { errorBanner == micPermissionBlockedMessage(.denied) }
 
     func openMicrophoneSettings() {
@@ -529,11 +473,7 @@ final class JamStudioViewModel: ObservableObject {
         NSWorkspace.shared.open(url)
     }
 
-    /// True when the microphone may be opened right now. Otherwise explains why — denied (fixable in
-    /// Settings) and restricted (not fixable) read differently — or shows the system prompt and re-runs
-    /// `retry` once access is granted. Nothing waits: the work queue never stalls behind the prompt.
     private func micPermissionGranted(_ intent: AtomicCancelFlag, orRetry retry: @escaping @MainActor @Sendable (JamStudioViewModel) -> Void) -> Bool {
-        // Authorization can change before an earlier completion reaches the main actor.
         if let previous = permissionIntent {
             previous.cancel()
             permissionIntent = nil
@@ -563,19 +503,14 @@ final class JamStudioViewModel: ObservableObject {
         }
     }
 
-    // MARK: - Latency read-out (one number, one sentence, everywhere)
-
-    /// Round-trip estimate for the current output before any calibration.
     var routeDefaultOffsetSec: Double { isBluetooth ? 0.145 : 0.015 }
 
     var latencyMs: Int {
         Int(((hasCalibrated ? calibratedOffsetSec : routeDefaultOffsetSec) * 1000.0).rounded())
     }
 
-    /// Capsule read-out: `24 ms` once measured, `~145 ms` while it is still the route estimate.
     var latencyShortLabel: String { "\(hasCalibrated ? "" : "~")\(latencyMs) ms" }
 
-    /// Popover read-out: `Calibrated · 24 ms` or `Estimated ~145 ms (Bluetooth)`.
     var latencyLabel: String {
         if hasCalibrated { return "Calibrated · \(latencyMs) ms" }
         let route: String
@@ -591,7 +526,6 @@ final class JamStudioViewModel: ObservableObject {
 
     var theme: StageTheme { StageTheme.forStyle(style) }
 
-    /// The note visualizer filling the stage frame right now (`nil` = the soundhole).
     var stageVisualizer: SoloVisualizerMode? {
         switch phase {
         case .soloMonitor: return soloVisualizer
@@ -627,16 +561,12 @@ final class JamStudioViewModel: ObservableObject {
         }
     }
 
-    /// Elapsed jam time. Runs on the audible clock while live, and stays honest when only the bar
-    /// counter is known (design-time previews): bar 5 is never "0:00".
     func elapsedJamSeconds() -> Double {
         guard phase == .jamming else { return 0.0 }
         let f = signal.frame()
         let fromBars = (Double(max(0, currentBar - 1)) * 4.0 + Double(max(0, currentBeat))) * 60.0 / max(30.0, bpm)
         return max(f.clock == .live ? f.jamSeconds : 0.0, fromBars)
     }
-
-    // MARK: - Chart (cached; rebuilt only when style / key / text change)
 
     private func rebuildChart() {
         guard !isRestoring else { return }
@@ -650,13 +580,13 @@ final class JamStudioViewModel: ObservableObject {
             }
             isChordTextValid = true
         } else {
-            // Keep showing the last good chart while the text is mid-edit.
             isChordTextValid = false
+            // A relaunch into half-typed text has no last good chart yet: draw the built-in changes, never zero bars.
+            if chartBars.isEmpty { chartBars = builtInChartBars() }
         }
         if phase == .idle { syncIdlePreviewChords() }
     }
 
-    /// The changes the band plays when no chart is typed (one cycle, in the chosen key).
     private func builtInChartBars() -> [ChartBar] {
         let (root, resolvedKey, _) = parseKeyName(keyName)
         let oracle = LiveBandBrain(bpm: bpm, style: style, rootMidi: root, keyName: resolvedKey)
@@ -669,8 +599,6 @@ final class JamStudioViewModel: ObservableObject {
         return (0..<cycle).map { ChartBar(id: $0, first: oracle.activeChordLabel(barIdx: $0), second: nil) }
     }
 
-    /// True when the lane already shows the style's own changes — whether the text field is empty or the
-    /// same chords happen to be typed out — so "↺ Built-in" would change nothing and stays hidden.
     var chartMatchesBuiltIn: Bool {
         if usesBuiltInChanges { return true }
         guard isChordTextValid else { return false }
@@ -679,8 +607,7 @@ final class JamStudioViewModel: ObservableObject {
         return zip(builtIn, chartBars).allSatisfy { $0.first == $1.first && $1.second == nil }
     }
 
-    /// Current / next chord for a position in the chart, honouring split bars: beats 1–2 sound the first
-    /// chord (next = the second), beats 3–4 sound the second (next = the following bar).
+    /// Split bars: beats 1-2 sound the first chord (next = the second), beats 3-4 the second (next = the following bar).
     func chartChords(barIdx: Int, beat: Int) -> (current: String, next: String)? {
         guard !chartBars.isEmpty else { return nil }
         let n = chartBars.count
@@ -692,7 +619,6 @@ final class JamStudioViewModel: ObservableObject {
         return (bar.first, following)
     }
 
-    /// The chord that is about to change is flagged one beat ahead: beat 4 of a bar, or beat 2 of a split bar.
     var isAnticipatingChange: Bool {
         guard phase == .jamming, nextChord != currentChord else { return false }
         if currentBeat == 3 { return true }
@@ -700,10 +626,6 @@ final class JamStudioViewModel: ObservableObject {
         return split && currentBeat == 1
     }
 
-    // MARK: - Smart repeat lookahead (what the right flank and the glow header announce)
-
-    /// The next *different* chord and how many whole bars the current one still rings before it.
-    /// A 12-bar blues at bar 1 reads `(3, "A7")`: never "NEXT → E7" under an E7.
     private var chordLookahead: (barsHeld: Int, chord: String?) {
         let n = chartBars.count
         guard n > 0 else { return (0, nil) }
@@ -722,17 +644,11 @@ final class JamStudioViewModel: ObservableObject {
         return (n, nil)
     }
 
-    /// Whole bars after this one that still hold the current chord (0 = it changes on the very next bar).
     var barsUntilChordChange: Int { chordLookahead.barsHeld }
 
-    /// One read-out for every "what comes next" label on stage.
     struct ChordLookahead: Equatable {
-        /// `NEXT`, `NEXT · 2 BEATS` (inside a split bar), `A7 AT BAR 5` (the arrival of a held chord's
-        /// successor) or `HOLD · WHOLE LOOP`. An arrow follows whenever `chord` is set.
         let title: String
-        /// The quiet companion of an arrival cue: `HOLD · 3 BARS`.
         var detail: String? = nil
-        /// The chord (and grip) to prepare; `nil` when the loop never leaves the current chord.
         let chord: String?
         let isHold: Bool
     }
@@ -745,57 +661,37 @@ final class JamStudioViewModel: ObservableObject {
         let n = max(1, chartBars.count)
         let idx = activeBarIndexInChart
         if held <= 0 {
-            // The live clock's own next chord wins while the band plays (it knows the ending).
             let upcoming = phase == .jamming ? nextChord : chord
-            // A split bar changes chord after two beats, not at the bar line: say so.
             if phase == .jamming, chartBars.indices.contains(idx), chartBars[idx].second != nil {
                 let left = currentBeat >= 2 ? 4 - currentBeat : 2 - currentBeat
                 return ChordLookahead(title: "NEXT · \(left) \(left == 1 ? "BEAT" : "BEATS")", chord: upcoming, isHold: false)
             }
             return ChordLookahead(title: "NEXT", chord: upcoming, isHold: false)
         }
-        // A repeated chord: name the arrival ("A7 AT BAR 5") instead of leaving the player to count.
         let arrival = (idx + held + 1) % n + 1
         return ChordLookahead(title: "\(ChordParts(chord).plain) AT BAR \(arrival)",
                               detail: "HOLD · \(held) \(held == 1 ? "BAR" : "BARS")",
                               chord: chord, isHold: true)
     }
 
-    /// `BAR 1 OF 4`: where the loop is, counted inside the chart (the loop number lives in the narration strip).
     var barPositionCaption: String {
         "BAR \(activeBarIndexInChart + 1) OF \(max(1, chartBars.count))"
     }
 
-    /// 1-based pass through the chart (`Loop 2`).
     var loopNumber: Int { (max(1, currentBar) - 1) / max(1, chartBars.count) + 1 }
 
-    // MARK: - Capo (grips only — the band never transposes)
-
-    /// The shape the hand plays behind the capo for a concert-pitch chord: `D` with a capo on 2 → `C`.
     func displayChordForGrip(_ label: String) -> String {
-        guard capoFret > 0, ChordSymbol.parse(label) != nil else { return label }
-        func moved(_ note: Substring) -> String? {
-            guard let (pc, used) = ChordSymbol.parseNotePC(String(note)) else { return nil }
-            return ChordSymbol.noteNames[((pc - capoFret) % 12 + 12) % 12] + note.dropFirst(used)
-        }
-        // Only a real slash bass moves on its own: the "/9" of C6/9 belongs to the chord.
-        let parts = ChordSymbol.splitSlashBass(label)
-        guard let main = moved(Substring(parts.main)) else { return label }
-        if let bass = parts.bass.flatMap({ moved(Substring($0)) }) { return main + "/" + bass }
-        return main
+        guard capoFret > 0 else { return label }
+        return ChordChart.transposingChord(label, bySemitones: -capoFret, spelling: ChordSymbol.noteNames)
     }
 
-    /// `CAPO 2` while a capo is on, otherwise nothing to show.
     var capoBadge: String? { capoFret > 0 ? "CAPO \(capoFret)" : nil }
 
-    /// `C shape` — the played shape as a noun, for sentences (the key hint, the glow header's voicing line).
     func capoShapeCaption(for label: String) -> String? {
         guard capoFret > 0, ChordSymbol.parse(label) != nil else { return nil }
         return "\(ChordParts(displayChordForGrip(label)).plain) shape"
     }
 
-    /// The instruction under a capo'd grip: `Play C shape` for an open shape, and for a shape that sits
-    /// up the neck the physical fret it starts on — `Play Gm barre · fr 5` (the number the diagram shows).
     func capoPlayCaption(for label: String) -> String? {
         guard capoFret > 0, ChordSymbol.parse(label) != nil else { return nil }
         let played = displayChordForGrip(label)
@@ -804,8 +700,6 @@ final class JamStudioViewModel: ObservableObject {
         return "Play \(name) \(shape.barre != nil ? "barre" : "shape") · fr \(shape.baseFret + capoFret)"
     }
 
-    /// `3 above capo` — the same position counted from the capo, a quiet second line under
-    /// `capoPlayCaption`. `nil` for open-position shapes (they start right at the capo) and with no capo.
     func capoFretCaption(for label: String) -> String? {
         guard capoFret > 0, let shape = GuitarShapes.shape(for: displayChordForGrip(label)) else { return nil }
         let base = shape.baseFret
@@ -813,8 +707,6 @@ final class JamStudioViewModel: ObservableObject {
         return "\(base) above capo"
     }
 
-    /// Design-time / test helper: place the stage at a bar and beat with the chords the chart dictates,
-    /// so the hero chord, NEXT and the lit half of a split bar can never disagree.
     func previewJamPosition(bar: Int, beat: Int) {
         currentBar = max(1, bar)
         currentBeat = min(3, max(0, beat))
@@ -836,11 +728,8 @@ final class JamStudioViewModel: ObservableObject {
         if nextChord != nxt { nextChord = nxt }
     }
 
-    // MARK: - Interactive chart editing (bar cells)
-
     private func writeChart(_ labels: [String]) {
         var text = labels.joined(separator: " | ")
-        // A lone split bar needs a bar line, otherwise "F G" would read as two one-chord bars.
         if labels.count == 1, text.contains(" ") { text += " |" }
         chordsText = text
     }
@@ -877,13 +766,11 @@ final class JamStudioViewModel: ObservableObject {
         chordsText = ""
     }
 
-    /// Pitch class of the chart's home chord (its first bar), if it parses.
     var homeChordRootPC: Int? {
         chartBars.first.flatMap { ChordSymbol.parse($0.first)?.rootPC }
     }
 
-    /// Note names for a chart whose home chord sits on `rootPC`: sharp keys spell with sharps, flat keys
-    /// with flats (so E major gets B/D♯ and G♯m7♭5, never B/E♭ and A♭m7♭5).
+    /// Sharp keys spell with sharps, flat keys with flats (E major gets D♯ and G♯m7♭5, never E♭ and A♭m7♭5).
     private func spelling(forHomeRootPC rootPC: Int) -> [String] {
         let sharps = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"]
         let flats = ["C", "Db", "D", "Eb", "E", "F", "Gb", "G", "Ab", "A", "Bb", "B"]
@@ -894,58 +781,29 @@ final class JamStudioViewModel: ObservableObject {
         return [0, 7, 2, 9, 4, 11, 6].contains(keyPC) ? sharps : flats
     }
 
-    /// How the home-chord picker names a root (the same spelling the transposed chart will use).
     func homeRootName(_ rootPC: Int) -> String {
         spelling(forHomeRootPC: rootPC)[((rootPC % 12) + 12) % 12]
     }
 
-    /// Moves the whole typed chart so its home chord lands on `rootPC` (qualities and slash basses follow).
     func transposeChart(toHomeRootPC rootPC: Int) {
         guard phase == .idle, !usesBuiltInChanges, let home = homeChordRootPC else { return }
         let shift = ((rootPC - home) % 12 + 12) % 12
-        guard shift != 0 else { return }
-        let names = spelling(forHomeRootPC: rootPC)
-        func moved(_ note: Substring) -> String? {
-            guard let (pc, used) = ChordSymbol.parseNotePC(String(note)) else { return nil }
-            return names[(pc + shift) % 12] + note.dropFirst(used)
-        }
-        func movedChord(_ token: String) -> String {
-            guard token != "%", ChordSymbol.parse(token) != nil else { return token }
-            let parts = ChordSymbol.splitSlashBass(token)
-            guard let main = moved(Substring(parts.main)) else { return token }
-            if let bass = parts.bass.flatMap({ moved(Substring($0)) }) { return main + "/" + bass }
-            return main
-        }
-        var out = ""
-        var token = ""
-        for ch in chordsText {
-            if ch == "|" || ch == "," || ch.isWhitespace {
-                out += movedChord(token) + String(ch)
-                token = ""
-            } else {
-                token.append(ch)
-            }
-        }
-        out += movedChord(token)
-        guard ChordChart.parse(out) != nil else { return }
-        chordsText = out
+        guard shift != 0,
+              let moved = ChordChart.transposing(chordsText, bySemitones: shift, spelling: spelling(forHomeRootPC: rootPC)) else { return }
+        chordsText = moved
     }
-
-    // MARK: - Devices
 
     @discardableResult
     func refreshOutputDevice() -> AudioDeviceInfo {
         let info = inspectDefaultOutputDevice()
         outputDeviceName = info.outputName
         isBluetooth = info.isBluetooth
-        // Auto-enable Couch Mode (speaker bleed guard) when the route becomes the built-in MacBook Speakers.
-        // Only on a route change, so a manual toggle is never clobbered by a refresh.
+        // Auto Couch Mode only on a route change to the built-in speakers, so a refresh never clobbers a manual toggle.
         if lastAutoCouchOutput != info.outputName {
             lastAutoCouchOutput = info.outputName
             couchMode = info.outputName.localizedCaseInsensitiveContains("Speakers")
         }
         availableInputDevices = listAudioInputDevices()
-        // The chosen microphone was unplugged: fall back to Smart Auto instead of pointing at a dead device ID.
         if let chosen = selectedInputDeviceID, !availableInputDevices.contains(where: { $0.id == chosen }) {
             selectedInputDeviceID = nil
         }
@@ -960,8 +818,6 @@ final class JamStudioViewModel: ObservableObject {
 
     func selectInputDevice(_ id: AudioDeviceID?) {
         guard phase == .idle else { return }
-        // Test Mic is listening on the OLD microphone. Close it and reopen it on the new one, so the level
-        // bar never shows a device other than the one that is ticked.
         let restartMicTest = isMicTesting && id != selectedInputDeviceID
         if restartMicTest { stopMicTest() }
         if id != selectedInputDeviceID { selectedInputChannel = nil }
@@ -975,7 +831,6 @@ final class JamStudioViewModel: ObservableObject {
         if restartMicTest { startMicTest() }
     }
 
-    /// The (output, microphone) pair the next session will run on, by CoreAudio UID.
     private func currentCalibrationRoute() -> CalibrationRoute? {
         let input = resolvePreferredInputDevice(devices: availableInputDevices, requestedID: selectedInputDeviceID).0
         return CalibrationRoute(
@@ -985,8 +840,6 @@ final class JamStudioViewModel: ObservableObject {
         )
     }
 
-    /// A calibration belongs to the route it was measured on (speakers ≠ AirPods by ~130 ms, and a USB
-    /// interface's input path is not the built-in mic's).
     private func showCalibration(for route: CalibrationRoute?, fallback: Double) {
         if let measurement, measurement.route == route {
             hasCalibrated = measurement.hits >= 2
@@ -1001,8 +854,6 @@ final class JamStudioViewModel: ObservableObject {
         }
     }
 
-    /// Idle-time hardware awareness: the default output / input changed, or a device was plugged or pulled.
-    /// (A live session is covered by its engine's own route-change stop.)
     private func installHardwareListeners() {
         let selectors = [kAudioHardwarePropertyDefaultOutputDevice, kAudioHardwarePropertyDefaultInputDevice, kAudioHardwarePropertyDevices]
         lifetime.addHardwareListeners(for: selectors) { [weak self] in
@@ -1010,8 +861,7 @@ final class JamStudioViewModel: ObservableObject {
         }
     }
 
-    /// One unplug arrives as a burst of notifications: coalesce them, then refresh the route read-out if the
-    /// microphone is not in use. While it is, the refresh is owed until the session ends.
+    /// One unplug arrives as a burst: coalesce, then refresh unless the microphone is in use (the refresh is then owed).
     private func hardwareDidChange() {
         guard !deviceRefreshScheduled else { return }
         deviceRefreshScheduled = true
@@ -1030,7 +880,6 @@ final class JamStudioViewModel: ObservableObject {
         refreshOutputDevice()
     }
 
-    /// "MacBook Pro Microphone" → "MacBook Mic", "Dana’s AirPods Pro" → "AirPods Pro".
     static func shortDeviceName(_ name: String) -> String {
         var n = name
         for apostrophe in ["’s ", "'s "] {
@@ -1042,14 +891,9 @@ final class JamStudioViewModel: ObservableObject {
         return n.trimmingCharacters(in: .whitespaces)
     }
 
-    // MARK: - Style, presets, tempo
-
-    /// The drum kit the engine will load on this Mac: an external studio kit when one is installed, otherwise
-    /// the built-in acoustic kit. Shown until an engine reports what it actually loaded.
     static let expectedDrumKitLabel: String =
         LiveJamEngine.resolveStudioKitURL().map(DrumSourceLabel.externalKit) ?? DrumSourceLabel.builtInAcoustic
 
-    /// Drums, bass, keys, horns, winds — the patch each player uses in this style.
     static func patchLabels(for s: JamStyle) -> [String] {
         let kit = expectedDrumKitLabel
         switch s {
@@ -1069,8 +913,6 @@ final class JamStudioViewModel: ObservableObject {
         windsSourceLabel = p[4]
     }
 
-    /// What the engine actually loaded: the style's patch name, unless it had to fall back to Apple GM sounds.
-    /// The drum bus always shows the engine's own label (external studio kit, built-in kit or Apple GM).
     private func applyEngineLabels(_ engineLabels: [String], style s: JamStyle) {
         let defaults = JamStudioViewModel.patchLabels(for: s)
         func resolve(_ i: Int) -> String {
@@ -1148,8 +990,6 @@ final class JamStudioViewModel: ObservableObject {
         }
     }
 
-    /// Mixer buses that play in this style, left to right (Orchestra 5 · Funk/Blues 4 · Neo-Soul 3).
-    /// Players that sit a style out are simply not on stage: no strip, no hotkey.
     var activePlayerIndices: [Int] {
         let labels = [drumSourceLabel, bassSourceLabel, keysSourceLabel, hornsSourceLabel, windsSourceLabel]
         return labels.indices.filter { labels[$0] != "Standby" && labels[$0] != "Off" }
@@ -1167,7 +1007,6 @@ final class JamStudioViewModel: ObservableObject {
         }
     }
 
-    /// The explicit `M` state of a strip.
     func isMuted(player index: Int) -> Bool {
         switch index {
         case 0: return drumsMuted
@@ -1179,20 +1018,16 @@ final class JamStudioViewModel: ObservableObject {
         }
     }
 
-    /// Soloed strips that are actually on stage in this style.
     private var liveSolos: Set<Int> { soloedPlayers.intersection(activePlayerIndices) }
 
     func isSoloed(player index: Int) -> Bool { liveSolos.contains(index) }
 
-    /// What the audience hears: muted, or left out of somebody else's solo.
     func isSilenced(player index: Int) -> Bool {
         if isMuted(player: index) { return true }
         let solos = liveSolos
         return !solos.isEmpty && !solos.contains(index)
     }
 
-    /// `S`: solo a strip (several can be soloed together). The other strips fall silent through the
-    /// engine's ordinary mute path and come back exactly as they were when the solo is released.
     func toggleSolo(player index: Int) {
         guard activePlayerIndices.contains(index) else { return }
         if soloedPlayers.contains(index) { soloedPlayers.remove(index) } else { soloedPlayers.insert(index) }
@@ -1204,9 +1039,6 @@ final class JamStudioViewModel: ObservableObject {
         engine.setTrackMuted(StageSignal.trackNames[index], isSilenced(player: index))
     }
 
-    // MARK: - Stem-aware narration (never credit a player you cannot hear)
-
-    /// "The rhythm section" / "The drums" / "The rest of the band" — whoever is still sounding.
     private var soundingSection: (name: String, plural: Bool) {
         let active = activePlayerIndices
         let sounding = active.filter { !isSilenced(player: $0) }
@@ -1223,12 +1055,8 @@ final class JamStudioViewModel: ObservableObject {
         return ("The rest of the band", false)
     }
 
-    /// The narration while the band is in a breakdown. The latched Breakdown pad already names the mode,
-    /// so this line says what it means for the player instead of repeating the word.
     static let breakdownNarration = "Rhythm section laid out — take the space"
 
-    /// Rewrites a band line so it only credits stems that are audible: with the horns muted,
-    /// "Slam! The whole band is back in" becomes "Slam! The rhythm section is back in".
     func stemAwareNarration(_ text: String) -> String {
         let silenced = activePlayerIndices.filter { isSilenced(player: $0) }
         guard !silenced.isEmpty else { return text }
@@ -1257,7 +1085,6 @@ final class JamStudioViewModel: ObservableObject {
         return "\(nod)\(section.name) \(section.plural ? "are" : "is") with you"
     }
 
-    /// `P`: Stage → Piano → Fretboard while there is a band; Piano ⇄ Fretboard in Solo Glow.
     func cycleLens() {
         switch phase {
         case .soloMonitor:
@@ -1271,8 +1098,6 @@ final class JamStudioViewModel: ObservableObject {
         }
     }
 
-    /// Rec is a choice for the next take. During Solo Glow, flipping it starts a fresh take right away
-    /// (the take in progress is saved first), so the toggle always tells the truth.
     func toggleRecording() {
         switch phase {
         case .idle:
@@ -1286,16 +1111,12 @@ final class JamStudioViewModel: ObservableObject {
         }
     }
 
-    /// Speaker-Bleed Guard (Couch Mode) is applied when a jam starts, so it can be changed any time the
-    /// band is not playing.
     var canChangeCouchMode: Bool { phase == .idle || phase == .soloMonitor }
 
     func toggleCouchMode() {
         guard phase == .idle || phase == .soloMonitor else { return }
         couchMode.toggle()
     }
-
-    // MARK: - Captions & feed
 
     func say(_ text: String, symbol: String = "sparkle", tone: StageCaption.Tone = .info, hold: Double = 4.5) {
         captionCounter += 1
@@ -1310,8 +1131,6 @@ final class JamStudioViewModel: ObservableObject {
             self.caption = nil
         }
     }
-
-    // MARK: - Preferences (the studio reopens the way you left it)
 
     private func persist() {
         guard !isRestoring else { return }
@@ -1349,8 +1168,6 @@ final class JamStudioViewModel: ObservableObject {
         isRestoring = false
     }
 
-    // MARK: - On-Device Local Audio File -> Auto Chord Detection
-
     private func cancelChordDetection() {
         detectionCancel?.cancel()
         detectionCancel = nil
@@ -1367,7 +1184,6 @@ final class JamStudioViewModel: ObservableObject {
         let revision = chartRevision
         let fileName = url.lastPathComponent
         analysisQueue.async { [weak self] in
-            // Bounded, validated decode (any channel count, capped length) shared with the CLI.
             let outcome = Result { () -> (chart: ChordChart, cycleLen: Int)? in
                 let audio = try loadMonoAudioBounded(url: url, maxDurationSec: AudioImportLimits.chordDetectMaxSec, cancelCheck: cancel.isCancelled)
                 return ChordChart.detect(fromMono: audio.samples, sampleRate: audio.sampleRate, bpm: targetBpm, cancelCheck: cancel.isCancelled)
@@ -1402,8 +1218,6 @@ final class JamStudioViewModel: ObservableObject {
             detectChordsFromFile(url: url)
         }
     }
-
-    // MARK: - Visual 4-Click Calibration
 
     func runCalibrationOnly() {
         guard !terminating, phase == .idle else { return }
@@ -1494,7 +1308,6 @@ final class JamStudioViewModel: ObservableObject {
                     } else {
                         self.say("Only heard \(matched)/4 hits — keeping the route default. Try again a little louder.", symbol: "exclamationmark.circle", tone: .info, hold: 6.0)
                     }
-                    // The route may have changed while the clicks were playing.
                     self.deviceRefreshOwed = true
                     self.settleOwedDeviceRefresh()
                 }
@@ -1512,9 +1325,6 @@ final class JamStudioViewModel: ObservableObject {
         }
     }
 
-    // MARK: - Start / Stop Live Jam
-
-    /// A folder name no other take can have, even two takes started within the same second.
     private static var sessionsParent: URL {
         let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
             ?? URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
@@ -1540,8 +1350,7 @@ final class JamStudioViewModel: ObservableObject {
         stopMicTest()
         let (generation, cancel) = beginSession()
         guard micPermissionGranted(cancel, orRetry: { $0.startJam() }) else { return }
-        // Read the output route NOW, not from the last idle refresh: AirPods that connected a moment ago are
-        // ~130 ms later than the speakers the cached read-out (and Couch Mode) were worked out for.
+        // Read the output route now, not from the last idle refresh: AirPods that just connected are ~130 ms later.
         let outputNow = refreshOutputDevice()
         errorBanner = nil
         debrief = nil
@@ -1563,7 +1372,6 @@ final class JamStudioViewModel: ObservableObject {
         let curKey = keyName
         let customChart = parsedChart
         let useCouchMode = couchMode
-        // Couch Mode: speakers bleed into the mic, so the pick gate rides above the band's own sound.
         let measurement = self.measurement
         let fallbackOffset = outputNow.defaultOffsetSec
         let shouldRecord = recordSession
@@ -1580,7 +1388,6 @@ final class JamStudioViewModel: ObservableObject {
         let work = engineWork
         engineWork.queue.async { [weak self] in
             if cancel.isCancelled() {
-                // Stopped before the engine was even built: there is no take, so there is no take folder.
                 if let dir = sessionDir { discardEmptyTakeDirectory(dir) }
                 return
             }
@@ -1588,8 +1395,7 @@ final class JamStudioViewModel: ObservableObject {
             engine.suppressConsoleLogs = true
             engine.couchMode = useCouchMode
             do {
-                // Every module and callback is wired BEFORE the microphone starts, under the engine's own
-                // queues: nothing is assigned to a running engine from this thread.
+                // Every module and callback is wired before the microphone starts, on the engine's own queues.
                 _ = try engine.setupAudio(recordDir: sessionDir, style: curStyle, attachMicTap: true, preferredInputDeviceID: reqInputID) { sr in
                     let (rootMidi, resolvedKey, _) = parseKeyName(curKey)
                     let brain = LiveBandBrain(bpm: curBpm, style: curStyle, rootMidi: rootMidi, keyName: resolvedKey, chordChart: customChart)
@@ -1598,7 +1404,6 @@ final class JamStudioViewModel: ObservableObject {
                     let noiseGate = useCouchMode ? max(gate, 0.042) : gate
                     engine.ear = LiveMusicalEar(bpm: curBpm, style: curStyle, sampleRate: sr, silenceThresh: noiseGate, latencyOffsetSec: calibration.flatMap { $0.hits >= 2 ? $0.offset : nil } ?? fallbackOffset)
                     engine.brain = brain
-                    // Hybrid JIT-MPE + SuperFlux polyphonic guitar tracker (drives the Piano / Fretboard lenses + pick ripples)
                     engine.polyTracker = PolyphonicGuitarTracker(sampleRate: sr, noiseFloorRMS: noiseGate)
 
                     engine.onInputLevel = { level in
@@ -1614,7 +1419,6 @@ final class JamStudioViewModel: ObservableObject {
                         }
                     }
 
-                    // 60 FPS visual clock locked to the audible CoreAudio output (Mach host time + output delay).
                     engine.onJamClockStarted = { [weak self, weak brain] startHost, outDelay in
                         guard !cancel.isCancelled() else { return }
                         let delay = min(0.35, max(0.0, outDelay))
@@ -1626,7 +1430,6 @@ final class JamStudioViewModel: ObservableObject {
                         }
                     }
 
-                    // Guitar tracker -> immediate pick ripples (lock-only) + Rousseau ribbons (main actor).
                     engine.onGuitarVisualEvents = { [weak self] events, jamStartHost in
                         guard !cancel.isCancelled() else { return }
                         for ev in events {
@@ -1638,8 +1441,7 @@ final class JamStudioViewModel: ObservableObject {
                         }
                     }
 
-                    // Band note-ons -> player activity lamps (lock-only, never touches the main thread).
-                    // The MIDI pump commits each note ~45 ms before it sounds.
+                    // Lock-only, never the main thread. The MIDI pump commits each note ~45 ms before it sounds.
                     engine.onTrackActivity = { track in
                         guard !cancel.isCancelled() else { return }
                         signal.noteOn(track: track, velocity: 104, soundUptime: ProcessInfo.processInfo.systemUptime + 0.045)
@@ -1661,7 +1463,6 @@ final class JamStudioViewModel: ObservableObject {
                         }
                     }
 
-                    // A recording problem never stops the music: say so, and take the red dot down if the take is lost.
                     engine.onWarning = { [weak self, weak engine] message in
                         let stillRecording = engine?.isRecordingActive ?? false
                         Task { @MainActor [weak self] in
@@ -1671,15 +1472,12 @@ final class JamStudioViewModel: ObservableObject {
                         }
                     }
 
-                    // Mic tap updates ONLY the mic meter, player role & band arrangement decisions (NEVER the chord/beat clock!)
                     engine.onHudUpdate = { [weak self] ef, dec in
                         guard !cancel.isCancelled() else { return }
-                        // Continuous data goes straight to the render-side signal...
                         let normMic = min(1.0, max(0.0, (ef.rmsDb + 54.0) / 44.0))
                         let roleCode = ef.role == "lead" ? 2 : (ef.role == "comping" ? 1 : 0)
                         signal.ingestEar(level: normMic, onset: false, onsetStrength: 0.0, role: roleCode, pitchMidi: ef.f0Midi, pitchConf: ef.f0Conf)
 
-                        // ...discrete state hops to the main actor at a calm rate.
                         guard throttle.shouldEmit(minInterval: 0.05) else { return }
                         let role = ef.role.uppercased()
                         let modeStr = (dec?.mode ?? "groove").uppercased()
@@ -1697,7 +1495,6 @@ final class JamStudioViewModel: ObservableObject {
                     return
                 }
 
-                // Mixer levels & mutes as they were when Start was pressed (re-applied on publish, below).
                 for bus in initialMixer {
                     engine.setBusGainScale(track: bus.track, scale: bus.gain)
                     if bus.muted {
@@ -1712,7 +1509,6 @@ final class JamStudioViewModel: ObservableObject {
                 Task { @MainActor [weak self] in
                     guard let self, self.isCurrentSession(generation) else { return }
                     self.activeEngine = engine
-                    // A fader or mute moved while the engine was loading had no engine to reach: apply it now.
                     for bus in self.mixerSettings {
                         engine.setBusGainScale(track: bus.track, scale: bus.gain)
                         engine.setTrackMuted(bus.track, bus.muted)
@@ -1751,7 +1547,6 @@ final class JamStudioViewModel: ObservableObject {
             } catch {
                 engine.stop(reason: "setup_failed")
                 _ = work.take()
-                // Setup never reached bar 1: do not leave an empty take folder behind.
                 if let dir = sessionDir { discardEmptyTakeDirectory(dir) }
                 Task { @MainActor [weak self] in
                     guard let self, self.isCurrentSession(generation) else { return }
@@ -1772,7 +1567,6 @@ final class JamStudioViewModel: ObservableObject {
         }
     }
 
-    /// Discrete HUD state from the ear / brain. Publishes only real changes so SwiftUI stays quiet.
     private func applyHud(role: String, mode: String, tier: Int, reason: String) {
         guard phase == .jamming else { return }
         if playerRole != role { playerRole = role }
@@ -1818,10 +1612,6 @@ final class JamStudioViewModel: ObservableObject {
         }
     }
 
-    // MARK: - Solo Glow: Acoustic Guitar -> Piano / Fretboard (Mic Only, Zero Backing Band!)
-
-    /// Solo Glow opens in the visualizer you are already looking at (the Piano or Fretboard lens); from the
-    /// Stage lens it reopens in the one you last used. `keepingVisualizer` is for a take restart mid-solo.
     func toggleSoloPianoMonitor(keepingVisualizer: Bool = false) {
         if phase == .soloMonitor {
             stopJam(reason: "solo_monitor_stop")
@@ -1865,7 +1655,6 @@ final class JamStudioViewModel: ObservableObject {
             let engine = work.launch(selectedChannel: channel)
             engine.suppressConsoleLogs = true
             do {
-                // Wire ear, polyTracker, and visual callbacks atomically on sessionQueue BEFORE enabling analysis!
                 _ = try engine.startMicOnlyMonitor(recordDir: soloDir, preferredInputDeviceID: reqInputID) { sr in
                     let soloGate = measurement?.monitorGate(for: engine) ?? 0.004
                     engine.ear = LiveMusicalEar(bpm: 120.0, style: .orchestra, sampleRate: sr, silenceThresh: soloGate, latencyOffsetSec: 0.0)
@@ -1882,12 +1671,8 @@ final class JamStudioViewModel: ObservableObject {
                         }
                     }
                     engine.onGuitarVisualEvents = { [weak self, weak engine] events, streamStartHost in
-                        // Logged right here, on the engine's session queue — not after a hop to the main
-                        // actor, where Stop used to snapshot the list before the last notes had arrived. The
-                        // engine keeps analysing (and recording) until `stop()`, so the log does too.
+                        // Logged on the engine's session queue, not after a hop to the main actor: Stop must not miss the last notes.
                         if shouldRecord, let timeline = engine?.takeTimelineMap() {
-                            // The WAV is padded with silence over a capture gap; the tracker's clock is not.
-                            // The map already holds any gap in front of the buffer these events came from.
                             soloLog.append(contentsOf: events.map { SoloLoggedEvent($0, timeline: timeline) })
                         }
                         guard !cancel.isCancelled() else { return }
@@ -1912,7 +1697,6 @@ final class JamStudioViewModel: ObservableObject {
                         Task { @MainActor [weak self] in
                             guard let self, self.isCurrentSession(generation) else { return }
                             if !stillRecording { self.isRecordingActiveToDisk = false }
-                            // Solo Glow has no stage caption: the dismissible banner is visible through every lens.
                             self.errorBanner = [self.errorBanner, message].compactMap { $0 }.joined(separator: "\n")
                         }
                     }
@@ -1949,8 +1733,6 @@ final class JamStudioViewModel: ObservableObject {
         }
     }
 
-    /// Solo Glow → band in one click: the chords the tracker just heard become the chart, Solo Glow
-    /// closes (the take is saved as usual) and the Stage waits on bar 1 for Space.
     func jamFromSoloChordTrail() {
         let trail = rousseauVis.recentChords
         guard phase == .soloMonitor, !trail.isEmpty else { return }
@@ -1965,9 +1747,6 @@ final class JamStudioViewModel: ObservableObject {
         say("Chart set from your playing — press Space to bring the band in", symbol: "sparkles", tone: .success, hold: 7.0)
     }
 
-    // MARK: - Audio Route popover: input level test (mic only, nothing recorded, no band)
-
-    /// The Input Level bar is live whenever a microphone is open: a jam, Solo Glow, calibration or this test.
     var isInputLevelLive: Bool {
         if isMicTesting { return true }
         switch phase {
@@ -1980,7 +1759,6 @@ final class JamStudioViewModel: ObservableObject {
         if isMicTesting || permissionIntent === micTestCancel { stopMicTest() } else { startMicTest() }
     }
 
-    /// Design-time / test helper: show the popover as it looks while Test Mic is listening. No engine starts.
     func previewMicTest() { isMicTesting = true }
 
     func startMicTest() {
@@ -2013,7 +1791,6 @@ final class JamStudioViewModel: ObservableObject {
                         let normMic = min(1.0, max(0.0, (ef.rmsDb + 54.0) / 44.0))
                         signal.ingestEar(level: normMic, onset: false, onsetStrength: 0.0, role: 0, pitchMidi: nil, pitchConf: 0.0)
                     }
-                    // The microphone under test was unplugged (or the route moved): close the test, re-read the route.
                     engine.onRouteChanged = { [weak self] in
                         Task { @MainActor [weak self] in
                             guard let self, self.micTestGeneration == generation else { return }
@@ -2028,7 +1805,6 @@ final class JamStudioViewModel: ObservableObject {
                 }
                 let inLabel = engine.inputDeviceLabel
                 Task { @MainActor [weak self] in
-                    // Only the test that is still the current one may publish its engine.
                     guard let self, self.micTestGeneration == generation, self.isMicTesting, self.phase == .idle else {
                         return
                     }
@@ -2063,16 +1839,13 @@ final class JamStudioViewModel: ObservableObject {
         settleOwedDeviceRefresh()
     }
 
-    /// Quit path. Returns false when nothing is running (the app may terminate at once). Otherwise winds the
-    /// session down exactly like Stop and calls `completion` on the main actor once `mic_dry.wav` is closed
-    /// and the session's JSON is on disk.
     func stopJamForTermination(completion: @escaping @MainActor @Sendable () -> Void) -> Bool {
         terminating = true
         permissionIntent?.cancel()
         permissionIntent = nil
         guard phase != .idle || activeEngine != nil || micTestEngine != nil || isMicTesting || pendingTeardowns > 0 else { return false }
         stopJam(reason: "app_quit")
-        // `engineWork.queue` is serial: this runs after the teardown `stopJam` just queued (and after any start still unwinding).
+        // `engineWork.queue` is serial: this runs after the teardown `stopJam` just queued.
         engineWork.queue.async {
             Task { @MainActor in completion() }
         }
@@ -2112,22 +1885,15 @@ final class JamStudioViewModel: ObservableObject {
         engineWork.queue.async { [self] in
             defer { Task { @MainActor in self.pendingTeardowns -= 1 } }
             guard let engine = work.take() else {
-                // Stopped before an engine existed (or its setup already failed): nothing was recorded.
                 if let dir = savedDir { discardEmptyTakeDirectory(dir) }
                 return
             }
-            // Everything the take leaves on disk besides the WAV. It runs inside `stop()`, as soon as the last
-            // audio is analysed and the WAV is closed — before CoreAudio is torn down, which can stall on a
-            // device that is going away and must never stand between a finished take and its logs.
+            // Runs inside `stop()`, once the WAV is closed and before CoreAudio teardown, which can stall on a vanishing device.
             func persist(_ result: RecordingResult) {
                 let stats = engine.midiStatsSnapshot()
                 if wasSolo {
-                    // Drained once the engine's final capture drain has run: every event the tracker produced
-                    // up to the last recorded sample is in the log.
                     let savedSoloEvents = soloLog.drain()
                     guard let dir = savedDir else { return }
-                    // Stopped before anything was captured: not a take. No file, no folder, no "incomplete" warning.
-                    // Preserve the folder and surface the warning if any audio was dropped or failed to write.
                     if result.failedError == nil, result.droppedFrames == 0,
                        sessionEndedBeforeBarOne(framesWritten: result.framesWritten, barsCompleted: 0, eventsLogged: savedSoloEvents.count) {
                         discardEmptyTakeDirectory(dir)
@@ -2159,8 +1925,6 @@ final class JamStudioViewModel: ObservableObject {
 
                 let bars = ear.barSummaries
                 let onsets = ear.allOnsets
-                // Cancelled during setup, calibration or the count-in: the jam never reached bar 1, so there is
-                // no take. Nothing is written, the empty folder goes, and the stage is simply ready again.
                 if result.failedError == nil,
                    sessionEndedBeforeBarOne(framesWritten: result.framesWritten, barsCompleted: bars.count, eventsLogged: brain.allScheduledEvents.count) {
                     if let dir = savedDir { discardEmptyTakeDirectory(dir) }
@@ -2194,7 +1958,6 @@ final class JamStudioViewModel: ObservableObject {
                         let chart: String?
                         let latencyOffsetMs: Double
                         let midiStats: MidiVoiceStats?
-                        /// Present only when `mic_dry.wav` is missing audio (capture overrun / disk backlog).
                         let audioDropout: AudioDropoutInfo?
                         let decisions: [BandDecision]
                         let barSummaries: [BarSummary]
@@ -2234,7 +1997,6 @@ final class JamStudioViewModel: ObservableObject {
                     answersCount: brain.decisions.filter { $0.mode == "riff_quote" || $0.mode == "lick_answer" }.count,
                     breakdownsCount: brain.decisions.filter { $0.mode == "breakdown" }.count,
                     sharedEnding: brain.endingCompleted,
-                    // The debrief only offers a folder that is really on disk.
                     sessionDir: sessionJSONSaved && result.savedAudio ? savedDir : nil
                 )
                 Task { @MainActor [weak self] in
@@ -2254,12 +2016,10 @@ final class JamStudioViewModel: ObservableObject {
                 persisted = true
                 persist(result)
             }
-            // A stop that someone else already performed (a route change racing the Stop button) ran no hook.
             if !persisted { persist(result) }
         }
     }
 
-    /// A file dropped on the stage could not be read as a file URL (a web link, a promise that failed to load).
     func reportDropFailure(reason: String?) {
         errorBanner = "Couldn't open the dropped file" + (reason.map { ": \($0)" } ?? ". Drop an audio file from Finder.")
     }
@@ -2268,14 +2028,11 @@ final class JamStudioViewModel: ObservableObject {
         guard let message = result.saveMessage(for: dir.lastPathComponent, currentGeneration: isCurrentSession(generation),
                                                failedJSON: failedJSON, success: success) else { return }
         if message.warning {
-            // Solo Glow has no stage caption. The dismissible banner is visible through every lens.
             errorBanner = [errorBanner, message.text].compactMap { $0 }.joined(separator: "\n")
         } else {
             say(message.text, symbol: "checkmark.circle.fill", tone: .success, hold: 6)
         }
     }
-
-    // MARK: - Live Band Cues
 
     func sendCue(_ cue: BandCue) {
         guard phase == .jamming, let engine = activeEngine else {
@@ -2326,8 +2083,6 @@ final class JamStudioViewModel: ObservableObject {
         }
     }
 
-    // MARK: - 60 FPS Audible Clock (bar · beat · chord flip exactly when the sound reaches your ears)
-
     private func startVisualAudioClock(startHostSec: Double, audibleDelaySec: Double) {
         jamClockStartHostSec = startHostSec
         jamAudibleDelaySec = audibleDelaySec
@@ -2363,7 +2118,6 @@ final class JamStudioViewModel: ObservableObject {
         let newBeat = min(3, max(0, Int(floor(beatInBar))))
         let newCurChord = brain.activeChordLabel(barIdx: barIdx, beatInBar: beatInBar)
         var newNxtChord = brain.nextBarChordLabel(barIdx: barIdx)
-        // First half of a split bar: the next change is the chord on beat 3, not the next bar.
         if !usesBuiltInChanges, !chartBars.isEmpty, newBeat < 2,
            let second = chartBars[barIdx % chartBars.count].second {
             newNxtChord = second
@@ -2374,7 +2128,6 @@ final class JamStudioViewModel: ObservableObject {
         if currentChord != newCurChord { currentChord = newCurChord }
         if nextChord != newNxtChord { nextChord = newNxtChord }
 
-        // Prune expired Rousseau ribbons / sparks (the Canvas itself samples state at 120 Hz).
         rousseauVis.prune(now: now)
     }
 }

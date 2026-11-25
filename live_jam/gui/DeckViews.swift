@@ -1,7 +1,5 @@
 import SwiftUI
 
-// MARK: - Instrument Pictograms (one consistent hand-drawn line set)
-
 enum InstrumentKind {
     case drums, bass, strings, keys, horns, flute
 }
@@ -70,8 +68,6 @@ struct InstrumentGlyph: View {
     }
 }
 
-// MARK: - Band Row (only the players this style puts on stage + a fixed transport well)
-
 struct BandPlayer: Identifiable {
     let id: Int
     let name: String
@@ -89,8 +85,6 @@ struct BandRow: View {
 
     static let height: CGFloat = 58
 
-    /// Orchestra 5 · Funk 4 · Blues 4 · Neo-Soul 3. A player that sits a style out is not drawn at all,
-    /// so the faders that matter get the whole row.
     private var players: [BandPlayer] {
         let t = vm.theme
         let orch = vm.style == .orchestra
@@ -126,35 +120,21 @@ struct BandRow: View {
     }
 }
 
-/// One channel strip, laid out like a session-player strip in a DAW:
-///
-///     ┌──────┐  French Horns                   85%      row 1 · full name · level, only when it says something
-///     │ lamp │  Legato                       [M] [S]    row 2 · patch · mute / solo toggles
-///     └──────┘  ━━━━━━━━━━━━━━━●────╵─────────────      row 3 · fader (unity tick) over a slim live-activity bar
-///
-/// Row 1 stays quiet at unity: the readout appears only off 100 %, or as `MUTED` / `SOLO`. The `1`–`5`
-/// hotkeys live in the tooltips and the Shortcuts sheet, not on the lamp. A silenced player — muted, or
-/// left out of somebody else's solo — recedes (≈ 0.48) instead of shouting, so the ones still playing stand out.
 private struct PlayerStrip: View {
     let player: BandPlayer
     let theme: StageTheme
     let signal: StageSignal
     var compact: Bool = false
     var live: Bool = false
-    /// `S` is lit on this strip.
     var soloed: Bool = false
-    /// Not sounding: muted, or another strip is soloed.
     var silenced: Bool = false
     let toggleMute: () -> Void
     let toggleSolo: () -> Void
 
     private static let mutedOpacity = 0.48
 
-    /// The patch without the instrument's own name in front of it: `French Horns Legato` under
-    /// `French Horns` reads `Legato`, so the subtitle never repeats (or crowds) the title.
     private var patch: String {
         var source = player.source.replacingOccurrences(of: " (Logic EXS)", with: "")
-        // `Studio Kit (Built-in Acoustic)` under `Drums` reads `Built-in Acoustic`: the strip is narrow.
         if source.hasPrefix("Studio Kit ("), source.hasSuffix(")") { source = String(source.dropFirst(12).dropLast()) }
         for prefix in [player.name, String(player.name.dropLast())] where prefix.count >= 4 {
             if source.count > prefix.count + 1, source.lowercased().hasPrefix(prefix.lowercased() + " ") {
@@ -205,7 +185,6 @@ private struct PlayerStrip: View {
                         .accessibilityLabel(Text(soloed ? "Unsolo \(player.name)" : "Solo \(player.name)"))
                 }
                 .frame(height: 18)
-                // The fader rides directly on a slim live-activity bar: one glance for level and for who is playing.
                 VStack(spacing: 0.5) {
                     StageSlider(value: player.volume, range: 0.0...1.4, resetValue: 1.0, tint: player.color, dimmed: silenced, notch: 1.0, height: 12, knobSize: 10.5)
                         .opacity(recede)
@@ -224,8 +203,6 @@ private struct PlayerStrip: View {
         .accessibilityLabel(Text("\(player.name)\(muted ? ", muted" : "")\(soloed ? ", soloed" : "")"))
     }
 
-    /// Right end of row 1: a quiet `MUTED` / `SOLO` state word, or the level in percent once it has left
-    /// unity. Five strips all saying `100%` is noise — the fader's unity tick already says it.
     @ViewBuilder
     private func levelReadout(muted: Bool) -> some View {
         let percent = Int((player.volume.wrappedValue * 100).rounded())
@@ -247,8 +224,6 @@ private struct PlayerStrip: View {
     }
 }
 
-/// `M` / `S` on a channel strip, the way a console draws them: a comfortable lettered pill that fills
-/// with light when it is on. `implied` is the half-lit `M` of a strip silenced by somebody else's solo.
 private struct StripToggle: View {
     let letter: String
     let isOn: Bool
@@ -277,8 +252,6 @@ private struct StripToggle: View {
     }
 }
 
-/// A slim activity bar under the fader: it jumps with every note this player sends to CoreAudio and
-/// falls back, scaled by the fader — so a glance tells you who is playing and how hot. Dark when silenced.
 private struct StripActivityMeter: View {
     let index: Int
     let color: Color
@@ -308,8 +281,6 @@ private struct StripActivityMeter: View {
     }
 }
 
-/// The player's icon button. A soft ring flashes with every note the engine sends to CoreAudio;
-/// silenced players dim, and an explicitly muted one gets a quiet slash through its glyph.
 private struct PlayerLamp: View {
     let index: Int
     let glyph: InstrumentKind
@@ -351,8 +322,6 @@ private struct PlayerLamp: View {
         .contentShape(Circle())
     }
 }
-
-// MARK: - Transport
 
 struct TransportButton: View {
     @ObservedObject var vm: JamStudioViewModel
@@ -402,8 +371,6 @@ struct TransportButton: View {
     }
 }
 
-/// Stop is its own quiet colour: a dark surface with a breath of rose and a soft rose hairline — clearly
-/// not a mixer strip, never a neon alarm.
 struct StopSurface: View {
     var body: some View {
         ZStack {
@@ -425,8 +392,6 @@ struct StopSquare: View {
     }
 }
 
-// MARK: - Deck slot: setup tiles (idle) ⇄ cue pads (live) ⇄ a calm legend while the band warms up
-
 enum DeckMetrics {
     static let rowHeight: CGFloat = 50
 }
@@ -439,7 +404,6 @@ struct CuePadRow: View {
         HStack(spacing: 8) {
             CuePad(title: "Nod", detail: "Ask the band to answer you", confirm: "Nod sent — listen for the answer", symbol: "hand.wave.fill", keycap: "space",
                    theme: t, pulse: vm.cuePulse[.nod] ?? 0, action: { vm.sendCue(.nod) })
-            // Breakdown and Shared Ending latch: while the band is in that mode the pad stays lit.
             CuePad(title: "Breakdown", detail: "Drop to a hush next bar", confirm: "Breakdown cued", symbol: "arrow.down.to.line", keycap: "B",
                    theme: t, pulse: vm.cuePulse[.breakdown] ?? 0,
                    latchedDetail: vm.bandMode == "BREAKDOWN" ? "On — the band is hushed" : nil, action: { vm.sendCue(.breakdown) })
@@ -461,7 +425,6 @@ private struct CuePad: View {
     let keycap: String
     let theme: StageTheme
     let pulse: Int
-    /// Non-nil while this cue is the band's current mode (Breakdown / Shared Ending): the pad stays lit.
     var latchedDetail: String? = nil
     let action: () -> Void
 
@@ -534,7 +497,6 @@ private struct CuePad: View {
     }
 }
 
-/// While instruments load / the count-in clicks / calibration runs: no dead controls, just what is coming.
 struct WarmupRow: View {
     @ObservedObject var vm: JamStudioViewModel
 
@@ -575,8 +537,6 @@ struct WarmupRow: View {
     private let legend: [(String, String)] = [("space", "Nod"), ("B", "Breakdown"), ("E", "Shared Ending"), ("R", "Reset Riff")]
 }
 
-// MARK: - Setup Tiles (idle)
-
 struct SetupRow: View {
     @ObservedObject var vm: JamStudioViewModel
     var compact: Bool = false
@@ -590,7 +550,6 @@ struct SetupRow: View {
             songbookTile(theme: theme)
             tempoTile(theme: theme)
                 .frame(width: compact ? 310 : 340)
-            // One constant width whether the capo is Off or on fret 7: toggling it never reflows the row.
             keyTile(theme: theme)
                 .frame(width: compact ? 170 : 190)
             detectTile(theme: theme)
@@ -603,8 +562,6 @@ struct SetupRow: View {
             .lineLimit(1)
             .fixedSize()
     }
-
-    // Songbook
 
     private func songbookTile(theme: StageTheme) -> some View {
         Button { showPresets.toggle() } label: {
@@ -637,8 +594,6 @@ struct SetupRow: View {
         }
         .help("Ready-made progressions for every room")
     }
-
-    // Tempo + Tap
 
     private func tempoTile(theme: StageTheme) -> some View {
         HStack(spacing: 9) {
@@ -701,20 +656,12 @@ struct SetupRow: View {
         .buttonStyle(StagePressStyle(scale: 0.85))
     }
 
-    // Key
-
     private func keyTile(theme: StageTheme) -> some View {
         let fromChart = !vm.usesBuiltInChanges
         let shown = fromChart ? (vm.chartBars.first?.first ?? vm.keyName) : vm.keyName
-        // Both forms are pickers: KEY chooses the key of the built-in changes, HOME CHORD moves a typed
-        // chart to a new home (every chord follows). Same chevron, same click.
         let canPick = !fromChart || vm.homeChordRootPC != nil
-        // The popover always opens: even a chart that cannot be transposed still takes a capo.
         return Button { showKeys.toggle() } label: {
             VStack(alignment: .leading, spacing: 0) {
-                // The capo is always on the label row — `· CAPO OFF` quietly, `· CAPO 2` in the venue
-                // accent — so it is discoverable before it is ever used, and it is the one place on screen
-                // that names the capo outright.
                 (Text(fromChart ? "HOME CHORD" : "KEY").foregroundStyle(theme.ink.opacity(0.76))
                  + Text("  ·  ").foregroundStyle(theme.ink.opacity(0.46))
                  + Text(vm.capoBadge ?? "CAPO OFF").foregroundStyle(vm.capoFret > 0 ? theme.accent : theme.ink.opacity(0.62)))
@@ -752,8 +699,6 @@ struct SetupRow: View {
         return (canTranspose ? "Move the whole chart to a new home chord" : "Home chord of your chart") + capo
     }
 
-    // Learn Song (on-device chord detection from audio)
-
     private func detectTile(theme: StageTheme) -> some View {
         Button { vm.openAudioFilePicker() } label: {
             HStack(spacing: 10) {
@@ -769,7 +714,6 @@ struct SetupRow: View {
                 .frame(width: 24)
                 VStack(alignment: .leading, spacing: 1) {
                     tileLabel("LEARN SONG", theme: theme)
-                    // Shorter wording at narrow widths — the sentence is never cut off with an ellipsis.
                     ViewThatFits(in: .horizontal) {
                         ForEach(vm.isDetectingChords
                                 ? ["Listening to the file…", "Listening…"]
@@ -796,12 +740,6 @@ struct SetupRow: View {
         .help("Analyse a local WAV / MP3 / M4A entirely on-device to extract its chord chart")
     }
 }
-
-// MARK: - Solo Footer (the whole dock collapses to this one serene bar during Solo Glow)
-//
-// The one mic meter on screen lives here. No Couch toggle: there is no band output to guard.
-//   [Mic + live meter] | [status copy]  ···  [Rec] [Stop Solo]
-// What you see (Piano | Fretboard) is a lens choice, so it lives in the top bar beside `Solo Glow`.
 
 struct SoloFooter: View {
     @ObservedObject var vm: JamStudioViewModel
@@ -833,9 +771,7 @@ struct SoloFooter: View {
                 MicLevelBar(signal: vm.signal, width: 170, height: 6)
             }
             Rectangle().fill(StageTheme.hairline).frame(width: 1, height: 26)
-            // The full sentence where there is room; a shorter one before it would ever truncate.
-            // Bound to what is really reaching the disk, not to the Rec switch: a take whose file could not
-            // be created, or whose writer failed mid-take, never reads "Saving".
+            // Bound to what is really reaching the disk, not to the Rec switch: a failed take never reads "Saving".
             ViewThatFits(in: .horizontal) {
                 status(Self.statusCopy(vm.soloRecordingStatus, fretboard: vm.soloVisualizer == .fretboard).full, theme: theme)
                 status(Self.statusCopy(vm.soloRecordingStatus, fretboard: vm.soloVisualizer == .fretboard).short, theme: theme)
@@ -874,8 +810,6 @@ struct SoloFooter: View {
             .fixedSize()
     }
 }
-
-// MARK: - Popovers
 
 struct PresetBook: View {
     @ObservedObject var vm: JamStudioViewModel
@@ -971,8 +905,6 @@ struct KeyPicker: View {
         .preferredColorScheme(.dark)
     }
 
-    /// Capo 0–7. The band never moves — it stays in concert pitch — only the grips do: they are drawn
-    /// as the shapes your hand plays above the capo.
     private func capoSection(theme: StageTheme) -> some View {
         let home = vm.usesBuiltInChanges ? vm.keyName : (vm.chartBars.first?.first ?? vm.keyName)
         return VStack(alignment: .leading, spacing: 8) {

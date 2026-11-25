@@ -1,15 +1,7 @@
 import SwiftUI
 
-// MARK: - Chart Lane
-//
-// The progression as a lead sheet: one stationary cell per bar, laid out in musical rows. Every cell
-// reserves a left gutter for its bar number, so the sweeping playhead never covers it. While jamming
-// the current bar fills left-to-right with the same clock that drives the soundhole. While idle every
-// cell is a button — click to re-voice that bar, or flip the whole lane into a text field.
-
 struct ChartLane: View {
     @ObservedObject var vm: JamStudioViewModel
-    /// Short windows show one row of a long chart at a time (it follows the playhead), keeping the dock ≤ 30%.
     var maxVisibleRows: Int = 2
     @State private var editingBar: Int? = nil
     @State private var textSnapshot: String = ""
@@ -19,17 +11,13 @@ struct ChartLane: View {
     static let singleRowHeight: CGFloat = 44
     static let multiRowHeight: CGFloat = 26
     static let rowSpacing: CGFloat = 5
-    /// Rows of a phrased chart sit a little closer than the cells in a row, so each row reads as a phrase.
     static let phraseRowSpacing: CGFloat = 4
 
-    /// Up to eight bars read as one line. Anything longer is phrased four bars to a row — a 12-bar blues
-    /// is three rows, sixteen bars are four — so bars 1 / 5 / 9 / 13 stack in one column and no bar is
-    /// ever squeezed into a ribbon.
+    /// Up to eight bars read as one line; anything longer is phrased four bars to a row.
     static func barsPerRow(_ count: Int) -> Int {
         count <= 8 ? max(1, count) : 4
     }
 
-    /// Height of the bar grid for a chart of `count` bars when at most `maxRows` rows are visible.
     static func gridHeight(barCount count: Int, maxRows: Int) -> CGFloat {
         let perRow = barsPerRow(count)
         let rows = Int(ceil(Double(max(1, count)) / Double(perRow)))
@@ -77,12 +65,9 @@ struct ChartLane: View {
         .onChange(of: vm.phase) { _, _ in editingBar = nil }
     }
 
-    // MARK: Header (always present: edit actions while idle, loop position while live)
-
     private func header(theme: StageTheme, barCount: Int) -> some View {
         let idle = vm.phase == .idle
         return HStack(spacing: 8) {
-            // `CHART · …` reads the same at rest and live.
             Text("CHART").stageLabel(theme.ink.opacity(0.84))
             Text("·").stageLabel(theme.ink.opacity(0.50))
             Text(headerDetail(theme: theme, barCount: barCount))
@@ -97,7 +82,6 @@ struct ChartLane: View {
             }
             Spacer(minLength: 8)
             if idle {
-                // Offered only when it would actually change something.
                 if !vm.chartMatchesBuiltIn {
                     laneButton(symbol: "arrow.uturn.backward", title: "Built-in", theme: theme) {
                         vm.isEditingChartText = false
@@ -118,7 +102,6 @@ struct ChartLane: View {
                 }
                 .help("Type the whole progression, e.g.  C | G/B | Am7 | F G  (⌘E)")
             }
-            // No loop counter here: `Loop 2` is said once, beside the elapsed time in the narration strip.
         }
         .frame(height: ChartLane.headerHeight)
     }
@@ -152,8 +135,6 @@ struct ChartLane: View {
         .buttonStyle(StagePressStyle())
     }
 
-    // MARK: Grid of stationary bar cells
-
     private func grid(theme: StageTheme, bars: [ChartBar], perRow: Int, rowCount: Int, rowH: CGFloat) -> some View {
         VStack(spacing: rowCount > 1 ? ChartLane.phraseRowSpacing : ChartLane.rowSpacing) {
             ForEach(0..<rowCount, id: \.self) { r in
@@ -172,8 +153,6 @@ struct ChartLane: View {
         }
     }
 
-    /// A bar cell = [number gutter | chord area]. The playhead sweeps only the chord area, so it can
-    /// never cover the bar number.
     private func cell(theme: StageTheme, bar: ChartBar, index: Int, rowH: CGFloat) -> some View {
         let jamming = vm.phase == .jamming
         let isCurrent = jamming && vm.activeBarIndexInChart == index
@@ -244,8 +223,6 @@ struct ChartLane: View {
         .accessibilityLabel(Text("Bar \(index + 1): \(bar.label)"))
     }
 
-    /// One chord of a bar. In a split bar that is sounding, only the half under the beat is lit:
-    /// beats 1–2 the first chord, beats 3–4 the second — the other half steps back.
     private func chordHalf(theme: StageTheme, label: String, glyph: CGFloat, isCurrent: Bool, half: Int, split: Bool, jamming: Bool) -> some View {
         let activeHalf = isCurrent && split && (half == 1) == (vm.currentBeat >= 2)
         return ChordGlyph(label: label, size: glyph, design: theme.heroDesign, weight: theme.heroWeight,
@@ -260,8 +237,6 @@ struct ChartLane: View {
             .animation(.easeOut(duration: 0.12), value: activeHalf)
     }
 
-    /// The half of a split bar that is not sounding stays fully legible (≥ 7:1): the lit half is told
-    /// apart by its accent wash, its underline and the playhead bar — never by dimming its neighbour.
     private func chordOpacity(isCurrent: Bool, half: Int, split: Bool, jamming: Bool) -> Double {
         guard jamming else { return 0.94 }
         guard isCurrent else { return 0.80 }
@@ -269,8 +244,6 @@ struct ChartLane: View {
         let inSecondHalf = vm.currentBeat >= 2
         return (half == 1) == inSecondHalf ? 1.0 : 0.80
     }
-
-    // MARK: Whole-chart text editing (replaces the cells in place — the dock never grows)
 
     private func textEditor(theme: StageTheme, height: CGFloat) -> some View {
         HStack(spacing: 10) {
@@ -302,12 +275,10 @@ struct ChartLane: View {
     }
 }
 
-/// Smooth fill + playhead for the bar that is sounding right now.
 private struct BarProgressFill: View {
     let signal: StageSignal
     let color: Color
     let split: Bool
-    /// Used when no live clock is running (design-time previews).
     var fallbackProgress: Double = 0.0
 
     var body: some View {
@@ -320,7 +291,6 @@ private struct BarProgressFill: View {
                     Gradient(colors: [color.opacity(0.06), color.opacity(0.24)]),
                     startPoint: .zero, endPoint: CGPoint(x: max(1, x), y: 0)))
                 ctx.fill(Path(CGRect(x: max(0, x - 1.5), y: 0, width: 2.5, height: size.height)), with: .color(color.opacity(0.98)))
-                // Beat ticks along the floor of the bar
                 for b in 1..<4 {
                     let tx = size.width * CGFloat(b) / 4.0
                     let tall = (b == 2 && split)
@@ -332,8 +302,6 @@ private struct BarProgressFill: View {
         .allowsHitTesting(false)
     }
 }
-
-// MARK: - Bar Editor Popover
 
 struct BarEditor: View {
     @ObservedObject var vm: JamStudioViewModel
@@ -500,7 +468,6 @@ struct BarEditor: View {
             return
         }
         if tokens.count == 2 {
-            // "F G" re-voices the whole bar as a split.
             commit(labels: tokens)
             slot = 0
         } else {

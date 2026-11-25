@@ -1,7 +1,5 @@
 import Foundation
 
-// MARK: - First-Class Custom Chord Chart & On-Device Audio Chord Detector
-
 enum ChordQuality: String, Codable, Equatable {
     case major
     case minor
@@ -100,7 +98,7 @@ enum ChordQuality: String, Codable, Equatable {
 struct ChordSymbol: Codable, Equatable {
     let rawSymbol: String
     let rootPC: Int      // 0=C .. 11=B
-    let bassPC: Int      // Slash chord bass PC (defaults to rootPC)
+    let bassPC: Int
     let quality: ChordQuality
 
     static let noteNames = ["C", "C#", "D", "Eb", "E", "F", "F#", "G", "Ab", "A", "Bb", "B"]
@@ -130,13 +128,11 @@ struct ChordSymbol: Codable, Equatable {
         return (base, 1)
     }
 
-    /// `♯` / `♭` anywhere in a token read as `#` / `b` (so `Bm7♭5` and `F♯m7♭5` parse like their ASCII spellings).
     static func normalizeAccidentals(_ s: String) -> String {
         s.replacingOccurrences(of: "♯", with: "#").replacingOccurrences(of: "♭", with: "b")
     }
 
-    /// Splits a slash bass off a chord token: ONLY at the last `/`, and only when what follows is a complete
-    /// note name. `C6/9` therefore stays whole, `C6/9/E` is C6/9 over E, and `D/F#` is D over F#.
+    /// Splits only at the last `/`, and only before a complete note name: `C6/9` stays whole, `C6/9/E` is C6/9 over E.
     static func splitSlashBass(_ token: String) -> (main: String, bass: String?) {
         guard let slash = token.lastIndex(of: "/") else { return (token, nil) }
         let bass = String(token[token.index(after: slash)...])
@@ -146,9 +142,7 @@ struct ChordSymbol: Codable, Equatable {
 
     private struct QualityDetails {
         var alteredDominant = false
-        /// A written sixth on a minor chord (`Am6`): the major sixth joins the triad.
         var addsSixth = false
-        /// A seventh written before a suspension (`C7sus2`, `C9sus4`): the minor seventh stays in the chord.
         var addsMinorSeventh = false
         var flatFive = false
         var sharpFive = false
@@ -156,16 +150,12 @@ struct ChordSymbol: Codable, Equatable {
         var flatThirteen = false
         var flatNine = false
         var sharpNine = false
-        /// A written thirteenth (`C13`, `Cmaj13`, `Cm13`): the major sixth above the seventh is a chord tone.
         var naturalThirteenth = false
-        /// A major seventh written on an augmented triad (`Caugmaj7`, `C+maj7`).
         var addsMajorSeventh = false
-        /// Natural fourth / eleventh, including C11, Cm11 and add4.
         var addsEleventh = false
     }
 
-    /// Strict quality grammar: `[family][extension][alterations]`, consumed to the last character.
-    /// Anything left over (`Ambanana`, `Cfoo7bar`) is not a chord.
+    /// Strict grammar `[family][extension][alterations]`, consumed to the last character: leftovers are not a chord.
     private static func parseQualityDetails(_ qualRaw: String) -> (quality: ChordQuality, details: QualityDetails)? {
         var depth = 0
         for ch in qualRaw {
@@ -177,12 +167,10 @@ struct ChordSymbol: Codable, Equatable {
         var q = qualRaw.replacingOccurrences(of: "∆", with: "△")
             .replacingOccurrences(of: "º", with: "°").replacingOccurrences(of: "–", with: "-")
         if q.hasPrefix("Madd") || q.hasPrefix("Msus") { q.removeFirst() }
-        // A capital M is major (`CM`, `CM7`): read it before lowercasing would turn it into a minor chord.
+        // A capital M is major (`CM7`) or a major seventh (`AmM7`): read it before lowercasing garbles it into a minor.
         if q.first == "M", q.count == 1 || q.dropFirst().first.map({ $0.isNumber || $0 == "(" }) == true {
             q = "maj" + q.dropFirst()
         }
-        // ... and a capital M in front of an extension is a MAJOR seventh wherever it stands: `AmM7`, `C-M7`
-        // and `Am(M7)` are minor-major sevenths, which lowercasing would garble into "mm7".
         var spelled = ""
         var chars = Substring(q)
         while let ch = chars.first {
@@ -205,8 +193,6 @@ struct ChordSymbol: Codable, Equatable {
             }
             return nil
         }
-        /// Trailing alterations and additions (`b5`, `#9`, `-9`, `add11` …). Each needs its prefix, so `713` is
-        /// not a chord. True when the whole remainder was consumed.
         func alterationsOnly() -> Bool {
             while !rest.isEmpty {
                 guard let sign = eat("add", "#", "b", "+", "-"), let degree = eat("13", "11", "9", "6", "5", "4", "2") else {
@@ -297,7 +283,6 @@ struct ChordSymbol: Codable, Equatable {
         let trimmed = normalizeAccidentals(token.trimmingCharacters(in: .whitespacesAndNewlines))
         guard !trimmed.isEmpty else { return nil }
 
-        // Optional slash bass note (e.g. D/F#, Am7/G) — never the "/9" of a 6/9 chord.
         let (mainStr, bassStr) = splitSlashBass(trimmed)
         guard let (rPC, consumed) = parseNotePC(mainStr) else { return nil }
         let bPC = bassStr.flatMap { parseNotePC($0)?.pc } ?? rPC
@@ -329,7 +314,6 @@ struct ChordSymbol: Codable, Equatable {
         return parsed.details
     }
 
-    /// Swaps the natural fifth for the written ♭5 / ♯5 (`C7b5` has no G in it).
     private static func alteringFifth(_ intervals: [Int], _ details: QualityDetails) -> [Int] {
         guard details.flatFive != details.sharpFive else { return intervals }
         return intervals.map { $0 % 12 == 7 ? $0 - 7 + (details.flatFive ? 6 : 8) : $0 }
@@ -362,7 +346,6 @@ struct ChordSymbol: Codable, Equatable {
         case .dominant7 where d.alteredDominant:
             return [4, 10, 13, 18]
         case .dominant7, .major7, .minor7, .minorMajor7:
-            // Keep the third and seventh. Written tensions take the ninth and fifth slots.
             let seventh = quality == .major7 || quality == .minorMajor7 ? 11 : 10
             let third = quality == .minor7 || quality == .minorMajor7 ? 3 : 4
             let suspended = quality == .dominant7 && d.addsEleventh && !d.sharpEleven
@@ -442,10 +425,8 @@ struct ChordSymbol: Codable, Equatable {
         return intervals.map { (rootPC + $0) % 12 }
     }
 
-    /// Smoothly voice-led 4-note voicing centered near `centerMidi` (avoids jarring octave leaps!).
     func voiced(around centerMidi: Int = 64) -> (chordA: [Int], chordB: [Int]) {
         func buildVoicing(_ intervals: [Int]) -> [Int] {
-            // Start with root near centerMidi - 4, then fold each chord tone into [centerMidi - 6, centerMidi + 10]
             let lowBound = centerMidi - 6
             let highBound = centerMidi + 10
             var notes: [Int] = []
@@ -491,8 +472,6 @@ struct ChordChart: Codable, Equatable {
     let bars: [ChordBar]
     let sourceLabel: String
 
-    /// Round-trips through `parse`: a chart that is ONE split bar keeps a trailing pipe ("C G |"), because
-    /// without any pipe "C G" reads as two bars.
     var summaryString: String {
         let joined = bars.map { $0.displayLabel }.joined(separator: " | ")
         return bars.count == 1 && bars[0].second != nil ? joined + " |" : joined
@@ -513,9 +492,6 @@ struct ChordChart: Codable, Equatable {
         return b.first
     }
 
-    /// Parses user chord progressions:
-    ///   - Pipe-separated bars: `"D | Am | C | G"` or split bars `"D | Am | C G"` or repeats `"D | % | G | A"`
-    ///   - Space/comma-separated: `"D Am C G"` or `"Em, C, G, D"` (1 chord per bar)
     static func parse(_ spec: String, sourceLabel: String = "Custom") -> ChordChart? {
         let cleaned = spec.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleaned.isEmpty else { return nil }
@@ -569,12 +545,46 @@ struct ChordChart: Codable, Equatable {
         return ChordChart(bars: parsedBars, sourceLabel: sourceLabel)
     }
 
-    // MARK: - 100% On-Device Local Audio -> Chord Chart Detector (Zero Cloud, Zero Streaming)
+    /// One chord `token` with its root and slash bass moved up `semitones`, spelled from `names` (twelve names, C first).
+    /// Anything that is not a chord (a `%` repeat, a typo) comes back untouched.
+    static func transposingChord(_ token: String, bySemitones semitones: Int, spelling names: [String]) -> String {
+        guard names.count == 12, token != "%", ChordSymbol.parse(token) != nil else { return token }
+        let shift = ((semitones % 12) + 12) % 12
+        func moved(_ note: Substring) -> String? {
+            guard let (pc, used) = ChordSymbol.parseNotePC(String(note)) else { return nil }
+            let name = names[(pc + shift) % 12]
+            let rest = note.dropFirst(used)
+            // A quality that opens with an accidental (`B♭b5`) would fuse with a natural root (`Bb5` is B♭ power): bracket it.
+            let fuses = name.count == 1 && rest.first.map { "#b♯♭".contains($0) } == true
+            return fuses ? name + "(" + rest + ")" : name + rest
+        }
+        let parts = ChordSymbol.splitSlashBass(token)
+        guard let main = moved(Substring(parts.main)) else { return token }
+        if let bass = parts.bass.flatMap({ moved(Substring($0)) }) { return main + "/" + bass }
+        return main
+    }
 
-    /// The chord detector's analysis window: the power of two that covers 85 ms at this sample rate — 4096 at
-    /// 44.1 / 48 kHz, 8192 at 88.2 / 96 kHz, 16384 at 176.4 / 192 kHz. The window must grow with the rate: a
-    /// fixed 4096 samples is only 21 ms at 192 kHz, far too short to tell neighbouring semitones apart in the
-    /// bass register, and the detector then names the wrong chords.
+    /// `spec` with every chord moved up `semitones`. Separators and `%` repeats pass through untouched.
+    /// Nil when the moved text is no longer a chart.
+    static func transposing(_ spec: String, bySemitones semitones: Int, spelling names: [String]) -> String? {
+        guard names.count == 12 else { return nil }
+        func movedChord(_ token: String) -> String { transposingChord(token, bySemitones: semitones, spelling: names) }
+        var out = ""
+        var token = ""
+        for ch in spec {
+            if ch == "|" || ch == "," || ch.isWhitespace {
+                out += movedChord(token) + String(ch)
+                token = ""
+            } else {
+                token.append(ch)
+            }
+        }
+        out += movedChord(token)
+        return ChordChart.parse(out) != nil ? out : nil
+    }
+
+    /// The power of two covering 85 ms at this rate. A fixed 4096 samples is 21 ms at 192 kHz: too short to separate
+    /// neighbouring semitones in the bass register.
     static func analysisWindowSamples(sampleRate: Double) -> Int {
         let target = min(0.085 * max(0, sampleRate), Double(1 << 20))
         var n = 1024
@@ -582,32 +592,23 @@ struct ChordChart: Codable, Equatable {
         return n
     }
 
-    /// Analyzes a local mono audio buffer bar-by-bar using a bass-weighted 12-tone musical DFT
-    /// (MIDI 36..83, C2..B5) to infer the chord progression and optional repeating cycle!
-    ///
-    /// Returns nil when the audio is inconclusive — digital silence, shorter than one analysis window, or a
-    /// nonsensical tempo / sample rate — so a caller keeps the chart it already has instead of inventing one.
     static func detect(fromMono samples: [Float], sampleRate: Double, bpm: Double, cancelCheck: () -> Bool = { false }) -> (chart: ChordChart, detectedBars: [ChordSymbol], cycleLen: Int)? {
         guard bpm.isFinite, bpm > 0, sampleRate.isFinite, sampleRate > 0, !samples.isEmpty else { return nil }
         let barSec = (60.0 / bpm) * 4.0
         let barSamples = max(1, Int(min(Double(samples.count + 1), barSec * sampleRate).rounded()))
         let numBars = max(1, Int(floor(Double(samples.count) / Double(barSamples))))
 
-        // Precompute exact musical frequencies for MIDI 36 (C2 = 65.4Hz) .. 83 (B5 = 987.8Hz)
         let midiNotes = Array(36...83)
         let freqs = midiNotes.map { 440.0 * pow(2.0, (Double($0) - 69.0) / 12.0) }
 
-        // Evaluate energy at each musical pitch in ~85-93ms Hann-windowed frames across a bar (50% overlap).
         let winN = analysisWindowSamples(sampleRate: sampleRate)
         let hopN = winN / 2
         var hann = [Double](repeating: 0, count: winN)
         for i in 0..<winN {
             hann[i] = 0.5 - 0.5 * cos(2.0 * Double.pi * Double(i) / Double(winN - 1))
         }
-        // Precompute Goertzel coefficients 2*cos(2*pi*f/sr) for fast O(N) musical pitch bank
         let goertzelCoeff = freqs.map { 2.0 * cos(2.0 * Double.pi * $0 / sampleRate) }
 
-        // Candidate templates: 12 Major + 12 Minor triads (with gentle 7th tolerance)
         struct Template {
             let rootPC: Int
             let quality: ChordQuality
@@ -619,7 +620,7 @@ struct ChordChart: Codable, Equatable {
             majW[r] = 1.15
             majW[(r + 4) % 12] = 0.95
             majW[(r + 7) % 12] = 0.85
-            majW[(r + 2) % 12] = 0.05 // tolerate add9
+            majW[(r + 2) % 12] = 0.05
             majW[(r + 10) % 12] = 0.05
             majW[(r + 11) % 12] = 0.05
             templates.append(Template(rootPC: r, quality: .major, weights: majW))
@@ -629,7 +630,7 @@ struct ChordChart: Codable, Equatable {
             minW[(r + 3) % 12] = 0.95
             minW[(r + 7) % 12] = 0.85
             minW[(r + 2) % 12] = 0.05
-            minW[(r + 10) % 12] = 0.10 // tolerate m7
+            minW[(r + 10) % 12] = 0.10
             templates.append(Template(rootPC: r, quality: .minor, weights: minW))
         }
 
@@ -640,7 +641,6 @@ struct ChordChart: Codable, Equatable {
             if cancelCheck() { return nil }
             let start = b * barSamples
             let end = min(samples.count, start + barSamples)
-            // Compute bar RMS to detect silent/breathing bars cleanly
             var sumSq = 0.0
             for i in start..<end {
                 if i & 8191 == 0, cancelCheck() { return nil }
@@ -656,7 +656,6 @@ struct ChordChart: Codable, Equatable {
             var chroma = [Double](repeating: 0.0, count: 12)
             var bassChroma = [Double](repeating: 0.0, count: 12)
 
-            // A bar shorter than one analysis window has no chroma at all: unknown, not "C".
             guard start + winN <= end else {
                 barChords.append(nil)
                 continue
@@ -677,11 +676,9 @@ struct ChordChart: Codable, Equatable {
                     let mag = sqrt(power)
                     let midi = midiNotes[mIdx]
                     let pc = midi % 12
-                    // Weight midrange chord body (E3..E5) strongly; track low register (C2..B3) separately for bass root!
                     let w = (midi >= 48 && midi <= 76) ? 1.0 : 0.65
                     chroma[pc] += mag * w
                     if midi <= 59 {
-                        // Lower strings carry the bass root!
                         let lowW = midi <= 52 ? 1.35 : 0.90
                         bassChroma[pc] += mag * lowW
                     }
@@ -696,7 +693,6 @@ struct ChordChart: Codable, Equatable {
                 bassChroma[k] /= bSum
             }
 
-            // Broadband noise distributes its energy across all twelve pitch classes.
             guard (chroma.max() ?? 0) >= 0.15 else {
                 barChords.append(nil)
                 continue
@@ -707,9 +703,8 @@ struct ChordChart: Codable, Equatable {
             for tpl in templates {
                 var score = 0.0
                 for k in 0..<12 { score += chroma[k] * tpl.weights[k] }
-                // Crucial bass-root bonus: cleanly separates Am (bass A) from C (bass C) and Em from G!
+                // The bass-root bonus separates Am (bass A) from C (bass C) and Em from G.
                 score += 0.55 * bassChroma[tpl.rootPC]
-                // Slight bonus if fifth is also present in bass
                 score += 0.12 * bassChroma[(tpl.rootPC + 7) % 12]
                 if score > bestScore {
                     bestScore = score
@@ -730,7 +725,6 @@ struct ChordChart: Codable, Equatable {
             filled.append(chord ?? neighbor)
         }
 
-        // Check if active bars strongly match a clean repeating cycle (4 bars, 2 bars, or 8 bars)
         var bestCycle: [ChordSymbol] = []
         var bestScore = -1.0
         let activeCount = barChords.lazy.compactMap { $0 }.count

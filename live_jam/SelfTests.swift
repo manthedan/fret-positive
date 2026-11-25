@@ -1545,6 +1545,7 @@ func runSelfTests() -> Never {
     testFinalHardening(check)
     testAuditRound5(check)
     testBuiltInDrumKit(check)
+    testSeededProperties(check)
     let ran = passed + failures
     let skipNote = skipped > 0 ? " (\(skipped) skipped: optional fixture not present)" : ""
     print("\nSelf-test result: \(failures == 0 ? "ALL \(ran) PASSED" : "\(failures) of \(ran) FAILED")\(skipNote)")
@@ -2435,4 +2436,461 @@ private func drainAll(_ ring: RealtimeMicRingBuffer, sampleRate: Double = 48000.
     var out = [Float](repeating: 0, count: ring.capacity)
     let drained = out.withUnsafeMutableBufferPointer { ring.drain(into: $0, sampleRate: sampleRate) }
     return (drained.startHostSec, Array(out.prefix(drained.count)), drained.dropped > 0, drained.dropped)
+}
+
+/// SplitMix64. Every property case derives from a fixed seed, so a failure names a case that reproduces exactly.
+private struct PropertyRNG {
+    private var state: UInt64
+    init(seed: UInt64) { state = seed }
+    mutating func next() -> UInt64 {
+        state &+= 0x9E37_79B9_7F4A_7C15
+        var z = state
+        z = (z ^ (z >> 30)) &* 0xBF58_476D_1CE4_E5B9
+        z = (z ^ (z >> 27)) &* 0x94D0_49BB_1331_11EB
+        return z ^ (z >> 31)
+    }
+    mutating func int(_ range: ClosedRange<Int>) -> Int { range.lowerBound + Int(next() % UInt64(range.count)) }
+    mutating func unit() -> Double { Double(next() >> 11) * (1.0 / 9_007_199_254_740_992.0) }
+    mutating func double(_ lo: Double, _ hi: Double) -> Double { lo + (hi - lo) * unit() }
+    mutating func chance(_ p: Double) -> Bool { unit() < p }
+    mutating func pick<T>(_ items: [T]) -> T { items[int(0...(items.count - 1))] }
+}
+
+/// Seeded random walks over each state machine and the chart parser, checked against the invariants the rest of the
+/// app relies on. One `check` per property: its message carries the first violating case.
+private func testSeededProperties(_ check: (Bool, String) -> Void) {
+    testSessionLifecycleProperties(check)
+    testPlayerActivityProperties(check)
+    testBandArrangementProperties(check)
+    testChartTransposeProperties(check)
+    testChartParserFuzz(check)
+}
+
+private func testSessionLifecycleProperties(_ check: (Bool, String) -> Void) {
+    /// The legal moves, written independently of `SessionLifecycleFSM.send`: (state label, event index) -> next label.
+    func legalNext(_ state: String, _ event: Int) -> String? {
+        if state == "stopped" { return nil }
+        switch (state, event) {
+        case ("idle", 0): return "calibrating_noise"
+        case ("calibrating_noise", 1): return "calibrating_count_in"
+        case ("calibrating_count_in", 2): return "calibrating_taps"
+        case ("calibrating_taps", 3): return "idle"
+        case ("idle", 4): return "counting_in"
+        case ("idle", 5), ("counting_in", 5): return "jamming"
+        case ("jamming", 6): return "ending"
+        case (_, 7): return "stopped"
+        default: return nil
+        }
+    }
+    let sequences = 600
+    var failure: String? = nil
+    var accepted = 0, rejected = 0
+    var visited = Set<String>()
+    for seq in 0..<sequences where failure == nil {
+        var rng = PropertyRNG(seed: 0x5E55_0000 + UInt64(seq))
+        var fsm = SessionLifecycleFSM()
+        var model = "idle"
+        var start: Double? = nil, stopAt: Double? = nil
+        var records = 0
+        for step in 0..<48 where failure == nil {
+            // Mostly legal moves, so walks reach the deep states; `stop` is rare because it is absorbing.
+            var kind = rng.int(0...6)
+            let legal = (0...6).filter { legalNext(model, $0) != nil }
+            if !legal.isEmpty, rng.chance(0.6) { kind = rng.pick(legal) }
+            if rng.chance(0.03) { kind = 7 }
+            let payload = rng.double(0.0, 500.0)
+            let event: SessionEvent
+            switch kind {
+            case 0: event = .beginNoiseCalibration
+            case 1: event = .freezeNoiseBeginCountIn
+            case 2: event = .beginTapCapture
+            case 3: event = .finishCalibration
+            case 4: event = .beginJamCountIn
+            case 5: event = .startJam(startHostSec: payload)
+            case 6: event = .scheduleEnding(stopAtJamSec: payload)
+            default: event = .stop(reason: "seq\(seq)")
+            }
+            let before = fsm.state
+            let ok = fsm.send(event, atSec: Double(step))
+            let at = "seq \(seq) step \(step): \(before.label) + \(event.label)"
+            if let next = legalNext(model, kind) {
+                if kind == 5 { start = payload }
+                if kind == 6 { stopAt = payload }
+                model = next
+                records += 1
+                accepted += 1
+                let last = fsm.transitions.last
+                if !ok || last?.from != before.label || last?.to != next || last?.event != event.label || last?.atSec != Double(step) {
+                    failure = "\(at) should move to \(next), got \(fsm.state.label) (accepted=\(ok))"
+                }
+            } else {
+                rejected += 1
+                if ok || fsm.state != before { failure = "\(at) is illegal but was accepted -> \(fsm.state.label)" }
+            }
+            let live = model == "jamming" || model == "ending"
+            if fsm.state.label != model || fsm.transitions.count != records
+                || fsm.jamStartHostSec != (live ? start : nil) || fsm.endingStopAtJamSec != (model == "ending" ? stopAt : nil)
+                || fsm.isCalibratingNoise != (model == "calibrating_noise") || fsm.isCalibratingTaps != (model == "calibrating_taps") {
+                failure = failure ?? "\(at) left inconsistent accessors in \(fsm.state.label)"
+            }
+            visited.insert(model)
+        }
+        let log = fsm.transitions
+        if failure == nil, !log.indices.allSatisfy({ log[$0].from == ($0 == 0 ? "idle" : log[$0 - 1].to) }) {
+            failure = "seq \(seq): the transition log is not one unbroken chain from idle"
+        }
+    }
+    check(failure == nil && visited.count == 8,
+          "P1. SessionLifecycleFSM matches its transition table over \(sequences) seeded walks (\(accepted) legal, \(rejected) rejected, \(visited.count)/8 states, stopped absorbing)"
+          + (failure.map { " -- \($0)" } ?? ""))
+}
+
+private func testPlayerActivityProperties(_ check: (Bool, String) -> Void) {
+    let hopLengths = [128.0 / 48000.0, 256.0 / 44100.0, 512.0 / 48000.0, 512.0 / 96000.0, 1024.0 / 44100.0, 2048.0 / 192000.0]
+    let sequences = 600
+    var failure: String? = nil
+    var hops = 0, clears = 0
+    var seen = Set<String>()
+    for seq in 0..<sequences where failure == nil {
+        var rng = PropertyRNG(seed: 0xAC71_0000 + UInt64(seq))
+        let hopSec = rng.pick(hopLengths)
+        let enterFrames = max(1, Int((0.150 / hopSec).rounded()))
+        let thresh = rng.double(0.001, 0.05)
+        let meanRegimeSec = rng.double(0.08, 1.6)
+        var fsm = PlayerActivityFSM(hopSec: hopSec)
+        var quietRun = enterFrames      // the FSM starts gated: nobody has played yet
+        var resetDone = true            // and that first silence has no role history to clear
+        var loud = false
+        var t = 0.0
+        while t < 10.0, failure == nil {
+            t += hopSec
+            hops += 1
+            if rng.chance(hopSec / meanRegimeSec) { loud.toggle() }
+            let energy = loud ? thresh * (rng.chance(0.05) ? 1.0 : rng.double(1.0, 8.0)) : thresh * rng.double(0.0, 0.999)
+            let onset = loud ? rng.chance(hopSec / 0.25) : rng.chance(0.002)
+            quietRun = energy < thresh ? quietRun + 1 : 0
+            let gated = quietRun >= enterFrames
+            let prev = fsm.state
+            let out = fsm.step(timeSec: t, fastEnergy: energy, silenceThresh: thresh, newOnset: onset)
+            let now = out.state
+            var bad: String? = nil
+            if now != fsm.state { bad = "the step result differs from the stored state" }
+            if now.isSilent != gated { bad = "silence disagrees with the quiet run (\(quietRun)/\(enterFrames) hops)" }
+            if onset, !gated, now != .attacking(lastOnsetSec: t) { bad = "an audible onset did not restart the attack" }
+            switch (prev, now) {
+            case (.silent(let a), .silent(let b)):
+                if a != b { bad = "a held silence moved its start time" }
+            case (_, .silent(let since)):
+                if since != t { bad = "silence was entered with a stale timestamp" }
+            case (.silent, .sustaining):
+                bad = "sustain was entered straight from silence"
+            case (.silent, .attacking(let last)):
+                if last != t { bad = "the first attack after silence is not stamped now" }
+            case (.attacking(let a), .attacking(let b)):
+                if b != (onset ? t : a) { bad = "the attack time moved without an onset" }
+            case (.sustaining, .attacking):
+                if !onset { bad = "sustain fell back to attack without a new onset" }
+            case (.attacking(let last), .sustaining(let since, let kept)):
+                if kept != last || since != t || t - last <= 0.42 { bad = "sustain was entered early or lost its onset time" }
+            case (.sustaining(let a, let b), .sustaining(let c, let d)):
+                if a != c || b != d { bad = "a held sustain changed its timestamps" }
+            }
+            if case .silent(let since) = now {
+                let held = prev.isSilent
+                if !held { resetDone = false }
+                if out.shouldClearStaleRoleHistory {
+                    if resetDone || !held || t - since < 0.45 { bad = "the stale-role reset fired twice or early" }
+                    resetDone = true
+                    clears += 1
+                } else if held, !resetDone, t - since >= 0.45 {
+                    bad = "the stale-role reset never fired in a long silence"
+                }
+            } else if out.shouldClearStaleRoleHistory {
+                bad = "the stale-role reset fired while the player was audible"
+            }
+            seen.insert(now.label)
+            if let bad { failure = "seq \(seq) t=\(String(format: "%.4f", t)) hop=\(String(format: "%.5f", hopSec)): \(bad) (\(prev.label) -> \(now.label))" }
+        }
+    }
+    check(failure == nil && seen.count == 3 && clears > 0,
+          "P2. PlayerActivityFSM keeps its gate, hold and reset invariants over \(sequences) seeded envelopes (\(hops) hops, 6 hop lengths, \(clears) resets)"
+          + (failure.map { " -- \($0)" } ?? ""))
+}
+
+private func testBandArrangementProperties(_ check: (Bool, String) -> Void) {
+    let charts = ["", "Am7 | D7 | Gmaj7 | Cmaj7", "E7 | A7 | E7 | E7 | A7 | A7 | E7 | E7 | B7 | A7 | E7 | B7",
+                  "Dm7 G7 | Cmaj7 | F#m7b5 B7 | Em", "C5", "Bbmaj7#11/D | % | Ebm9 Ab13 | Dbdim"]
+    let tracks: Set<String> = ["drums", "bass", "keys", "horns", "winds"]
+    let sequences = 500
+    var failure: String? = nil
+    var modesSeen = Set<String>(), phasesSeen = Set<String>()
+    var endings = 0, frames = 0, eventsChecked = 0
+    for seq in 0..<sequences where failure == nil {
+        var rng = PropertyRNG(seed: 0xBA2D_0000 + UInt64(seq))
+        let style = rng.pick([JamStyle.funk, .blues, .neosoul, .orchestra])
+        let bpm = rng.chance(0.08) ? rng.pick([30.0, 300.0]) : rng.double(60.0, 200.0)
+        let brain = LiveBandBrain(bpm: bpm, style: style, rootMidi: 36 + rng.int(0...11), keyName: "C", chordChart: ChordChart.parse(rng.pick(charts)))
+        brain.scheduleOpeningBar()
+        let totalBars = rng.int(3...8)
+        var t = 0.0
+        var lastBar = 0
+        var highest = brain.highestScheduledBar
+        var frozen: (mode: BandMode, phase: BarSchedulePhase, events: Int, decisions: Int)? = nil
+        var regime = rng.int(0...2)     // 0 silent, 1 comping, 2 lead
+        var regimeSince = 0.0
+
+        func eventsViolation() -> String? {
+            for e in brain.allScheduledEvents {
+                eventsChecked += 1
+                guard e.timeSec.isFinite, e.timeSec >= 0.0, e.durSec.isFinite, e.durSec >= 0.04, (1...127).contains(Int(e.vel)), e.note <= 127,
+                      e.barIdx >= 0, (0...15).contains(e.logicalSlot) || e.logicalSlot == 99, tracks.contains(e.track) else {
+                    return "malformed event \(e)"
+                }
+            }
+            if case .ending(let hit, let stop) = brain.mode {
+                let finale = brain.allScheduledEvents.filter { $0.logicalSlot == 99 }
+                if finale.isEmpty || finale.contains(where: { $0.timeSec != hit }) { return "the ending chord is missing or off its hit time" }
+                if brain.allScheduledEvents.contains(where: { $0.timeSec > hit }) { return "a note is scheduled after the ending hit" }
+                if stop != hit + 2.75 || brain.endingStopTimeSec != stop { return "the ending stop time is inconsistent" }
+            }
+            return nil
+        }
+        func stateViolation() -> String? {
+            let high = brain.highestScheduledBar
+            if high < highest { return "highestScheduledBar went backwards (\(highest) -> \(high))" }
+            highest = high
+            switch brain.mode {
+            case .groove(let tier), .slamIn(let tier):
+                if !(1...3).contains(tier) { return "tier \(tier) is outside 1...3" }
+            case .breakdown(_, let target):
+                if target < 1 || target > high { return "breakdown targets bar \(target), scheduled through \(high)" }
+            default: break
+            }
+            if !(0...3).contains(brain.mode.tier) || !(0...3).contains(brain.prevTier) { return "mode tier outside 0...3" }
+            switch brain.barPhase {
+            case .unscheduled: return "bar phase fell back to unscheduled"
+            case .baselineScheduled(let bar):
+                if bar != high { return "baseline phase names bar \(bar), scheduled through \(high)" }
+            case .overlayCommitted(let bar, let kind):
+                if bar < 1 || bar > high || kind.isEmpty { return "overlay phase names bar \(bar), scheduled through \(high)" }
+            case .ended(let bar):
+                if bar < 0 { return "ended phase names bar \(bar)" }
+            }
+            let ended: Bool
+            if case .ended = brain.barPhase { ended = true } else { ended = false }
+            if ended != brain.endingCompleted { return "the ended phase and the ending mode disagree" }
+            if !brain.phaseNudgeMs.isFinite || abs(brain.phaseNudgeMs) > 10.0 { return "phase nudge \(brain.phaseNudgeMs) ms is outside +/-10" }
+            if let f = frozen, f.mode != brain.mode || f.phase != brain.barPhase || f.events != brain.allScheduledEvents.count || f.decisions != brain.decisions.count {
+                return "the band kept arranging after its ending"
+            }
+            if frozen == nil, brain.endingCompleted {
+                frozen = (brain.mode, brain.barPhase, brain.allScheduledEvents.count, brain.decisions.count)
+                endings += 1
+                return eventsViolation()
+            }
+            return nil
+        }
+
+        while t < Double(totalBars) * brain.barSec, failure == nil {
+            t += rng.double(0.010, 0.045)
+            frames += 1
+            if rng.chance(0.03) { regime = rng.int(0...2); regimeSince = t }
+            let barIdx = Int(t / brain.barSec)
+            var boundary = false
+            if barIdx != lastBar {
+                for done in lastBar..<barIdx {
+                    let lick = (0..<rng.int(0...6)).map { _ in LickNote(slot16: rng.int(0...15), midi: rng.int(40...84), strength: rng.unit()) }
+                    brain.onBarComplete(BarSummary(
+                        barIdx: done, onsetCount: rng.int(0...18), activeRatio: rng.unit(), heldRatio: rng.unit(), meanEnergy: rng.double(0.0, 0.12),
+                        dominantRole: rng.pick(["silent", "comping", "lead"]), accents: (0..<16).map { _ in rng.chance(0.4) ? rng.unit() : 0.0 },
+                        meanOffsetMs: rng.double(-60.0, 60.0), lickNotes: lick, riffSimilarityPrev: rng.unit()))
+                }
+                lastBar = barIdx
+                boundary = true
+            }
+            brain.ensureBarScheduledAhead(forNowJamSec: t)
+            let beat = (t - Double(barIdx) * brain.barSec) / brain.beatSec
+            let activity: PlayerActivityState = regime == 0 ? .silent(sinceSec: regimeSince)
+                : (t - regimeSince > 0.42 && rng.chance(0.7) ? .sustaining(sinceSec: t, lastOnsetSec: regimeSince) : .attacking(lastOnsetSec: regimeSince))
+            let energy = regime == 0 ? rng.double(0.0, 0.002) : rng.double(0.01, 0.12)
+            let pitch: Int? = regime == 2 || rng.chance(0.2) ? rng.int(40...84) : nil
+            let frame = EarFrame(
+                timeSec: t, barIdx: barIdx, beatInBar: beat, slot16: min(15, Int(beat * 4.0)), rmsDb: regime == 0 ? -70.0 : -18.0,
+                fastEnergy: energy, slowEnergy: energy * 0.8, activityState: activity, onset: regime != 0 && rng.chance(0.25),
+                onsetStrength: rng.unit(), brightness: rng.unit(), f0Hz: pitch.map { 440.0 * pow(2.0, Double($0 - 69) / 12.0) } ?? 0.0,
+                f0Midi: pitch, f0Conf: pitch == nil ? 0.0 : rng.unit(), role: ["silent", "comping", "lead"][regime])
+            brain.onFrame(frame, nowJamSec: t, isFinalBarHint: barIdx == totalBars - 1)
+            var cued = false
+            if rng.chance(0.004) { _ = brain.requestNodAnswer(nowJamSec: t); cued = true }
+            if rng.chance(0.003) { _ = brain.requestBreakdown(nowJamSec: t); cued = true }
+            if rng.chance(0.0012) { _ = brain.requestEnding(nowJamSec: t); cued = true }
+            var bad = stateViolation()
+            if bad == nil, boundary || cued { bad = eventsViolation() }
+            modesSeen.insert(brain.mode.modeName)
+            switch brain.barPhase {
+            case .unscheduled: phasesSeen.insert("unscheduled")
+            case .baselineScheduled: phasesSeen.insert("baselineScheduled")
+            case .overlayCommitted: phasesSeen.insert("overlayCommitted")
+            case .ended: phasesSeen.insert("ended")
+            }
+            if let bad { failure = "seq \(seq) \(style.rawValue) \(String(format: "%.1f", bpm)) BPM t=\(String(format: "%.3f", t)): \(bad)" }
+        }
+        if failure == nil, let bad = eventsViolation() { failure = "seq \(seq) at the end of the walk: \(bad)" }
+    }
+    check(failure == nil && modesSeen.count == 6 && phasesSeen.count == 3 && endings > 0,
+          "P3. BandMode / BarSchedulePhase invariants hold over \(sequences) seeded jams (\(frames) frames, \(eventsChecked) event checks, \(endings) endings, modes \(modesSeen.sorted().joined(separator: "/")))"
+          + (failure.map { " -- \($0)" } ?? ""))
+}
+
+/// A random chord spelling from the whole grammar: any root spelling, a quality that may itself begin with an
+/// accidental, an optional slash bass.
+private func randomChordToken(_ rng: inout PropertyRNG) -> String {
+    let letters = ["C", "D", "E", "F", "G", "A", "B"]
+    let accidentals = ["", "", "", "#", "b", "♯", "♭"]
+    let qualities = ["", "", "m", "7", "maj7", "m7", "m7b5", "dim", "dim7", "aug", "+", "sus2", "sus4", "7sus4", "6", "m6", "9", "m9",
+                     "maj9", "13", "7b9", "7#9", "7alt", "5", "2", "add9", "6/9", "mMaj7", "ø", "°7", "maj7#11", "m11", "7#5", "M7", "-7",
+                     "△7", "7(b9#11)", "(b5)", "b5", "#5", "b9", "#11", "+5", "m(maj7)", "13(#11)", "min7", "major7", "7+"]
+    var token = rng.pick(letters) + rng.pick(accidentals) + rng.pick(qualities)
+    if rng.chance(0.2) { token += "/" + rng.pick(letters) + rng.pick(accidentals) }
+    return token
+}
+
+private func testChartTransposeProperties(_ check: (Bool, String) -> Void) {
+    let sharps = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"]
+    let flats = ["C", "Db", "D", "Eb", "E", "F", "Gb", "G", "Ab", "A", "Bb", "B"]
+    func shifted(_ pcs: [Int], _ n: Int) -> Set<Int> { Set(pcs.map { ((($0 + n) % 12) + 12) % 12 }) }
+    /// What transposition must preserve: bar count, split structure, and every chord's pitch-class content moved by `n`.
+    func mismatch(_ a: ChordChart, _ b: ChordChart, _ n: Int) -> String? {
+        guard a.bars.count == b.bars.count else { return "bar count \(a.bars.count) -> \(b.bars.count)" }
+        for (i, (x, y)) in zip(a.bars, b.bars).enumerated() {
+            guard (x.second == nil) == (y.second == nil) else { return "bar \(i + 1) changed its split" }
+            for (p, q) in [(x.first, y.first)] + (x.second.flatMap { s in y.second.map { [(s, $0)] } } ?? []) {
+                let pv = p.voiced(), qv = q.voiced()
+                guard q.rootPC == ((p.rootPC + n) % 12 + 12) % 12, q.bassPC == ((p.bassPC + n) % 12 + 12) % 12, q.quality == p.quality,
+                      Set(q.scalePCs) == shifted(p.scalePCs, n), shifted(qv.chordA, 0) == shifted(pv.chordA, n),
+                      shifted(qv.chordB, 0) == shifted(pv.chordB, n) else {
+                    return "bar \(i + 1): \(p.rawSymbol) -> \(q.rawSymbol) is not the same chord \(n) semitones away"
+                }
+            }
+        }
+        return nil
+    }
+    let cases = 600
+    var failure: String? = nil
+    var transposed = 0, chords = 0
+    for seq in 0..<cases where failure == nil {
+        var rng = PropertyRNG(seed: 0xC4A2_0000 + UInt64(seq))
+        var bars: [String] = []
+        for i in 0..<rng.int(1...16) {
+            if i > 0, rng.chance(0.12) { bars.append("%") }
+            else if rng.chance(0.25) { bars.append(randomChordToken(&rng) + rng.pick([" ", "  ", ", "]) + randomChordToken(&rng)) }
+            else { bars.append(randomChordToken(&rng)) }
+        }
+        let piped = bars.contains { $0.contains(" ") } || rng.chance(0.7)
+        var spec = piped ? bars.joined(separator: rng.pick([" | ", "|", " |\n"])) : bars.joined(separator: rng.pick([" ", ", ", "\t"]))
+        if piped, rng.chance(0.3) { spec = "| " + spec + " |" }
+        guard let original = ChordChart.parse(spec) else {
+            failure = "case \(seq): generated chart does not parse: \(spec)"
+            break
+        }
+        chords += original.bars.reduce(0) { $0 + ($1.second == nil ? 1 : 2) }
+        for n in [rng.int(1...11), -rng.int(1...11), rng.pick([0, 12, -12, 24])] {
+            let names = rng.chance(0.5) ? sharps : flats
+            guard let up = ChordChart.transposing(spec, bySemitones: n, spelling: names), let moved = ChordChart.parse(up) else {
+                failure = "case \(seq): \(n > 0 ? "+" : "")\(n) made an unparseable chart from: \(spec)"
+                break
+            }
+            if let bad = mismatch(original, moved, n) { failure = "case \(seq) \(n > 0 ? "+" : "")\(n): \(bad) [\(spec)] -> [\(up)]"; break }
+            guard let down = ChordChart.transposing(up, bySemitones: -n, spelling: rng.chance(0.5) ? sharps : flats),
+                  let back = ChordChart.parse(down) else {
+                failure = "case \(seq): \(n > 0 ? "+" : "")\(n) then back made an unparseable chart from: \(spec)"
+                break
+            }
+            if let bad = mismatch(original, back, 0) { failure = "case \(seq) \(n > 0 ? "+" : "")\(n) round trip: \(bad) [\(spec)] -> [\(up)] -> [\(down)]"; break }
+            if ChordChart.transposing(spec, bySemitones: n + 12, spelling: names) != up { failure = "case \(seq): +12 is not an identity on \(spec)"; break }
+            transposed += 1
+        }
+    }
+    check(failure == nil,
+          "P4. ChordChart transpose +N / -N round-trips pitch-class sets and bar structure over \(cases) seeded charts (\(chords) chords, \(transposed) round trips)"
+          + (failure.map { " -- \($0)" } ?? ""))
+}
+
+private func testChartParserFuzz(_ check: (Bool, String) -> Void) {
+    let alphabet = Array("ABCDEFGabcdefgmM#b♯♭7965134210|%/ ,()+-°ø△∆susdimaugjadlt\n\t")
+    let exotic: [Unicode.Scalar] = ["\u{0}", "\u{7F}", "\u{200B}", "\u{200D}", "\u{202E}", "\u{FEFF}", "\u{301}", "\u{20DD}", "\u{2028}", "\u{FFFD}",
+                                    "\u{1F3B8}", "\u{1D11E}", "\u{E0001}", "\u{10FFFF}", "\u{FF5C}", "\u{266F}", "\u{266D}", "\u{1D12A}", "\u{85}", "\u{A0}"]
+    let pathological = [
+        "", " ", "|", "||||", "%", "% | %", "| % |", "C |", "| C", "C | | D", "C D E | F", "C,,D", "C/", "/C", "C//E", "C/E/G", "C6/9/E", "H7",
+        "C(", "C)", "C)(", "C((7))", "Cmaj", "Cm(maj)", "Csus", "C7alt9", "c", "cb", "CB", "C##", "Cbb", "C#b", "C♯♭", "C\u{301}7", "🎸 | 🎸",
+        String(repeating: "|", count: 1000), String(repeating: "C | ", count: 400), String(repeating: "C ", count: 400),
+        String(repeating: "%", count: 5000), "C" + String(repeating: "(", count: 4000), "C" + String(repeating: "()", count: 4000),
+        "C" + String(repeating: "b9#11", count: 3000), String(repeating: " ", count: 20000), String(repeating: "\n", count: 5000),
+        String(repeating: "C/", count: 3000) + "E", String(repeating: "Cmaj7#11/F# ", count: 256), "C\u{0}7 | D", "C\r\nD\r\n| E", "C\u{2028}| D |",
+        String(repeating: "\u{301}", count: 3000), String(repeating: "A\u{200D}", count: 2000), "C7" + String(repeating: "add9", count: 2000)]
+    let sharps = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"]
+    var failure: String? = nil
+    var parsed = 0, total = 0
+    let started = Date()
+    func exercise(_ spec: String, _ label: String) {
+        total += 1
+        _ = ChordSymbol.parse(spec)
+        _ = ChordSymbol.splitSlashBass(spec)
+        let moved = ChordChart.transposing(spec, bySemitones: 1 + total % 11, spelling: sharps)
+        guard let chart = ChordChart.parse(spec) else {
+            if moved != nil { failure = failure ?? "\(label): transposed a chart that does not parse" }
+            return
+        }
+        parsed += 1
+        var bad: String? = nil
+        if !(1...256).contains(chart.bars.count) { bad = "\(chart.bars.count) bars" }
+        for bar in chart.bars {
+            for chord in [bar.first] + (bar.second.map { [$0] } ?? []) {
+                let voiced = chord.voiced()
+                if !(0..<12).contains(chord.rootPC) || !(0..<12).contains(chord.bassPC) || chord.scalePCs.isEmpty
+                    || !chord.scalePCs.allSatisfy((0..<12).contains) || voiced.chordA.isEmpty
+                    || !(voiced.chordA + voiced.chordB).allSatisfy((0...127).contains) || !(0...127).contains(chord.bassRootMidi) {
+                    bad = "chord \(chord.rawSymbol.prefix(24)) has pitches out of range"
+                }
+            }
+        }
+        if chart.bar(at: -1) != chart.bars[chart.bars.count - 1] || chart.bar(at: chart.bars.count) != chart.bars[0] { bad = "bar(at:) does not wrap" }
+        if ChordChart.parse(chart.summaryString)?.bars != chart.bars { bad = "its summary string does not parse back to the same bars" }
+        if moved == nil { bad = "a valid chart could not be transposed" }
+        if let bad { failure = failure ?? "\(label): \(bad)" }
+    }
+    for (i, spec) in pathological.enumerated() { exercise(spec, "pathological #\(i)") }
+    for seq in 0..<600 {
+        var rng = PropertyRNG(seed: 0xF022_0000 + UInt64(seq))
+        var spec = ""
+        switch seq % 3 {
+        case 0:     // chart-alphabet soup
+            for _ in 0..<rng.int(0...60) { spec.append(rng.pick(alphabet)) }
+        case 1:     // a valid chart with random characters dropped, doubled or replaced
+            var chars = Array((0..<rng.int(1...12)).map { _ in randomChordToken(&rng) }.joined(separator: " | "))
+            for _ in 0..<rng.int(1...6) where !chars.isEmpty {
+                let at = rng.int(0...(chars.count - 1))
+                switch rng.int(0...3) {
+                case 0: chars.remove(at: at)
+                case 1: chars.insert(chars[at], at: at)
+                case 2: chars[at] = rng.pick(alphabet)
+                default: chars.insert(Character(rng.pick(exotic)), at: at)
+                }
+            }
+            spec = String(chars)
+        default:    // arbitrary Unicode: combining marks, bidi controls, astral planes, look-alike bars and accidentals
+            var scalars = String.UnicodeScalarView()
+            for _ in 0..<rng.int(1...80) {
+                if rng.chance(0.35) { scalars.append(rng.pick(exotic)) }
+                else if rng.chance(0.5) { scalars.append(rng.pick(alphabet).unicodeScalars.first ?? "C") }
+                else if let scalar = Unicode.Scalar(UInt32(rng.int(0...0x10FFFF))) { scalars.append(scalar) }
+            }
+            spec = String(scalars)
+        }
+        exercise(spec, "fuzz seed \(seq)")
+    }
+    let elapsed = Date().timeIntervalSince(started)
+    check(failure == nil && elapsed < 20.0 && parsed > 0,
+          "P5. Chart parser survives \(total) adversarial / Unicode inputs with no crash or hang (\(parsed) parsed and re-validated, \(String(format: "%.2f", elapsed)) s)"
+          + (failure.map { " -- \($0)" } ?? ""))
 }

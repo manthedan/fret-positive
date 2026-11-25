@@ -1,9 +1,8 @@
 import Foundation
 import Accelerate
 
-// MARK: - Native Swift/Accelerate Streaming Port of JIT-MPE S-s1 (86k params, MIT License)
-// Original model & weights: Yoshiyuki Kobayashi (2026), https://github.com/Frieve-A/jit-mpe
-// Runs causal 20 ms streaming frames with zero Python/PyTorch dependencies using Apple vDSP!
+// Streaming Swift/Accelerate port of JIT-MPE S-s1 (86k params, MIT licence).
+// Model and weights: Yoshiyuki Kobayashi (2026), https://github.com/Frieve-A/jit-mpe
 
 final class JITMPECore {
     static let numNotes = 88   // MIDI 21 (A0) ... 108 (C8)
@@ -19,7 +18,6 @@ final class JITMPECore {
     private static let harmonicBands: [Int] = harmonics.map { 1 + Int(floor(36.0 * log2($0) + 0.5)) }
     private static let offsets = [0, 1, -1, 2, -2, 5, -5, 7, -7, 12, -12, 19, -19, 24, -24]
 
-    // Frontend (asymmetric causal 2-window FFT -> 300 log-freq bands)
     let sampleRate: Double
     let hopSize: Int // 20 ms (960 @ 48kHz, 882 @ 44.1kHz)
     private let winLen0: Int
@@ -30,23 +28,18 @@ final class JITMPECore {
     private let log2n1: vDSP_Length
     private let fft0: FFTSetup
     private let fft1: FFTSetup
-    // Each asymmetric window is pre-scaled by 0.5 (see `makeAsymWindow`) and stored split into its even and odd
-    // samples: the FFT wants its input de-interleaved, so the audio is split first and windowed in place.
     private let winEven0: [Float]
     private let winOdd0: [Float]
     private let winEven1: [Float]
     private let winOdd1: [Float]
 
-    /// Sparse triangular log-frequency filterbank in CSR form: band `k` is the dot product of
-    /// `weights[weightOffset[k] ..< weightOffset[k + 1]]` with the magnitude spectrum starting at `startBin[k]`.
-    /// Each band's weights are zero-padded to a multiple of 8 so the dot product is a plain SIMD8 loop (the
-    /// magnitude buffers carry `LogBandBank.padding` spare floats for the last band's overhang).
+    /// CSR triangular filterbank: band k = weights[weightOffset[k] ..< weightOffset[k + 1]] · magnitudes from startBin[k].
+    /// Weights are zero-padded to a multiple of 8 for a plain SIMD8 loop (magnitude buffers carry `padding` spare floats).
     private struct LogBandBank {
         static let padding = 8
         var startBin: [Int] = []
         var weightOffset: [Int] = [0]
         var weights: [Float] = []
-        /// One past the highest spectrum bin any band weights; magnitudes above it are never computed.
         var binCount = 0
 
         mutating func append(startBin bin: Int, weights ws: [Float]) {
@@ -60,9 +53,8 @@ final class JITMPECore {
     private let bank0: LogBandBank
     private let bank1: LogBandBank
 
-    // Causal audio history as a mirrored ring: every sample is stored at `i` and `i + audioHistCap`, so the
-    // newest `audioHistCap` samples are always one contiguous run ending at `audioHead + audioHistCap`
-    // (a 20 ms push costs two short copies instead of sliding the whole 64 KB history).
+    // Mirrored ring: every sample is stored at i and i + audioHistCap, so the newest audioHistCap samples are always
+    // one contiguous run ending at audioHead + audioHistCap.
     private var audioRing: [Float]
     private var audioHead = 0
     private let audioHistCap: Int
@@ -70,11 +62,8 @@ final class JITMPECore {
     private var real1: [Float]; private var imag1: [Float]; private var mag1: [Float]
     private var featBuf = [Float](repeating: 0, count: 2 * numBands)
 
-    // Loaded Float32 model weights (from jit_mpe_s1.bin).
-    //
-    // Every `…Left` matrix is the constant left operand of a `multiply` call, kept in the layout that call wants
-    // (see `leftOperand`). Depthwise kernels are stored one [3 (time), 8] block per channel: 7 frequency taps
-    // plus a zero pad.
+    // Every `…Left` matrix is the constant left operand of `multiply`, in the layout `leftOperand` gives it.
+    // Depthwise kernels are one [3 (time), 8] block per channel: 7 frequency taps and a zero pad.
     private let affineMean: [Float]      // [2, 300]
     private let affineInvStd: [Float]    // [2, 300]
     private let l0Left: [Float]          // 3 x [24, 42]: the stem kernel against `stemCols`, one per `ringPhase`
@@ -105,16 +94,9 @@ final class JITMPECore {
     private let onsetBiasT: [Float]      // [3, 88]
     let calibrationBias: [Float]         // [88, 5]
 
-    // Streaming recurrent state (zero-initialized).
-    //
-    // Every conv layer needs its input at frames t-2, t-1 and t, kept in three slots per layer; advancing time is
-    // one `ringPhase` rotation — no copies, no allocations.
-    //
-    // Layer 0 (the full 3x7 stem conv) is one matrix product against `stemCols`: its 42 rows are the three
-    // frames' two feature rows, each at the seven frequency shifts of the kernel (zero where a shift runs off
-    // the band edge), so a frame only writes its own 14 rows. Layers 1..7 keep [24, 300] slots in `convRing`,
-    // each layer writing its output straight into the next layer's slot for frame t; the tower's final output
-    // [24, 300] lives in one extra slot at `towerOut`.
+    // Each conv layer keeps its input at frames t-2, t-1 and t in three slots; advancing time is one `ringPhase` rotation.
+    // Layer 0 is one matrix product against `stemCols` (42 rows: 3 frames x 2 features x 7 frequency shifts).
+    // Layers 1..7 write straight into the next layer's slot in `convRing`; the tower output sits at `towerOut`.
     private static let stemTaps = 7
     private static let stemSlot = 2 * stemTaps * numBands
     private static let towerSlot = stemC * numBands
@@ -124,12 +106,8 @@ final class JITMPECore {
     private var ringPhase = 0   // which of the three slots holds frame t
     private var gruHT = [Float](repeating: 0, count: encD * numNotes)
 
-    // Preallocated scratch buffers (zero hot-path allocations!).
-    //
-    // The note encoder works in a note-LAST layout: every per-note tensor is stored [feature, note] (suffix `T`).
-    // A PyTorch `Linear` is then literally `W · X` with the constant weight on the left, so no matrix is ever
-    // transposed per frame, and every per-note loop (biases, LayerNorm, GRU gates, onset head) runs across the
-    // 88 notes of one contiguous row.
+    // Note-last layout: per-note tensors are stored [feature, note] (suffix `T`), so a PyTorch Linear is `W · X` with
+    // the constant weight on the left and every per-note loop runs along one contiguous 88-note row.
     private static let phaseBands = numBands / 3
     private var dwOut = [Float](repeating: 0, count: stemC * numBands)
     private var pwOut = [Float](repeating: 0, count: stemC * numBands)
@@ -149,14 +127,12 @@ final class JITMPECore {
     private(set) var presenceLogits = [Float](repeating: 0, count: numNotes * numDelays)
     private(set) var onsetProbs = [Float](repeating: 0, count: numNotes * numOnsetDelays)
 
-    /// One contiguous run of floats inside a precomputed gather plan (offsets in floats).
     private struct Span {
         let dst: Int
         let src: Int
         let count: Int
     }
 
-    /// Output bands `start ..< end` of a conv row all see frequency taps `firstTap ... lastTap` in range.
     private struct TapRun {
         let start: Int
         var end: Int
@@ -165,7 +141,6 @@ final class JITMPECore {
     }
 
     #if JITMPE_PROFILE
-    /// Per-stage wall-clock accumulators for `evals/bench_hotpaths.swift` (only in -DJITMPE_PROFILE builds).
     static let stageNames = ["Frontend (FFT0+FFT1+Bank)", "L0 Conv", "L1-7 Depthwise", "L1-7 Pointwise",
                              "Harmonic Gather", "Interval+LayerNorm", "GRU", "Presence+Onset Heads"]
     var stageNanos = [UInt64](repeating: 0, count: 8)
@@ -198,8 +173,6 @@ final class JITMPECore {
     }
 
     init?(sampleRate: Double = 48000.0, weightsURL: URL? = JITMPECore.resolveWeightsURL()) {
-        // The frontend sizes its windows from the rate: a zero, negative, NaN or absurd device rate must fail
-        // the init (the tracker then runs DSP-only) instead of trapping on a nonsensical buffer size.
         guard sampleRate >= 8000.0 && sampleRate <= 384000.0 else { return nil }
         guard let url = weightsURL,
               let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
@@ -208,7 +181,6 @@ final class JITMPECore {
               let data = try? Data(contentsOf: url), data.count >= 12 else {
             return nil
         }
-        // Check header "JMPE", version=1, floatCount
         guard data[0] == 0x4A, data[1] == 0x4D, data[2] == 0x50, data[3] == 0x45 else {
             return nil
         }
@@ -224,7 +196,7 @@ final class JITMPECore {
         let gather = Self.harmonicBands.count * C * D + D + N * D
         let interval = Self.offsets.count * D * R + R + D * R + 3 * D
         let gru = 2 * (3 * D * D + 3 * D)
-        let presence = Self.numDelays * (D + 1 + 2 * N) // includes calibration
+        let presence = Self.numDelays * (D + 1 + 2 * N)
         let onset = N * Self.numOnsetDelays * (D + 1)
         let expectedTotalFloats = affine + stem + tower + gather + interval + gru + presence + onset
         guard Int(totalFloats) >= expectedTotalFloats else { return nil }
@@ -240,7 +212,6 @@ final class JITMPECore {
             return slice
         }
 
-        // The row loops below walk the 88 notes in SIMD8 steps, and the harmonic gather splits the bands 12 at a time.
         precondition(N % 8 == 0 && Self.numBands % 12 == 0, "JITMPECore: unsupported note / band count")
 
         self.affineMean = take(2 * Self.numBands)
@@ -283,7 +254,6 @@ final class JITMPECore {
         let gatherBias = take(D)
         var gatherPlan: [Span] = []
         for (k, band) in Self.harmonicBands.enumerated() {
-            // Band 3p + band_k is entry (p + q0) of phase `phase` once the tower is split into every-third-band rows.
             let phase = ((band % 3) + 3) % 3
             let q0 = (band - phase) / 3
             let pLo = max(0, -q0), pHi = min(N, Self.phaseBands - q0)
@@ -300,9 +270,8 @@ final class JITMPECore {
         }
         self.gatherBiasT = gBiasT
 
-        // Interval aggregation. File layout [15 · 64, 16]: m[p, r] = Σ_k Σ_d v[p + offsets[k], d] · W[k·64 + d, r].
-        // Projecting every note once through all 15 offset blocks ([240, 64] · vT) and then summing the shifted
-        // rows gives the same result without materialising the [88, 960] neighbourhood matrix.
+        // Interval aggregation, file layout [15 · 64, 16]: m[p, r] = Σ_k Σ_d v[p + offsets[k], d] · W[k·64 + d, r]. Projecting
+        // each note once through all 15 offset blocks, then summing shifted rows, avoids the [88, 960] neighbourhood matrix.
         let intervalW = take(Self.offsets.count * D * R)
         var intervalNatural = [Float](repeating: 0, count: Self.offsets.count * R * D)
         for k in 0..<Self.offsets.count {
@@ -336,7 +305,6 @@ final class JITMPECore {
         self.presLeft = Self.leftOperand(take(Self.numDelays * D), rows: Self.numDelays, inner: D)
         let presBias = take(Self.numDelays), presNoteBias = take(N * Self.numDelays)
         self.presBiasFull = (0..<(N * Self.numDelays)).map { presBias[$0 % Self.numDelays] + presNoteBias[$0] }
-        // Stored as [88, 64, 3]; regrouping to [64, 3, 88] turns each onset logit into a running sum across notes.
         let K = Self.numOnsetDelays
         let onsetW = take(N * D * K)
         var onsetWT = [Float](repeating: 0, count: onsetW.count)
@@ -349,7 +317,6 @@ final class JITMPECore {
         onsetBiasT = Self.transpose(take(N * K), rows: N, cols: K)
         self.calibrationBias = take(N * Self.numDelays)
 
-        // Frontend setup (asymmetric windows matching jit_mpe/frontend.py at native sampleRate!)
         self.sampleRate = sampleRate
         self.hopSize = Int((0.020 * sampleRate).rounded())
 
@@ -367,8 +334,7 @@ final class JITMPECore {
                 let v = 0.5 * (1.0 + cos(Double.pi * (Double(i) + 0.5) / Double(nf)))
                 w[nr + i] = Float(v); sum += v
             }
-            // The extra 0.5 undoes vDSP_fft_zrip's 2x scaling (to match torch.fft.rfft); folding it into the window
-            // is exact (a power of two) and saves two full-spectrum scaling passes per frame.
+            // The extra 0.5 undoes vDSP_fft_zrip's 2x scaling (matching torch.fft.rfft); folded into the window it is exact.
             let inv = Float(1.0 / max(sum, 1e-9))
             for i in 0..<n { w[i] = w[i] * inv * 0.5 }
             var nfft = 1
@@ -378,7 +344,6 @@ final class JITMPECore {
 
         let (w0, nf0) = makeAsymWindow(ms: 4096.0 / 48.0, fallMs: 10.0)
         let (w1, nf1) = makeAsymWindow(ms: 16384.0 / 48.0, fallMs: 20.0)
-        // Even / odd samples of a window, both (n + 1) / 2 long (an odd-length window's odd half ends in a zero).
         func evenOdd(_ w: [Float]) -> ([Float], [Float]) {
             let pairs = (w.count + 1) / 2
             return ((0..<pairs).map { w[2 * $0] }, (0..<pairs).map { 2 * $0 + 1 < w.count ? w[2 * $0 + 1] : 0 })
@@ -387,8 +352,9 @@ final class JITMPECore {
         (self.winEven1, self.winOdd1) = evenOdd(w1); self.winLen1 = w1.count; self.nfft1 = nf1
         self.log2n0 = vDSP_Length(log2(Double(nf0)))
         self.log2n1 = vDSP_Length(log2(Double(nf1)))
-        self.fft0 = vDSP_create_fftsetup(self.log2n0, FFTRadix(kFFTRadix2))!
-        self.fft1 = vDSP_create_fftsetup(self.log2n1, FFTRadix(kFFTRadix2))!
+        guard let f0 = vDSP_create_fftsetup(self.log2n0, FFTRadix(kFFTRadix2)) else { return nil }
+        guard let f1 = vDSP_create_fftsetup(self.log2n1, FFTRadix(kFFTRadix2)) else { vDSP_destroy_fftsetup(f0); return nil }
+        self.fft0 = f0; self.fft1 = f1
 
         func makeLogFreqBank(nfft: Int) -> LogBandBank {
             let halfBins = nfft / 2 + 1
@@ -444,17 +410,12 @@ final class JITMPECore {
         vDSP_destroy_fftsetup(fft1)
     }
 
-    // MARK: Init-time weight layout helpers
-
-    /// Row-major [rows, cols] -> row-major [cols, rows].
     private static func transpose(_ src: [Float], rows: Int, cols: Int) -> [Float] {
         var dst = [Float](repeating: 0, count: rows * cols)
         vDSP_mtrans(src, 1, &dst, 1, vDSP_Length(cols), vDSP_Length(rows))
         return dst
     }
 
-    /// True when `multiply` runs on BLAS (`cblas_sgemm` from the -DACCELERATE_NEW_LAPACK headers, macOS 13.3+);
-    /// otherwise it runs on `vDSP_mmul`, which every build and OS has.
     private static var usesBLAS: Bool {
         #if ACCELERATE_NEW_LAPACK
         if #available(macOS 13.3, *) { return true }
@@ -462,15 +423,12 @@ final class JITMPECore {
         return false
     }
 
-    /// Lays out a constant [rows, inner] weight matrix as the left operand `multiply` expects. BLAS reads it
-    /// column-contiguous (i.e. its transpose, stored row-major), which lets `cblas_sgemm` run without packing
-    /// either operand into a temporary heap workspace; `vDSP_mmul` takes the matrix as written.
+    /// BLAS reads the matrix column-contiguous (its transpose, row-major), so `cblas_sgemm` needs no packing workspace;
+    /// `vDSP_mmul` takes it as written.
     private static func leftOperand(_ natural: [Float], rows: Int, inner: Int) -> [Float] {
         usesBLAS ? transpose(natural, rows: rows, cols: inner) : natural
     }
 
-    /// Splits the 300 output bands of a dilated 7-tap conv row into runs with the same in-range taps
-    /// (tap `kf` reads band `f + (kf - 3)·dilation`; the row is zero-padded in frequency).
     private static func makeTapRuns(dilation d: Int) -> [TapRun] {
         var runs: [TapRun] = []
         for f in 0..<numBands {
@@ -495,19 +453,15 @@ final class JITMPECore {
         for i in 0..<onsetProbs.count { onsetProbs[i] = 0 }
     }
 
-    /// Push exactly `hopSize` (20 ms) new mono Float32 samples and run one causal streaming inference step!
-    /// Populates `presenceLogits [88 * 5]` and `onsetProbs [88 * 3]`. Allocation-free.
     func stepAudioFrame(_ hopSamples: UnsafeBufferPointer<Float>) {
         markStage()
         pushAudio(hopSamples)
-        // Window 0 (85.3ms, 10ms fall)
         computeWindowBands(
             winLen: winLen0, nfft: nfft0, log2n: log2n0, fft: fft0,
             winEven: winEven0, winOdd: winOdd0, bank: bank0,
             real: &real0, imag: &imag0, mag: &mag0,
             outOffset: 0
         )
-        // Window 1 (341.3ms, 20ms fall)
         computeWindowBands(
             winLen: winLen1, nfft: nfft1, log2n: log2n1, fft: fft1,
             winEven: winEven1, winOdd: winOdd1, bank: bank1,
@@ -523,9 +477,9 @@ final class JITMPECore {
         let h = min(hopSamples.count, cap)
         guard h > 0, let src = hopSamples.baseAddress else { return }
         let head = audioHead
-        let first = min(h, cap - head)   // samples that fit before the ring wraps
+        let first = min(h, cap - head)
         audioRing.withUnsafeMutableBufferPointer { ring in
-            let base = ring.baseAddress!
+            guard let base = ring.baseAddress else { return }
             (base + head).update(from: src, count: first)
             (base + head + cap).update(from: src, count: first)
             if first < h {
@@ -545,23 +499,22 @@ final class JITMPECore {
         let halfN = nfft / 2
         let pairs = (winLen + 1) / 2
         let startIdx = audioHead + audioHistCap - winLen   // newest `winLen` samples, contiguous in the mirrored ring
-        let bins = min(halfN, bank.binCount)                // magnitudes above the top band are never read
+        let bins = min(halfN, bank.binCount)
         real.withUnsafeMutableBufferPointer { rp in
             imag.withUnsafeMutableBufferPointer { ip in
-                let re = rp.baseAddress!, im = ip.baseAddress!
+                guard let re = rp.baseAddress, let im = ip.baseAddress else { return }
                 var split = DSPSplitComplex(realp: re, imagp: im)
-                // De-interleave the newest samples straight into the FFT's split-complex input, then window each
-                // half in place. (For an odd `winLen` the last pair's second sample is the ring's wrap-around
-                // neighbour; its window weight is the zero pad.)
                 audioRing.withUnsafeBufferPointer { ring in
-                    let audio = ring.baseAddress! + startIdx
+                    guard let ringBase = ring.baseAddress else { return }
+                    let audio = ringBase + startIdx
                     winEven.withUnsafeBufferPointer { we in
                         winOdd.withUnsafeBufferPointer { wo in
+                            guard let evenWin = we.baseAddress, let oddWin = wo.baseAddress else { return }
                             var i = 0
                             while i &+ 8 <= pairs {
                                 let x = Self.load16(audio + 2 &* i)
-                                Self.store(x.evenHalf * Self.load8(we.baseAddress! + i), to: re + i)
-                                Self.store(x.oddHalf * Self.load8(wo.baseAddress! + i), to: im + i)
+                                Self.store(x.evenHalf * Self.load8(evenWin + i), to: re + i)
+                                Self.store(x.oddHalf * Self.load8(oddWin + i), to: im + i)
                                 i &+= 8
                             }
                             while i < pairs {
@@ -576,7 +529,6 @@ final class JITMPECore {
                     (re + pairs).update(repeating: 0, count: halfN - pairs)
                     (im + pairs).update(repeating: 0, count: halfN - pairs)
                 }
-                // vDSP_fft_zrip's 2x scaling is already undone by the half-scaled window.
                 vDSP_fft_zrip(fft, &split, 1, log2n, FFTDirection(FFT_FORWARD))
                 let dc = abs(re[0])
                 let nyq = abs(im[0])   // zrip packs the Nyquist bin into imag[0]
@@ -585,14 +537,15 @@ final class JITMPECore {
                 if bank.binCount > halfN { mag[halfN] = nyq }
             }
         }
-        // 300 log-frequency bands: band energy = sparse triangle · magnitude, then log1p(10000 · energy).
         featBuf.withUnsafeMutableBufferPointer { fp in
-            let out = fp.baseAddress! + outOffset
+            guard let featBase = fp.baseAddress else { return }
+            let out = featBase + outOffset
             mag.withUnsafeBufferPointer { mp in
                 bank.weights.withUnsafeBufferPointer { wp in
+                    guard let weightBase = wp.baseAddress, let magBase = mp.baseAddress else { return }
                     for k in 0..<Self.numBands {
-                        var w = wp.baseAddress! + bank.weightOffset[k], m = mp.baseAddress! + bank.startBin[k]
-                        let end = wp.baseAddress! + bank.weightOffset[k + 1]
+                        var w = weightBase + bank.weightOffset[k], m = magBase + bank.startBin[k]
+                        let end = weightBase + bank.weightOffset[k + 1]
                         var sum = SIMD8<Float>.zero
                         while w < end {
                             sum.addProduct(Self.load8(m), Self.load8(w))
@@ -611,7 +564,6 @@ final class JITMPECore {
         }
     }
 
-    /// Runs one causal neural step on precomputed `[2, 300]` frontend features (exposed for exact PyTorch parity tests!).
     func stepFeatures(_ x2: [Float]) {
         precondition(x2.count >= 2 * Self.numBands, "stepFeatures expects [2, 300] frontend features")
         runConvTower(x2)
@@ -624,8 +576,6 @@ final class JITMPECore {
         readOutHeads()
         lap(7)
     }
-
-    // MARK: SIMD load / store (unaligned; raw access to Float storage)
 
     @inline(__always) private static func load4(_ p: UnsafePointer<Float>) -> SIMD4<Float> {
         UnsafeRawPointer(p).loadUnaligned(as: SIMD4<Float>.self)
@@ -646,13 +596,10 @@ final class JITMPECore {
         UnsafeMutableRawPointer(p).storeBytes(of: v, as: SIMD16<Float>.self)
     }
 
-    /// `max(v, 0)` as one compare + select. (The generic `pointwiseMax` compiles to a far slower lane-by-lane
-    /// sequence on this toolchain.)
+    /// One compare + select: the generic `pointwiseMax` compiles to a slow lane-by-lane sequence on this toolchain.
     @inline(__always) private static func relu(_ v: SIMD4<Float>) -> SIMD4<Float> { v.replacing(with: SIMD4<Float>.zero, where: v .< SIMD4<Float>.zero) }
     @inline(__always) private static func relu(_ v: SIMD8<Float>) -> SIMD8<Float> { v.replacing(with: SIMD8<Float>.zero, where: v .< SIMD8<Float>.zero) }
     @inline(__always) private static func relu(_ v: SIMD16<Float>) -> SIMD16<Float> { v.replacing(with: SIMD16<Float>.zero, where: v .< SIMD16<Float>.zero) }
-
-    // MARK: Conv tower — Conv2d(2 -> 24, 3x7) stem + 7 separable dilated residual layers
 
     private func runConvTower(_ x2: [Float]) {
         let F = Self.numBands
@@ -660,24 +607,24 @@ final class JITMPECore {
         let slot = Self.towerSlot
         let dilations = Self.dilations
 
-        // Rotate time: the slot that held frame t-3 becomes frame t.
         ringPhase = (ringPhase + 1) % 3
         let cur = ringPhase, prev1 = (ringPhase + 2) % 3, prev2 = (ringPhase + 1) % 3
 
-        // 1) Affine standardisation [2, 300] into this frame's unshifted rows of `stemCols`, then its shifted copies
-        //    (row (channel, kf) holds band f + kf - 3 at f; the off-edge ends keep their zeros).
         let taps = Self.stemTaps
         stemCols.withUnsafeMutableBufferPointer { cols in
-            let frame = cols.baseAddress! + cur * Self.stemSlot
+            guard let colBase = cols.baseAddress else { return }
+            let frame = colBase + cur * Self.stemSlot
             for channel in 0..<2 {
                 let centre = frame + (channel * taps + taps / 2) * F
                 x2.withUnsafeBufferPointer { x in
                     affineMean.withUnsafeBufferPointer { mean in
-                        vDSP_vsub(mean.baseAddress! + channel * F, 1, x.baseAddress! + channel * F, 1, centre, 1, vDSP_Length(F))
+                        guard let meanBase = mean.baseAddress, let inBase = x.baseAddress else { return }
+                        vDSP_vsub(meanBase + channel * F, 1, inBase + channel * F, 1, centre, 1, vDSP_Length(F))
                     }
                 }
                 affineInvStd.withUnsafeBufferPointer { invStd in
-                    vDSP_vmul(centre, 1, invStd.baseAddress! + channel * F, 1, centre, 1, vDSP_Length(F))
+                    guard let invStdBase = invStd.baseAddress else { return }
+                    vDSP_vmul(centre, 1, invStdBase + channel * F, 1, centre, 1, vDSP_Length(F))
                 }
                 for kf in 0..<taps where kf != taps / 2 {
                     let shift = kf - taps / 2, first = max(0, -shift)
@@ -685,37 +632,35 @@ final class JITMPECore {
                 }
             }
         }
-        // 2) Layer 0: Conv2d(2 -> 24, kernel=(3,7), pad=(0,3)) as l0Left[phase] [24, 42] @ stemCols [42, 300]
         Self.multiply(l0Left, at: cur * C * 6 * taps, stemCols, into: &pwOut, rows: C, columns: F, inner: 6 * taps)
 
         convRing.withUnsafeMutableBufferPointer { ringBuf in
-            let ring = ringBuf.baseAddress!
+            guard let ring = ringBuf.baseAddress else { return }
 
-            // ... + bias, ReLU -> layer 1's slot for frame t
             pwOut.withUnsafeBufferPointer { stem in
+                guard let stemBase = stem.baseAddress else { return }
                 for oc in 0..<C {
-                    Self.biasReLU(stem.baseAddress! + oc * F, bias: l0Bias[oc], into: ring + cur * slot + oc * F, count: F)
+                    Self.biasReLU(stemBase + oc * F, bias: l0Bias[oc], into: ring + cur * slot + oc * F, count: F)
                 }
             }
             lap(1)
 
-            // 3) Layers 1..7: Separable(C=24, dilation d) + residual h = h + ReLU(y)
             for l in 1...7 {
                 let base = ring + (l - 1) * 3 * slot
                 let input = base + cur * slot
                 let output = l < 7 ? base + (3 + cur) * slot : ring + Self.towerOut
                 let dilation = dilations[l]
 
-                // Depthwise 3x7 with frequency dilation
                 dwOut.withUnsafeMutableBufferPointer { dw in
                     dwKernels.withUnsafeBufferPointer { kernels in
                         dwBias.withUnsafeBufferPointer { bias in
                             tapRuns[l - 1].withUnsafeBufferPointer { runs in
+                                guard let dwBase = dw.baseAddress, let kernelBase = kernels.baseAddress else { return }
                                 for ch in 0..<C {
                                     Self.convolveRow(
-                                        into: dw.baseAddress! + ch * F, bias: bias[(l - 1) * C + ch],
+                                        into: dwBase + ch * F, bias: bias[(l - 1) * C + ch],
                                         prev2: base + prev2 * slot + ch * F, prev1: base + prev1 * slot + ch * F, cur: input + ch * F,
-                                        kernel: kernels.baseAddress! + ((l - 1) * C + ch) * 24, dilation: dilation, runs: runs)
+                                        kernel: kernelBase + ((l - 1) * C + ch) * 24, dilation: dilation, runs: runs)
                                 }
                             }
                         }
@@ -723,13 +668,12 @@ final class JITMPECore {
                 }
                 lap(2)
 
-                // Pointwise 1x1 conv: pwOut [24, 300] = pwW [24, 24] @ dwOut [24, 300]
                 Self.multiply(pwLeft, at: (l - 1) * C * C, dwOut, into: &pwOut, rows: C, columns: F, inner: C)
-                // Next layer's input = this layer's input + ReLU(pwOut + pwBias)
                 pwOut.withUnsafeBufferPointer { pw in
                     pwBias.withUnsafeBufferPointer { bias in
+                        guard let pwBase = pw.baseAddress else { return }
                         for ch in 0..<C {
-                            Self.addResidualReLU(input: input + ch * F, update: pw.baseAddress! + ch * F, bias: bias[(l - 1) * C + ch],
+                            Self.addResidualReLU(input: input + ch * F, update: pwBase + ch * F, bias: bias[(l - 1) * C + ch],
                                                  into: output + ch * F, count: F)
                         }
                     }
@@ -739,8 +683,7 @@ final class JITMPECore {
         }
     }
 
-    /// `result [rows, columns] = left [rows, inner] · right [inner, columns]`, all row-major, where `left` is a
-    /// constant weight matrix prepared by `leftOperand` (starting `leftOffset` floats into its array).
+    /// result [rows, columns] = left [rows, inner] · right [inner, columns], row-major; `left` comes from `leftOperand`.
     private static func multiply(
         _ left: [Float], at leftOffset: Int = 0, _ right: [Float], into result: inout [Float],
         rows: Int, columns: Int, inner: Int
@@ -750,30 +693,24 @@ final class JITMPECore {
         left.withUnsafeBufferPointer { l in
             right.withUnsafeBufferPointer { r in
                 result.withUnsafeMutableBufferPointer { out in
+                    guard let lp = l.baseAddress, let rp = r.baseAddress, let op = out.baseAddress else { return }
                     #if ACCELERATE_NEW_LAPACK
                     if #available(macOS 13.3, *) {
-                        // `left` is stored transposed ([inner, rows]), hence CblasTrans with a leading dimension of `rows`.
                         cblas_sgemm(CblasRowMajor, CblasTrans, CblasNoTrans, Int32(rows), Int32(columns), Int32(inner),
-                                    1, l.baseAddress! + leftOffset, Int32(rows), r.baseAddress!, Int32(columns),
-                                    0, out.baseAddress!, Int32(columns))
+                                    1, lp + leftOffset, Int32(rows), rp, Int32(columns),
+                                    0, op, Int32(columns))
                         return
                     }
                     #endif
-                    // Builds on the older Accelerate headers (and macOS < 13.3): one vDSP matrix product.
-                    vDSP_mmul(l.baseAddress! + leftOffset, 1, r.baseAddress!, 1, out.baseAddress!, 1,
+                    vDSP_mmul(lp + leftOffset, 1, rp, 1, op, 1,
                               vDSP_Length(rows), vDSP_Length(columns), vDSP_Length(inner))
                 }
             }
         }
     }
 
-    /// One depthwise output row: `out[f] = bias + Σ_kf prev2[f+s]·k[0][kf] + prev1[f+s]·k[1][kf] + cur[f+s]·k[2][kf]`,
-    /// `s = (kf - 3)·dilation`, zero-padded in frequency. `kernel` is one [3 (time), 8] block.
-    ///
-    /// Each run of outputs sees a fixed set of in-range taps; with 300 bands and the model's dilations that is
-    /// always 4 to 7 of them. Every tap count has its own branch-free loop that holds the weights and the running
-    /// sums in registers — one fused multiply-add per tap, 16 outputs at a time — instead of sweeping the row
-    /// once per tap.
+    /// out[f] = bias + Σ_kf prev2[f+s]·k[0][kf] + prev1[f+s]·k[1][kf] + cur[f+s]·k[2][kf], s = (kf - 3)·dilation.
+    /// Each run sees 4 to 7 in-range taps; every tap count has its own branch-free loop, 16 outputs at a time.
     @inline(__always)
     private static func convolveRow(
         into out: UnsafeMutablePointer<Float>, bias: Float,
@@ -781,7 +718,7 @@ final class JITMPECore {
         kernel: UnsafePointer<Float>, dilation: Int, runs: UnsafeBufferPointer<TapRun>
     ) {
         for run in runs {
-            let shift = (run.firstTap - 3) * dilation   // band offset of the run's first tap
+            let shift = (run.firstTap - 3) * dilation
             let srcStart = run.start + shift
             let x2 = prev2 + srcStart, x1 = prev1 + srcStart, x0 = cur + srcStart
             let dst = out + run.start, k = kernel + run.firstTap, count = run.end - run.start
@@ -795,7 +732,6 @@ final class JITMPECore {
         }
     }
 
-    // One out-of-line copy of `convolveRun` per tap count, so each is compiled with `taps` as a constant.
     @inline(never) private static func convolve7(
         _ out: UnsafeMutablePointer<Float>, _ bias: Float, _ x2: UnsafePointer<Float>, _ x1: UnsafePointer<Float>,
         _ x0: UnsafePointer<Float>, _ k: UnsafePointer<Float>, _ d: Int, _ count: Int
@@ -813,8 +749,6 @@ final class JITMPECore {
         _ x0: UnsafePointer<Float>, _ k: UnsafePointer<Float>, _ d: Int, _ count: Int
     ) { convolveRun(taps: 4, out, bias, x2, x1, x0, k, d, count) }
 
-    /// Computes `count` outputs of a run with `n <= 7` taps. `x2 / x1 / x0` point at the first tap's band for output
-    /// 0 and `kernel` at that tap's weight in the kernel's first time row.
     @inline(__always)
     private static func convolveRun(
         taps n: Int, _ out: UnsafeMutablePointer<Float>, _ bias: Float,
@@ -848,8 +782,6 @@ final class JITMPECore {
         }
     }
 
-    /// `seed + Σ_i x2[i·d]·k[i] + x1[i·d]·k[8 + i] + x0[i·d]·k[16 + i]` over `n` taps, for one vector of outputs.
-    /// Written out tap by tap (the `n > i` tests fold away) so no inner loop survives.
     @inline(__always)
     private static func tapSum<V: SIMD>(
         _ n: Int, _ seed: V, _ x2: UnsafePointer<Float>, _ x1: UnsafePointer<Float>, _ x0: UnsafePointer<Float>, _ d: Int,
@@ -866,7 +798,6 @@ final class JITMPECore {
         return sum
     }
 
-    /// Tap `i`'s three fused multiply-adds (one per time row).
     @inline(__always)
     private static func addTap<V: SIMD>(
         _ sum: inout V, _ x2: UnsafePointer<Float>, _ x1: UnsafePointer<Float>, _ x0: UnsafePointer<Float>,
@@ -877,7 +808,6 @@ final class JITMPECore {
         sum.addProduct(UnsafeRawPointer(x0 + i &* d).loadUnaligned(as: V.self), V(repeating: weights.2[i]))
     }
 
-    /// `out = ReLU(update + bias)`
     @inline(__always)
     private static func biasReLU(_ update: UnsafePointer<Float>, bias: Float, into out: UnsafeMutablePointer<Float>, count: Int) {
         let b = SIMD16<Float>(repeating: bias)
@@ -892,7 +822,6 @@ final class JITMPECore {
         }
     }
 
-    /// `out = input + ReLU(update + bias)`
     @inline(__always)
     private static func addResidualReLU(
         input: UnsafePointer<Float>, update: UnsafePointer<Float>, bias: Float, into out: UnsafeMutablePointer<Float>, count: Int
@@ -909,28 +838,25 @@ final class JITMPECore {
         }
     }
 
-    // MARK: Note encoder — harmonic gather, interval aggregation + LayerNorm, per-note GRU, heads
-
-    /// 5) Harmonic gather: pack gatheredT [18 * 24, 88] and run ONE GEMM -> vT [64, 88], + biases, ReLU.
-    ///
-    /// Note `p` reads tower band `3p + band_k` for harmonic `k`. After splitting the tower into its three
-    /// every-third-band phases, those 88 bands are one contiguous run, so each (harmonic, channel) row of the
-    /// GEMM operand is a single copy. Rows (or parts) outside the model's range keep the zeros they were
-    /// allocated with.
+    /// Note p reads tower band 3p + band_k for harmonic k. After the tower is split into its three every-third-band
+    /// phases those 88 bands are one contiguous run, so each (harmonic, channel) GEMM row is a single copy.
     private func harmonicGather() {
         let N = Self.numNotes, D = Self.encD, C = Self.stemC, F = Self.numBands, Q = Self.phaseBands
         convRing.withUnsafeBufferPointer { ring in
-            let tower = ring.baseAddress! + Self.towerOut
+            guard let ringBase = ring.baseAddress else { return }
+            let tower = ringBase + Self.towerOut
             towerPhases.withUnsafeMutableBufferPointer { phases in
+                guard let phaseBase = phases.baseAddress else { return }
                 for c in 0..<C {
-                    Self.splitPhases(tower + c * F, into: phases.baseAddress! + c * Q, phaseStride: C * Q, count: F)
+                    Self.splitPhases(tower + c * F, into: phaseBase + c * Q, phaseStride: C * Q, count: F)
                 }
             }
         }
         towerPhases.withUnsafeBufferPointer { src in
             gatheredT.withUnsafeMutableBufferPointer { dst in
+                guard let srcBase = src.baseAddress, let dstBase = dst.baseAddress else { return }
                 for span in gatherSpans {
-                    Self.copy(src.baseAddress! + span.src, into: dst.baseAddress! + span.dst, count: span.count)
+                    Self.copy(srcBase + span.src, into: dstBase + span.dst, count: span.count)
                 }
             }
         }
@@ -938,8 +864,6 @@ final class JITMPECore {
         Self.addBiasReLU(&vT, bias: gatherBiasT, count: D * N)
     }
 
-    /// De-interleaves `src[0 ..< count]` (a multiple of 12) into its three every-third-element phases:
-    /// `dst[j·phaseStride + q] = src[3q + j]`.
     @inline(__always)
     private static func splitPhases(_ src: UnsafePointer<Float>, into dst: UnsafeMutablePointer<Float>, phaseStride: Int, count: Int) {
         var i = 0, q = 0
@@ -953,7 +877,6 @@ final class JITMPECore {
         }
     }
 
-    /// `dst[i] = src[i]` for short runs (cheaper inline than a `memcpy` call per run).
     @inline(__always)
     private static func copy(_ src: UnsafePointer<Float>, into dst: UnsafeMutablePointer<Float>, count: Int) {
         var i = 0
@@ -971,7 +894,6 @@ final class JITMPECore {
         }
     }
 
-    /// `x = ReLU(x + bias)` over `count` floats (a multiple of 8).
     private static func addBiasReLU(_ x: UnsafeMutablePointer<Float>, bias: UnsafePointer<Float>, count: Int) {
         var i = 0
         while i < count {
@@ -980,20 +902,19 @@ final class JITMPECore {
         }
     }
 
-    /// 6) Interval aggregation: project vT through all 15 offset blocks at once -> intervalProj [15 * 16, 88],
-    /// sum each note's shifted neighbours -> mT [16, 88] -> intOutT [64, 88] -> residual + LayerNorm -> zT.
     private func intervalAggregate() {
         let N = Self.numNotes, D = Self.encD, R = Self.intRank
         Self.multiply(intervalLeft, vT, into: &intervalProj, rows: Self.offsets.count * R, columns: N, inner: D)
         mT.withUnsafeMutableBufferPointer { m in
-            let dst = m.baseAddress!
+            guard let dst = m.baseAddress else { return }
             for r in 0..<R {
                 var bias = intervalBias[r]
                 vDSP_vfill(&bias, dst + r * N, 1, vDSP_Length(N))
             }
             intervalProj.withUnsafeBufferPointer { proj in
+                guard let projBase = proj.baseAddress else { return }
                 for span in intervalSpans {
-                    Self.accumulate(proj.baseAddress! + span.src, into: dst + span.dst, count: span.count)
+                    Self.accumulate(projBase + span.src, into: dst + span.dst, count: span.count)
                 }
             }
             var i = 0
@@ -1007,7 +928,6 @@ final class JITMPECore {
                                into: &zT, notes: N, width: D)
     }
 
-    /// `dst[i] += src[i]`
     @inline(__always)
     private static func accumulate(_ src: UnsafePointer<Float>, into dst: UnsafeMutablePointer<Float>, count: Int) {
         var i = 0
@@ -1025,9 +945,6 @@ final class JITMPECore {
         }
     }
 
-    /// `out[:, p] = LayerNorm(x[:, p] + update[:, p] + bias) * gain + shift` (eps = 1e-5, statistics over `width`),
-    /// for note-last [width, notes] operands. Eight notes are normalised at a time, each in one fused sweep down
-    /// its 64 features (sum, centre + sum of squares, scale) with the statistics held in registers.
     private static func residualLayerNorm(
         x: UnsafePointer<Float>, update: UnsafePointer<Float>, bias: UnsafePointer<Float>,
         gain: UnsafePointer<Float>, shift: UnsafePointer<Float>, into out: UnsafeMutablePointer<Float>, notes: Int, width: Int
@@ -1057,7 +974,6 @@ final class JITMPECore {
         }
     }
 
-    /// 7) Per-note shared GRU(64 -> 64): two GEMMs, then the gate maths batched over all 88 notes.
     private func gruStep() {
         let N = Self.numNotes, D = Self.encD
         Self.multiply(gruWihLeft, zT, into: &giT, rows: 3 * D, columns: N, inner: D)
@@ -1066,10 +982,8 @@ final class JITMPECore {
                       rz: &gateRZ, n: &gateN, h: &gruHT, notes: N, width: D)
     }
 
-    /// `gi` / `gh` are [3·width, notes] with rows laid out as [reset | update | new]; `rz` [2·width, notes] and
-    /// `n` [width, notes] are scratch; `h` [width, notes] is updated in place.
-    ///   r, z = σ(gi + gh + biasRZ)      n = tanh(gi_n + bih_n + r · (gh_n + bhh_n))      h = (1 - z) · n + z · h
-    /// (`n` holds e^(2·pre-activation) rather than the candidate itself.)
+    /// Rows of gi / gh are [reset | update | new]. r, z = σ(gi + gh + biasRZ); n = tanh(gi_n + bih_n + r·(gh_n + bhh_n));
+    /// h = (1 - z)·n + z·h. `n` holds e^(2·pre-activation), not the candidate itself.
     private static func gruGates(
         gi: UnsafePointer<Float>, gh: UnsafePointer<Float>, biasRZ: UnsafePointer<Float>, bihN: UnsafePointer<Float>,
         bhhN: UnsafePointer<Float>, rz: UnsafeMutablePointer<Float>, n: UnsafeMutablePointer<Float>,
@@ -1103,8 +1017,7 @@ final class JITMPECore {
                 p += 8
             }
         }
-        // tanh(a) = 1 - 2 / (1 + e^(2a)): one more `vvexpf` (about half the cost of `vvtanhf`); exact at both
-        // saturated ends (e^(2a) = 0 or +inf).
+        // tanh(a) = 1 - 2 / (1 + e^(2a)): one `vvexpf` (half the cost of `vvtanhf`), exact at both saturated ends.
         var nCount = Int32(D * N)
         vvexpf(n, n, &nCount)
 
@@ -1120,20 +1033,17 @@ final class JITMPECore {
 
     private func readOutHeads() {
         let N = Self.numNotes, D = Self.encD
-        // 8) Presence head [88, 5]: presW [5, 64] @ gruHT [64, 88], back to note-major, + presBias + presNoteBias
         Self.multiply(presLeft, gruHT, into: &presT, rows: Self.numDelays, columns: N, inner: D)
         presenceLogits.withUnsafeMutableBufferPointer { out in
-            vDSP_mtrans(presT, 1, out.baseAddress!, 1, vDSP_Length(N), vDSP_Length(Self.numDelays))
-            vDSP_vadd(out.baseAddress!, 1, presBiasFull, 1, out.baseAddress!, 1, vDSP_Length(N * Self.numDelays))
+            guard let outBase = out.baseAddress else { return }
+            vDSP_mtrans(presT, 1, outBase, 1, vDSP_Length(N), vDSP_Length(Self.numDelays))
+            vDSP_vadd(outBase, 1, presBiasFull, 1, outBase, 1, vDSP_Length(N * Self.numDelays))
         }
 
-        // 9) Onset head [88, 3]: einsum('nd,ndk->nk', gruH, onsetWeight) + onsetBias -> sigmoid
         Self.onsetHead(h: gruHT, weightsT: onsetWeightT, biasT: onsetBiasT, scratch: &onsetT, into: &onsetProbs,
                        notes: N, delays: Self.numOnsetDelays, width: D)
     }
 
-    /// `h` is [width, notes], `weightsT` [width, 3, notes], `biasT` / `scratch` [3, notes]; `out` is [notes, 3].
-    /// Each hidden feature row is loaded once and feeds all three delays' running sums.
     private static func onsetHead(
         h: UnsafePointer<Float>, weightsT: UnsafePointer<Float>, biasT: UnsafePointer<Float>,
         scratch: UnsafeMutablePointer<Float>, into out: UnsafeMutablePointer<Float>, notes N: Int, delays: Int, width: Int
