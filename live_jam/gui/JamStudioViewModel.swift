@@ -20,7 +20,7 @@ struct JamPreset: Identifiable, Hashable {
         JamPreset(name: "Chicago Indie Orchestra", subtitle: "Sufjan-style marching strings, horns & flute", style: .orchestra, bpm: 126, keyName: "D", chords: "D | Am | C | G"),
         JamPreset(name: "Cinematic Pop Ballad", subtitle: "Voice-led strings + split-bar turnaround", style: .orchestra, bpm: 96, keyName: "C", chords: "C | G/B | Am7 | F G"),
         JamPreset(name: "Indie Acoustic Anthem", subtitle: "Soaring 4-chord acoustic folk-orchestra", style: .orchestra, bpm: 108, keyName: "Em", chords: "Em | C | G | D"),
-        JamPreset(name: "Dorian Funk Pocket", subtitle: "Tight SoCal kit + electric bass + horn stabs", style: .funk, bpm: 115, keyName: "Am", chords: "Am7 | D7"),
+        JamPreset(name: "Dorian Funk Pocket", subtitle: "Tight studio kit + electric bass + horn stabs", style: .funk, bpm: 115, keyName: "Am", chords: "Am7 | D7"),
         JamPreset(name: "12-Bar Blues Shuffle", subtitle: "Triplet shuffle I7-IV7-V7 turnaround", style: .blues, bpm: 105, keyName: "E", chords: ""),
         JamPreset(name: "Neo-Soul Jazz", subtitle: "Laid-back Rhodes + Upright Bass + split II-V", style: .neosoul, bpm: 92, keyName: "C", chords: "Fmaj7 | Em7 | Dm7 G7 | Cmaj7"),
     ]
@@ -343,7 +343,7 @@ final class JamStudioViewModel: ObservableObject {
     @Published private(set) var soloedPlayers: Set<Int> = []
 
     // Live Instrument Patch Labels (always synced to `style`; refined with what the engine really loaded)
-    @Published var drumSourceLabel: String = "Studio SoCal Kit"
+    @Published var drumSourceLabel: String = JamStudioViewModel.expectedDrumKitLabel
     @Published var bassSourceLabel: String = "Upright Jazz Bass"
     @Published var keysSourceLabel: String = "String Ensemble"
     @Published var hornsSourceLabel: String = "French Horns Legato"
@@ -1048,13 +1048,19 @@ final class JamStudioViewModel: ObservableObject {
 
     // MARK: - Style, presets, tempo
 
+    /// The drum kit the engine will load on this Mac: an external studio kit when one is installed, otherwise
+    /// the built-in acoustic kit. Shown until an engine reports what it actually loaded.
+    static let expectedDrumKitLabel: String =
+        LiveJamEngine.resolveStudioKitURL().map(DrumSourceLabel.externalKit) ?? DrumSourceLabel.builtInAcoustic
+
     /// Drums, bass, keys, horns, winds — the patch each player uses in this style.
     static func patchLabels(for s: JamStyle) -> [String] {
+        let kit = expectedDrumKitLabel
         switch s {
-        case .orchestra: return ["Studio SoCal Kit", "Upright Jazz Bass", "String Ensemble", "French Horns Legato", "Flute Solo Legato"]
-        case .funk:      return ["Studio SoCal Kit", "Electric Bass", "Rhodes EP", "Funk Brass Stabs", "Standby"]
-        case .blues:     return ["Studio SoCal Kit", "Electric Bass", "Rhodes EP", "Blues Brass Stabs", "Standby"]
-        case .neosoul:   return ["Studio SoCal Kit", "Upright Jazz Bass", "Rhodes EP", "Standby", "Standby"]
+        case .orchestra: return [kit, "Upright Jazz Bass", "String Ensemble", "French Horns Legato", "Flute Solo Legato"]
+        case .funk:      return [kit, "Electric Bass", "Rhodes EP", "Funk Brass Stabs", "Standby"]
+        case .blues:     return [kit, "Electric Bass", "Rhodes EP", "Blues Brass Stabs", "Standby"]
+        case .neosoul:   return [kit, "Upright Jazz Bass", "Rhodes EP", "Standby", "Standby"]
         }
     }
 
@@ -1068,6 +1074,7 @@ final class JamStudioViewModel: ObservableObject {
     }
 
     /// What the engine actually loaded: the style's patch name, unless it had to fall back to Apple GM sounds.
+    /// The drum bus always shows the engine's own label (external studio kit, built-in kit or Apple GM).
     private func applyEngineLabels(_ engineLabels: [String], style s: JamStyle) {
         let defaults = JamStudioViewModel.patchLabels(for: s)
         func resolve(_ i: Int) -> String {
@@ -1075,7 +1082,7 @@ final class JamStudioViewModel: ObservableObject {
             let e = engineLabels[i]
             return e.contains("GM") ? e : defaults[i]
         }
-        drumSourceLabel = resolve(0)
+        drumSourceLabel = engineLabels[0]
         bassSourceLabel = resolve(1)
         keysSourceLabel = resolve(2)
         hornsSourceLabel = resolve(3)

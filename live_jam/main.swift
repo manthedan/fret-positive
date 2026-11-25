@@ -217,7 +217,7 @@ func runSelfTests() {
         stressBrain.scheduleOpeningBar()
         for b in 1..<4 { stressBrain.ensureBarScheduledAhead(forNowJamSec: Double(b) * stressBrain.barSec - 0.1, lookaheadSec: 0.16, maxBars: 4) }
         _ = stressBrain.requestEnding(nowJamSec: 3.0 * stressBrain.barSec)
-        let peak = try renderOfflineStudioMix(guitarSamples: [], guitarSampleRate: 48000, events: stressBrain.allScheduledEvents, style: .funk, durationSec: 4.0 * stressBrain.barSec, outURL: nil)
+        let peak = try renderOfflineStudioMix(guitarSamples: [], guitarSampleRate: 48000, events: stressBrain.allScheduledEvents, style: .funk, durationSec: 4.0 * stressBrain.barSec, outURL: nil).bandPeak
         check(peak > 0.10 && peak <= 1.01, String(format: "2. Live headroom stress (180 BPM Funk + Crash + EXS Bass): peak=%.3f (<=1.01)", peak))
     } catch {
         check(false, "2. Live headroom stress render failed: \(error)")
@@ -369,7 +369,7 @@ func runSelfTests() {
         let hasWinds = orchBrain.allScheduledEvents.contains { $0.track == "winds" }
         let hasHorns = orchBrain.allScheduledEvents.contains { $0.track == "horns" }
         let hasStrings = orchBrain.allScheduledEvents.contains { $0.track == "keys" }
-        let peak = try renderOfflineStudioMix(guitarSamples: [], guitarSampleRate: 48000, events: orchBrain.allScheduledEvents, style: .orchestra, durationSec: 4.0 * orchBrain.barSec, outURL: nil)
+        let peak = try renderOfflineStudioMix(guitarSamples: [], guitarSampleRate: 48000, events: orchBrain.allScheduledEvents, style: .orchestra, durationSec: 4.0 * orchBrain.barSec, outURL: nil).bandPeak
         check(orchOk && labelsOk && hasWinds && hasHorns && hasStrings && peak > 0.08 && peak <= 1.01,
               String(format: "11. Full Orchestra 5-bus (%@): peak=%.3f (<=1.01)", orchLabels, peak))
     } catch {
@@ -1700,10 +1700,180 @@ func runSelfTests() {
 
     testFinalHardening(check)
     testAuditRound5(check)
+    testBuiltInDrumKit(check)
     let ran = passed + failures
     let skipNote = skipped > 0 ? " (\(skipped) skipped: optional fixture not present)" : ""
     print("\nSelf-test result: \(failures == 0 ? "ALL \(ran) PASSED" : "\(failures) of \(ran) FAILED")\(skipNote)")
     exit(failures == 0 ? 0 : 1)
+}
+
+/// The built-in acoustic kit and the drum-source priority chain. A redistributable build ships no sample files,
+/// so these run the band with no external kit at all.
+func testBuiltInDrumKit(_ check: (Bool, String) -> Void) {
+    let frames = 512
+    var l = [Float](repeating: 0, count: frames)
+    var r = [Float](repeating: 0, count: frames)
+
+    // 81) The built-in kit loads all 11 GM articulations; every round-robin take renders finite, audible,
+    //     true-stereo audio that never exceeds full scale. Any output sample rate gets a kit.
+    do {
+        let rack = StudioDrumRack(sampleRate: 48000)
+        let loaded = rack.loadBuiltInAcousticKit()
+        let oneShot = !rack.loadBuiltInAcousticKit() && !rack.loadKit(directory: URL(fileURLWithPath: "live_jam/kit_socal"))
+        rack.volume = 1
+        var silent: [UInt8] = [], notFinite: [UInt8] = [], mono: [UInt8] = [], clipped: [UInt8] = []
+        var takes = 0
+        for note in StudioDrumRack.requiredNotes {
+            for _ in 0..<3 {   // three hits walk every round-robin take of the articulation
+                rack.resetAllVoices()
+                for _ in 0..<4 { rack.renderInto(left: &l, right: &r, frames: frames) }   // the previous take fades out
+                rack.trigger(note: note, velocity: 127)
+                var peakL: Float = 0, peakR: Float = 0, width: Float = 0, finite = true
+                for _ in 0..<12 {
+                    rack.renderInto(left: &l, right: &r, frames: frames)
+                    for i in 0..<frames {
+                        finite = finite && l[i].isFinite && r[i].isFinite
+                        peakL = max(peakL, abs(l[i]))
+                        peakR = max(peakR, abs(r[i]))
+                        width = max(width, abs(l[i] - r[i]))
+                    }
+                }
+                takes += 1
+                if !finite { notFinite.append(note) }
+                if peakL < 0.05 || peakR < 0.05 { silent.append(note) }
+                if width < 1e-3 { mono.append(note) }
+                if max(peakL, peakR) > 1.0 { clipped.append(note) }
+            }
+        }
+        let cd = StudioDrumRack(sampleRate: 44100)
+        var cdPeak: Float = 0
+        if cd.loadBuiltInAcousticKit() {
+            cd.trigger(note: GMDrum.snare, velocity: 110)
+            cd.renderInto(left: &l, right: &r, frames: frames)
+            cdPeak = l.map { abs($0) }.max() ?? 0
+        }
+        let named = rack.loadedKitName == StudioDrumRack.builtInAcousticKitName
+        check(loaded && oneShot && named && rack.isLoaded && takes == 33 && silent.isEmpty && notFinite.isEmpty && mono.isEmpty
+                && clipped.isEmpty && cdPeak > 0.05,
+              "81. Built-in acoustic kit: 11/11 GM articulations loaded (\(loaded)), one-shot load (\(oneShot)), \(takes) takes "
+              + "finite (\(notFinite.isEmpty)), audible in both channels (\(silent.isEmpty)), stereo (\(mono.isEmpty)), "
+              + "within full scale (\(clipped.isEmpty)); 44.1 kHz kit renders (\(cdPeak > 0.05))")
+    }
+
+    // 82) Built-in kit hi-hat choke: an open hat rings on by itself, and is silenced by a closed or a pedal hat.
+    do {
+        /// Peak of the rack 0.43-0.47 s after an open hat, with `closer` (if any) landing 21 ms after it.
+        /// By then the closing hat's own one-shot (0.32 s at most) has finished.
+        func openHatTail(closer: UInt8?) -> Float {
+            let rack = StudioDrumRack(sampleRate: 48000)
+            guard rack.loadBuiltInAcousticKit() else { return -1 }
+            rack.volume = 1
+            rack.trigger(note: GMDrum.openHat, velocity: 120)
+            for _ in 0..<2 { rack.renderInto(left: &l, right: &r, frames: frames) }
+            if let closer { rack.trigger(note: closer, velocity: 90) }
+            for _ in 0..<38 { rack.renderInto(left: &l, right: &r, frames: frames) }
+            var peak: Float = 0
+            for _ in 0..<4 {
+                rack.renderInto(left: &l, right: &r, frames: frames)
+                for i in 0..<frames { peak = max(peak, abs(l[i]), abs(r[i])) }
+            }
+            return peak
+        }
+        let ringing = openHatTail(closer: nil)
+        let closed = openHatTail(closer: GMDrum.closedHat), pedal = openHatTail(closer: GMDrum.pedalHat)
+        check(ringing > 0.02 && closed >= 0 && closed < 1e-4 && pedal >= 0 && pedal < 1e-4,
+              String(format: "82. Built-in kit hi-hat choke: open hat rings on (%.3f), closed hat chokes it (%.6f), pedal hat chokes it (%.6f)",
+                     ringing, closed, pedal))
+    }
+
+    // 83) Drum-source priority: an external WAV kit wins when it is there and valid; no kit, a missing folder
+    //     or an incomplete kit all land on the built-in acoustic kit; each label names what actually loaded.
+    let fm = FileManager.default
+    let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? fm.removeItem(at: root) }
+    do {
+        /// Writes a kit folder of 20 ms stereo one-shots for `notes`, with its manifest.
+        func writeKit(_ directory: URL, notes: [UInt8]) throws {
+            try fm.createDirectory(at: directory, withIntermediateDirectories: true)
+            guard let fmt = AVAudioFormat(standardFormatWithSampleRate: 48000, channels: 2),
+                  let buf = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: 960), let ch = buf.floatChannelData else {
+                throw CocoaError(.fileWriteUnknown)
+            }
+            buf.frameLength = 960
+            for i in 0..<960 {
+                ch[0][i] = 0.5
+                ch[1][i] = 0.5
+            }
+            let wavSettings: [String: Any] = [
+                AVFormatIDKey: kAudioFormatLinearPCM, AVSampleRateKey: 48000.0, AVNumberOfChannelsKey: 2,
+                AVLinearPCMBitDepthKey: 16, AVLinearPCMIsFloatKey: false, AVLinearPCMIsBigEndianKey: false,
+            ]
+            var manifest: [String: [String]] = [:]
+            for note in notes {
+                let name = "hit_\(note).wav"
+                let file = try AVAudioFile(forWriting: directory.appendingPathComponent(name), settings: wavSettings,
+                                           commonFormat: .pcmFormatFloat32, interleaved: false)
+                try file.write(from: buf)
+                file.close()
+                manifest[String(note)] = [name]
+            }
+            try JSONSerialization.data(withJSONObject: manifest).write(to: directory.appendingPathComponent("kit_manifest.json"))
+        }
+        let fullKit = root.appendingPathComponent("full/kit_socal"), partialKit = root.appendingPathComponent("partial/kit_socal")
+        try writeKit(fullKit, notes: StudioDrumRack.requiredNotes)
+        try writeKit(partialKit, notes: Array(StudioDrumRack.requiredNotes.dropLast()))   // no ride
+
+        let external = StudioDrumRack(), none = StudioDrumRack(), missing = StudioDrumRack(), partial = StudioDrumRack()
+        let externalOK = external.loadBestKit(externalKit: fullKit) == "Studio Kit (SoCal)" && external.loadedKitName == "kit_socal"
+        let builtIn = DrumSourceLabel.builtInAcoustic
+        let noneOK = none.loadBestKit(externalKit: nil) == builtIn && none.loadedKitName == StudioDrumRack.builtInAcousticKitName
+        let missingOK = missing.loadBestKit(externalKit: root.appendingPathComponent("absent/kit_socal")) == builtIn
+        let partialOK = partial.loadBestKit(externalKit: partialKit) == builtIn && partial.loadedKitName == StudioDrumRack.builtInAcousticKitName
+        // The external kit really is the one playing: its one-shots are a constant 0.5.
+        external.volume = 1
+        external.renderInto(left: &l, right: &r, frames: frames)   // one quantum for the volume ramp to settle
+        external.trigger(note: GMDrum.kick, velocity: 127)
+        external.renderInto(left: &l, right: &r, frames: frames)
+        let playsExternal = abs(l[100] - 0.5) < 1e-3 && abs(r[100] - 0.5) < 1e-3
+        let labelsOK = builtIn == "Studio Kit (Built-in Acoustic)" && DrumSourceLabel.appleGM == "Apple GM Percussion"
+            && DrumSourceLabel.externalKit(URL(fileURLWithPath: "/tmp/kit_brushes")) == "Studio Kit (brushes)"
+        let userKitOK = LiveJamEngine.userStudioKitURL?.path.hasSuffix("/Library/Application Support/FretPositive/kit_socal") == true
+        check(externalOK && playsExternal && noneOK && missingOK && partialOK && labelsOK && userKitOK,
+              "83. Drum-source priority: external kit first (\(externalOK && playsExternal)); built-in acoustic with no kit (\(noneOK)), "
+              + "a missing folder (\(missingOK)) or an incomplete kit (\(partialOK)); honest labels (\(labelsOK)); "
+              + "user kit folder in Application Support (\(userKitOK))")
+    } catch { check(false, "83. Drum-source priority fixture: \(error)") }
+
+    // 84) No external kit (a redistributable build): the live band graph and the offline renderer both run on
+    //     the built-in acoustic kit, say so, and a full band with stacked crashes stays inside the headroom.
+    do {
+        let engine = LiveJamEngine()
+        engine.externalStudioKitURL = nil
+        _ = try engine.setupAudio(recordDir: nil, style: .funk, attachMicTap: false)
+        let (routed, _) = engine.verifyAudioGraphRouting()
+        let liveLabel = engine.drumSourceLabel
+        let liveOK = routed && liveLabel == DrumSourceLabel.builtInAcoustic && engine.studioDrumNode != nil
+            && engine.studioDrums?.loadedKitName == StudioDrumRack.builtInAcousticKitName
+        engine.stop(reason: "self_test")
+
+        let hits: [UInt8] = [GMDrum.kick, GMDrum.closedHat, GMDrum.snare, GMDrum.openHat, GMDrum.crash, GMDrum.ride]
+        let drumsOnly = hits.enumerated().map { i, note in
+            ScheduledMIDIEvent(track: "drums", barIdx: 0, logicalSlot: i, timeSec: 0.05 + 0.2 * Double(i), note: note, vel: 110, durSec: 0.1)
+        }
+        let drums = try renderOfflineStudioMix(guitarSamples: [], guitarSampleRate: 48000, events: drumsOnly, style: .funk,
+                                               durationSec: 1.5, outURL: nil, externalKitURL: nil)
+        let stress = LiveBandBrain(bpm: 180.0, style: .funk, rootMidi: 36, keyName: "Cm")
+        stress.scheduleOpeningBar()
+        for b in 1..<4 { stress.ensureBarScheduledAhead(forNowJamSec: Double(b) * stress.barSec - 0.1, lookaheadSec: 0.16, maxBars: 4) }
+        _ = stress.requestEnding(nowJamSec: 3.0 * stress.barSec)
+        let band = try renderOfflineStudioMix(guitarSamples: [], guitarSampleRate: 48000, events: stress.allScheduledEvents, style: .funk,
+                                              durationSec: 4.0 * stress.barSec, outURL: nil, externalKitURL: nil)
+        let offlineOK = drums.drumSource == DrumSourceLabel.builtInAcoustic && band.drumSource == DrumSourceLabel.builtInAcoustic
+            && drums.bandPeak.isFinite && drums.bandPeak > 0.05 && band.bandPeak > 0.10 && band.bandPeak <= 1.01
+        check(liveOK && offlineOK,
+              String(format: "84. No external kit: live graph on \"%@\" (%@), offline mix on \"%@\" (drums-only peak %.3f, "
+                     + "180 BPM full-band peak %.3f <= 1.01)", liveLabel, "\(liveOK)", drums.drumSource, drums.bandPeak, band.bandPeak))
+    } catch { check(false, "84. Built-in kit band graph failed: \(error)") }
 }
 
 /// Regression tests for the callback, clock, file and queue boundaries, without opening a microphone.

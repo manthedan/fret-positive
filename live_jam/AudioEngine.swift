@@ -864,6 +864,31 @@ struct StudioBandLevels {
     }
 }
 
+/// What the drum bus says it is playing. Each label names the source that actually loaded.
+enum DrumSourceLabel {
+    static let builtInAcoustic = "Studio Kit (Built-in Acoustic)"
+    static let appleGM = "Apple GM Percussion"
+
+    /// An external WAV kit, named after its folder: `kit_socal` reads `Studio Kit (SoCal)`.
+    static func externalKit(_ directory: URL) -> String {
+        let folder = directory.lastPathComponent
+        let name = folder.hasPrefix("kit_") ? String(folder.dropFirst(4)) : folder
+        return "Studio Kit (\(name.lowercased() == "socal" ? "SoCal" : name))"
+    }
+}
+
+extension StudioDrumRack {
+    /// Loads the best studio kit there is, in priority order, and returns its label:
+    ///   1. `externalKit`, a folder of WAV one-shots on this Mac (local development, or a kit the user installed);
+    ///   2. the built-in acoustic kit, synthesised in memory — what every redistributable build plays.
+    /// Nil means neither loaded, and the caller falls back to Apple GM percussion.
+    func loadBestKit(externalKit: URL?) -> String? {
+        if let externalKit, loadKit(directory: externalKit) { return DrumSourceLabel.externalKit(externalKit) }
+        if loadBuiltInAcousticKit() { return DrumSourceLabel.builtInAcoustic }
+        return nil
+    }
+}
+
 struct StudioBandInstrumentLabels {
     var bass = "Apple GM DLS"
     var keys = "Rhodes EP"
@@ -874,7 +899,7 @@ struct StudioBandInstrumentLabels {
 
 /// Loads every sampler: the Logic EXS instrument when it is installed and loads cleanly, otherwise the Apple GM
 /// program that plays the same role. (Orchestra strings fall back to GM String Ensemble — program 48 — never to
-/// the Rhodes.) Pass `gmDrums` only when the SoCal studio kit is unavailable.
+/// the Rhodes.) Pass `gmDrums` only when no studio kit could be loaded.
 func loadStudioBandInstruments(
     style: JamStyle,
     gmDrums: AVAudioUnitSampler?,
@@ -1496,6 +1521,8 @@ final class LiveJamEngine: @unchecked Sendable {
     let drums = AVAudioUnitSampler()
     var studioDrums: StudioDrumRack?
     var studioDrumNode: AVAudioSourceNode?
+    /// The external studio kit `setupAudio` tries first. Set it to nil beforehand to play the built-in acoustic kit.
+    var externalStudioKitURL: URL? = LiveJamEngine.resolveStudioKitURL()
     let bass = AVAudioUnitSampler()
     let keys = AVAudioUnitSampler()
     let keysEQ = makeRhodesEQ()
@@ -1507,7 +1534,7 @@ final class LiveJamEngine: @unchecked Sendable {
     let glueComp = makeBusGlueCompressor()
     let peakLimiter = makeApplePeakLimiter()
 
-    private(set) var drumSourceLabel: String = "GM DLS"
+    private(set) var drumSourceLabel: String = DrumSourceLabel.appleGM
     private(set) var bassSourceLabel: String = "GM DLS"
     private(set) var keysSourceLabel: String = "GM Rhodes"
     private(set) var hornsSourceLabel: String = "GM Brass"
@@ -1667,6 +1694,16 @@ final class LiveJamEngine: @unchecked Sendable {
         onWarning?(message)
     }
 
+    /// Where a user may install their own studio kit (a folder of WAV one-shots with a `kit_manifest.json`),
+    /// for example one extracted from their own Logic Pro library by `jam_bench/extract_studio_kit.py`.
+    static var userStudioKitURL: URL? {
+        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first?
+            .appendingPathComponent("FretPositive/kit_socal")
+    }
+
+    /// The external studio kit to play, if one is on this Mac: inside the app bundle or next to the binary
+    /// (local development builds only — release builds ship without it), in the working directory, or in the
+    /// user's Application Support folder. Nil when there is none; the band then plays the built-in acoustic kit.
     static func resolveStudioKitURL() -> URL? {
         let exeDir = URL(fileURLWithPath: CommandLine.arguments[0]).deletingLastPathComponent()
         var candidates: [URL] = []
@@ -1679,6 +1716,7 @@ final class LiveJamEngine: @unchecked Sendable {
             URL(fileURLWithPath: FileManager.default.currentDirectoryPath).appendingPathComponent("live_jam/kit_socal"),
             URL(fileURLWithPath: FileManager.default.currentDirectoryPath).appendingPathComponent("kit_socal"),
         ])
+        if let userKit = userStudioKitURL { candidates.append(userKit) }
         for c in candidates where FileManager.default.fileExists(atPath: c.appendingPathComponent("kit_manifest.json").path) {
             return c
         }
@@ -1762,13 +1800,13 @@ final class LiveJamEngine: @unchecked Sendable {
         let levels = StudioBandLevels(style: style)
         let rack = levels.makeDrumRack(sampleRate: outRate)
         let useStudioDrums: Bool
-        if let kitURL = LiveJamEngine.resolveStudioKitURL(), rack.loadKit(directory: kitURL) {
+        if let kitLabel = rack.loadBestKit(externalKit: externalStudioKitURL) {
             studioDrums = rack
             studioDrumNode = rack.makeSourceNode(format: stereoFmt)
-            drumSourceLabel = "Studio SoCal Kit (round-robin + hat choke)"
+            drumSourceLabel = kitLabel
             useStudioDrums = true
         } else {
-            drumSourceLabel = "Apple GM DLS"
+            drumSourceLabel = DrumSourceLabel.appleGM
             useStudioDrums = false
         }
 
@@ -3248,7 +3286,16 @@ func resampleMonoTo48k(_ samples: [Float], fromRate: Double,
     return out
 }
 
-/// Renders the exact live audio graph offline (returns max raw peak before mixing guitar, useful for headroom self-test!).
+/// What an offline render played and how loud the band got.
+struct OfflineStudioMix {
+    /// Max raw peak of the band before the guitar is mixed in (the headroom self-test reads this).
+    let bandPeak: Float
+    /// The drum source that loaded: one of the `DrumSourceLabel` values.
+    let drumSource: String
+}
+
+/// Renders the exact live audio graph offline. `externalKitURL` is the studio kit tried first; pass nil to
+/// render with the built-in acoustic kit.
 @discardableResult
 func renderOfflineStudioMix(
     guitarSamples: [Float],
@@ -3256,8 +3303,9 @@ func renderOfflineStudioMix(
     events: [ScheduledMIDIEvent],
     style: JamStyle,
     durationSec: Double,
-    outURL: URL?
-) throws -> Float {
+    outURL: URL?,
+    externalKitURL: URL? = LiveJamEngine.resolveStudioKitURL()
+) throws -> OfflineStudioMix {
     let sr = 48000.0
     let lastEventEnd = events.map { $0.timeSec + $0.durSec }.max() ?? durationSec
     let totalDur = max(durationSec + 1.6, lastEventEnd + 2.75)
@@ -3279,7 +3327,9 @@ func renderOfflineStudioMix(
 
     let levels = StudioBandLevels(style: style)
     let rack = levels.makeDrumRack(sampleRate: sr)
-    let useStudioDrums = LiveJamEngine.resolveStudioKitURL().map { rack.loadKit(directory: $0) } ?? false
+    let studioKitLabel = rack.loadBestKit(externalKit: externalKitURL)
+    let useStudioDrums = studioKitLabel != nil
+    let drumSource = studioKitLabel ?? DrumSourceLabel.appleGM
     let studioDrumNode: AVAudioSourceNode? = useStudioDrums ? rack.makeSourceNode(format: fmt) : nil
 
     // Exact same 5-bus studio mix chain as LiveJamEngine: both call the one shared builder.
@@ -3399,7 +3449,7 @@ func renderOfflineStudioMix(
             }
         }
     }
-    guard let outURL = outURL else { return bandPeak }
+    guard let outURL = outURL else { return OfflineStudioMix(bandPeak: bandPeak, drumSource: drumSource) }
 
     // Properly resample guitar via AVAudioConverter (zero aliasing!) and mix into stereo stage
     let guitar48 = try resampleMonoTo48k(guitarSamples, fromRate: guitarSampleRate)
@@ -3445,9 +3495,9 @@ func renderOfflineStudioMix(
     }
     outFile.close()
     guard rename(temporary.path, outURL.path) == 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
-    let bandDesc = ([useStudioDrums ? "SoCal Kit" : "Apple GM Kit", labels.bass, labels.keys, labels.horns]
+    let bandDesc = ([drumSource, labels.bass, labels.keys, labels.horns]
         + (style == .orchestra ? [labels.winds] : [])).joined(separator: " + ")
     print(String(format: "Rendered Studio Mix (%@, livePeak=%.2f) -> %@",
                  bandDesc, bandPeak, outURL.path))
-    return bandPeak
+    return OfflineStudioMix(bandPeak: bandPeak, drumSource: drumSource)
 }

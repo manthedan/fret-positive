@@ -1,7 +1,31 @@
 #!/usr/bin/env bash
+# Builds FretPositive.app at the repository root.
+#
+#   ./live_jam/build_app.sh                       local development build, signed ad hoc
+#   REDISTRIBUTABLE=1 ./live_jam/build_app.sh     release build (same as --redistributable): leaves out
+#                                                 live_jam/kit_socal, so the bundle holds no third-party samples
+#
+# Environment:
+#   VERSION         CFBundleShortVersionString (default 2.0)
+#   BUILD_NUMBER    CFBundleVersion (default: VERSION without its dots, so 2.0 -> 20)
+#   SIGN_IDENTITY   codesign identity (default "-", ad hoc). A real identity, such as
+#                   "Developer ID Application: Name (TEAMID)", signs with the Hardened Runtime, a secure
+#                   timestamp and live_jam/entitlements.plist, ready for notarization.
+#
+# scripts/package_release.sh wraps this into a checked .zip / .dmg release.
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+REDISTRIBUTABLE="${REDISTRIBUTABLE:-0}"
+for arg in "$@"; do
+  case "$arg" in
+    --redistributable) REDISTRIBUTABLE=1 ;;
+    *) echo "build_app.sh: unknown argument: $arg" >&2; exit 2 ;;
+  esac
+done
+VERSION="${VERSION:-2.0}"
+BUILD_NUMBER="${BUILD_NUMBER:-${VERSION//./}}"
+SIGN_IDENTITY="${SIGN_IDENTITY:--}"
 LIVE_DIR="$ROOT_DIR/live_jam"
 APP_DIR="$ROOT_DIR/FretPositive.app"
 CONTENTS="$APP_DIR/Contents"
@@ -43,13 +67,21 @@ swiftc -I "$LIVE_DIR/RealtimeAudio" -target "$(uname -m)-apple-macosx15.0" -O -D
   "$LIVE_DIR/gui/LiveJamApp.swift" \
   -o "$MACOS_DIR/FretPositive"
 
-# 2. Bundle Studio SoCal Drum Kit & MIT JIT-MPE S-s1 weights (403 KB) inside Resources
-if [ -d "$LIVE_DIR/kit_socal" ]; then
+# 2. Resources: the MIT JIT-MPE S-s1 weights (404 KB) and every licence notice the bundle must carry.
+#    The SoCal studio kit is copied into local development builds only. It is extracted from Apple's Logic Pro
+#    sound library and may not be redistributed (see LICENSING_AND_ASSETS.md); without it the app plays its
+#    built-in acoustic kit.
+if [ "$REDISTRIBUTABLE" = "1" ]; then
+  echo "Redistributable build: live_jam/kit_socal is left out (the built-in acoustic kit plays instead)."
+elif [ -d "$LIVE_DIR/kit_socal" ]; then
   cp -R "$LIVE_DIR/kit_socal" "$RES_DIR/kit_socal"
 fi
 if [ -f "$LIVE_DIR/models/jit_mpe_s1.bin" ]; then
   cp "$LIVE_DIR/models/jit_mpe_s1.bin" "$RES_DIR/jit_mpe_s1.bin"
 fi
+cp "$ROOT_DIR/LICENSE" "$RES_DIR/LICENSE"
+cp "$ROOT_DIR/THIRD_PARTY_LICENSES.md" "$RES_DIR/THIRD_PARTY_LICENSES.md"
+cp "$LIVE_DIR/models/JIT_MPE_LICENSE.txt" "$RES_DIR/JIT_MPE_LICENSE.txt"
 
 # 2b. Draw the app icon procedurally (sunburst soundhole + beat ring) -> Resources/AppIcon.icns
 #     Non-fatal: if icon tooling is unavailable the app still builds, just with the generic icon.
@@ -64,7 +96,7 @@ fi
 rm -rf "$ICON_TMP"
 
 # 3. Write Info.plist with Microphone usage description so macOS shows the real native prompt
-cat > "$CONTENTS/Info.plist" << 'EOF'
+cat > "$CONTENTS/Info.plist" << EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -86,20 +118,31 @@ cat > "$CONTENTS/Info.plist" << 'EOF'
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>2.0</string>
+    <string>${VERSION}</string>
     <key>CFBundleVersion</key>
-    <string>20</string>
+    <string>${BUILD_NUMBER}</string>
     <key>LSMinimumSystemVersion</key>
     <string>15.0</string>
     <key>NSHighResolutionCapable</key>
     <true/>
+    <key>NSHumanReadableCopyright</key>
+    <string>Copyright © 2026 Fret Positive Contributors. MIT License.</string>
     <key>NSMicrophoneUsageDescription</key>
     <string>Fret Positive listens to your acoustic guitar in real time on-device so the band and orchestra can follow your timing, dynamics, and solos.</string>
 </dict>
 </plist>
 EOF
 
-# 4. Ad-hoc sign the bundle so macOS Gatekeeper / TCC Microphone permission works cleanly
-codesign --force --deep --sign - "$APP_DIR" >/dev/null 2>&1 || true
+# 4. Sign the bundle. Finder metadata is removed first: codesign refuses to seal it.
+#    Ad hoc (the default) is enough for Gatekeeper and the microphone prompt on the Mac that built it. A real
+#    identity signs for distribution: Hardened Runtime, secure timestamp and the microphone entitlement.
+find "$APP_DIR" \( -name .DS_Store -o -name '._*' \) -delete
+xattr -cr "$APP_DIR"
+if [ "$SIGN_IDENTITY" = "-" ]; then
+  codesign --force --deep --sign - "$APP_DIR"
+else
+  codesign --force --deep --options runtime --entitlements "$LIVE_DIR/entitlements.plist" --timestamp \
+    --sign "$SIGN_IDENTITY" "$APP_DIR"
+fi
 
-echo "Built $APP_DIR successfully!"
+echo "Built $APP_DIR successfully! (version $VERSION, build $BUILD_NUMBER)"
