@@ -1,0 +1,4 @@
+module RealtimeAudio {
+    header "RealtimeAudio.h"
+    export *
+}

@@ -23,7 +23,7 @@ GUI=(live_jam/gui/StageSignal.swift live_jam/gui/StageTheme.swift live_jam/gui/C
      live_jam/gui/FretboardGlowView.swift live_jam/gui/StageViews.swift live_jam/gui/ChartViews.swift live_jam/gui/DeckViews.swift
      live_jam/gui/JamStudioViewModel.swift live_jam/gui/JamStudioView.swift)
 
-swiftc -O -DACCELERATE_NEW_LAPACK -Xcc -DACCELERATE_NEW_LAPACK -parse-as-library \
+swiftc -I live_jam/RealtimeAudio -O -DACCELERATE_NEW_LAPACK -Xcc -DACCELERATE_NEW_LAPACK -parse-as-library \
   -framework SwiftUI -framework AppKit -framework AVFoundation -framework CoreAudio -framework AudioToolbox \
   -framework Accelerate -framework UniformTypeIdentifiers \
   "${CORE[@]}" "${GUI[@]}" evals/bench_hotpaths.swift -o "$OUT/bench_hotpaths"

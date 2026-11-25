@@ -242,8 +242,8 @@ final class RousseauVisualizerState: ObservableObject {
 
     // MARK: Keyboard geometry & names
 
-    /// ASCII note name ("F#4") — also the spelling written to `solo_events.json`.
-    static func midiNoteName(_ midi: Int) -> String {
+    /// ASCII note name ("F#4") — also the spelling written to `solo_events.json` (from the engine's queue).
+    nonisolated static func midiNoteName(_ midi: Int) -> String {
         let names = ["C", "C#", "D", "Eb", "E", "F", "F#", "G", "Ab", "A", "Bb", "B"]
         let pc = ((midi % 12) + 12) % 12
         let oct = (midi / 12) - 1
@@ -503,7 +503,7 @@ struct RousseauCanvas: View {
         .accessibilityHidden(true)
     }
 
-    static let obsidian = Color(red: 0.031, green: 0.035, blue: 0.055)   // #08090E
+    nonisolated static let obsidian = Color(red: 0.031, green: 0.035, blue: 0.055)   // #08090E
 
     // Venue-independent paints, built once (a `Gradient` made inside the draw path costs 2–6 heap
     // allocations each time; these are drawn up to 36 times a frame).
@@ -1099,9 +1099,9 @@ struct GlowStageHeader: View {
 
     /// 12 pt inset + captions (20) + chords (88) + 3 + voicing line (24): sized to read from three metres —
     /// a 76 pt hero and a 54 pt NEXT chord whose quality suffix (`m7`, `♯11`, `♭5`) is heavy enough to carry.
-    static let height: CGFloat = 147
+    nonisolated static let height: CGFloat = 147
 
-    private static let heroSize: CGFloat = 76
+    nonisolated private static let heroSize: CGFloat = 76
     private static let nextSize: CGFloat = 54
     private static let cellWidth: CGFloat = 320
     private static let gap: CGFloat = 28
@@ -1328,9 +1328,9 @@ struct SoloChordTrail: View {
     @ObservedObject var vm: JamStudioViewModel
     @ObservedObject var vis: RousseauVisualizerState
 
-    static let height: CGFloat = 36
+    nonisolated static let height: CGFloat = 36
     /// Extra top scrim the glow canvases keep solid in Solo Glow: the pill plus its breathing room.
-    static let shelter: CGFloat = height + 14
+    nonisolated static let shelter: CGFloat = height + 14
 
     var body: some View {
         let theme = vm.theme

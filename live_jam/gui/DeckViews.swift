@@ -806,6 +806,16 @@ struct SoloFooter: View {
 
     static let height: CGFloat = 58
 
+    static func statusCopy(_ status: JamStudioViewModel.SoloRecordingStatus, fretboard: Bool) -> (full: String, short: String) {
+        switch status {
+        case .saving:   return ("Saving dry take · FretPositiveSessions", "Saving dry take")
+        case .starting: return ("Starting dry take…", "Starting take…")
+        case .stopped:  return ("Recording stopped — this take is not being saved", "Recording stopped")
+        case .off:
+            return (fretboard ? "Not recording — just you and the fretboard" : "Not recording — just you and the keys", "Not recording")
+        }
+    }
+
     var body: some View {
         let theme = vm.theme
         HStack(spacing: 14) {
@@ -822,14 +832,11 @@ struct SoloFooter: View {
             }
             Rectangle().fill(StageTheme.hairline).frame(width: 1, height: 26)
             // The full sentence where there is room; a shorter one before it would ever truncate.
+            // Bound to what is really reaching the disk, not to the Rec switch: a take whose file could not
+            // be created, or whose writer failed mid-take, never reads "Saving".
             ViewThatFits(in: .horizontal) {
-                status(vm.recordSession
-                       ? "Saving dry take · FretPositiveSessions"
-                       : (vm.soloVisualizer == .fretboard
-                          ? "Not recording — just you and the fretboard"
-                          : "Not recording — just you and the keys"),
-                       theme: theme)
-                status(vm.recordSession ? "Saving dry take" : "Not recording", theme: theme)
+                status(Self.statusCopy(vm.soloRecordingStatus, fretboard: vm.soloVisualizer == .fretboard).full, theme: theme)
+                status(Self.statusCopy(vm.soloRecordingStatus, fretboard: vm.soloVisualizer == .fretboard).short, theme: theme)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             RecPill(isOn: vm.recordSession, live: vm.isRecordingLive, ink: theme.ink, height: 30) { vm.toggleRecording() }

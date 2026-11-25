@@ -43,6 +43,7 @@ final class PolyphonicGuitarTracker {
     private var history: [Float]
     private var historyHead = 0
     private let historyCap: Int
+    var inputDurationSec: Double { Double(totalSamplesFed + Int64(accumFill)) / sampleRate }
     private var totalSamplesFed: Int64 = 0
     /// The hop being assembled: exactly `hopSize` slots, filled up to `accumFill`.
     private var sampleAccum: [Float] = []
@@ -158,7 +159,7 @@ final class PolyphonicGuitarTracker {
         activeVoices.reserveCapacity(45)
         recentPlucks.reserveCapacity(8)
         eventScratch.reserveCapacity(16)
-        let scale = sampleRate > 64000.0 ? 2 : 1
+        let scale = sampleRate > 128000 ? 4 : (sampleRate > 64000 ? 2 : 1)
         self.stages = [
             (1024 * scale, 57, 1.50,  Int64(192 * scale)), // Stage 0: +4ms shift, 21.3ms win -> ~25ms commit
             (2048 * scale, 40, 1.25,  Int64(864 * scale)), // Stage 1: +18ms shift (past body thump!), 42.7ms win -> ~60ms commit
@@ -635,8 +636,7 @@ final class PolyphonicGuitarTracker {
         //    - Stage 0 (21ms @ +4ms): ultra-fast commit (~25ms) for clean isolated trebles >= A3 with no low-end thump
         //    - Stage 1 (43ms @ +18ms): acoustic body resonance T(1,1) decays 4x -> dead-on 220Hz A3 / 293Hz D4 / 370Hz F#4!
         //    - Stage 2 (64ms @ +20ms): full-ring tie-breaker for quiet bass & simultaneous chord strums!
-        let scale = sampleRate > 64000.0 ? 2 : 1
-        let guardSamples = Int64(256 * scale)
+        let guardSamples = Int64(hopSize)
 
         var idx = 0
         while idx < pendingOnsets.count {

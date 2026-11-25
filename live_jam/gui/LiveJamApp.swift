@@ -2,7 +2,14 @@ import SwiftUI
 import AppKit
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
-    var onTerminate: (() -> Void)?
+    /// Asks the studio to wind down whatever is live. Returns false when nothing is running; otherwise
+    /// calls the handed-in closure once the take is closed and its files are on disk.
+    var beginTermination: ((@escaping @MainActor @Sendable () -> Void) -> Bool)?
+    /// Answers the pending quit exactly once: when the wind-down finishes, or when the watchdog gives up on it.
+    private var terminationReply: DeadlineOneShot?
+    /// How long a quit waits for the take to close. CoreAudio can hang tearing down a device that vanished;
+    /// without a bound, `.terminateLater` would then leave the app unquittable short of a force-quit.
+    static let terminationWatchdogSec = 8.0
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
@@ -15,8 +22,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return true
     }
 
-    func applicationWillTerminate(_ notification: Notification) {
-        onTerminate?()
+    /// ⌘Q (or closing the window) mid-take: hold the quit until the recording is closed and the session
+    /// telemetry is flushed — `applicationWillTerminate` is too late to wait for another queue.
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        if terminationReply != nil { return .terminateLater }
+        // Armed before the wind-down starts, so even a teardown that never returns is answered. The one-shot
+        // guarantees `reply(toApplicationShouldTerminate:)` is sent once, whichever of the two gets there first.
+        let reply = DeadlineOneShot(timeoutSec: Self.terminationWatchdogSec, queue: .main, onTimeout: {
+            NSLog("Quit watchdog expired after 8 seconds waiting for session teardown.")
+        }) {
+            NSApp.reply(toApplicationShouldTerminate: true)
+        }
+        guard let begin = beginTermination, begin({ reply.fulfill() }) else {
+            reply.cancel()
+            return .terminateNow
+        }
+        terminationReply = reply
+        return .terminateLater
     }
 }
 
@@ -30,8 +52,8 @@ struct LiveJamStudioApp: App {
         WindowGroup("Fret Positive") {
             JamStudioView(vm: vm)
                 .onAppear {
-                    appDelegate.onTerminate = { [weak vm] in
-                        Task { @MainActor in vm?.stopJam(reason: "app_quit") }
+                    appDelegate.beginTermination = { [vm] finished in
+                        vm.stopJamForTermination(completion: finished)
                     }
                     installKeyboardShortcuts()
                 }
@@ -137,7 +159,7 @@ struct LiveJamStudioApp: App {
                     vm.showShortcuts = false
                     return nil
                 }
-                if vm.isLiveOrBusy {
+                if vm.isLiveOrBusy || vm.isMicTesting {
                     vm.stopJam(reason: "escape_key")
                     return nil
                 }
