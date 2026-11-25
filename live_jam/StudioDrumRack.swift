@@ -6,15 +6,13 @@ import RealtimeAudio
 import Accelerate
 
 enum AudioHostClock {
-    /// The host time of a render quantum in seconds, or nil when CoreAudio did not supply a usable one: the
-    /// flag is clear, or the flag is set on a zero timestamp (seen while a device is (re)starting). A zero taken
-    /// at face value would put the quantum at the dawn of the host clock and every pending hit "in the future".
+    /// Nil when the flag is clear, or set on a zero timestamp (seen while a device restarts): a zero taken at face
+    /// value would put every pending hit "in the future".
     @inline(__always)
     static func hostSeconds(flags: AudioTimeStampFlags, hostTime: UInt64, secondsPerTick: Double) -> Double? {
         guard flags.rawValue & AudioTimeStampFlags.hostTimeValid.rawValue != 0, hostTime > 0 else { return nil }
         return Double(hostTime) * secondsPerTick
     }
-
 
     static let secondsPerTick: Double = {
         var timebase = mach_timebase_info_data_t()
@@ -23,16 +21,9 @@ enum AudioHostClock {
     }()
 }
 
-// MARK: - Studio Multi-Sampled Drum Rack (Render-Thread-Owned Voices + Sample-Accurate Queue)
-
-/// Polyphonic, round-robin, velocity-sensitive stereo drum rack backed by real studio WAV one-shots.
-/// Codex v2 P1 fixes:
-///   - Render thread has SOLE ownership of voice playback state (NEVER drops a quantum to silence!).
-///   - Trigger/reset commands (and the master volume) cross via a fixed SPSC queue and an atomic gain.
-///   - Supports sample-accurate intra-quantum `targetHostSec` scheduling on the audio render clock!
-///   - Validates all 11 required GM articulations on load before accepting the kit.
-///   - All sample PCM lives in ONE contiguous heap block, addressed by plain offsets: the render thread
-///     touches no array storage, takes no reference counts and never allocates or frees.
+/// The render thread solely owns voice state. Triggers, resets and the master volume cross through a fixed SPSC
+/// queue and an atomic gain. All sample PCM lives in one contiguous heap block addressed by offsets: the render
+/// thread touches no array storage, takes no reference counts and never allocates or frees.
 final class StudioDrumRack {
     static let requiredNotes: [UInt8] = [
         GMDrum.kick, GMDrum.rim, GMDrum.snare,
@@ -41,15 +32,12 @@ final class StudioDrumRack {
         GMDrum.hiTom, GMDrum.ride,
     ]
 
-    /// One one-shot: channel start offsets (in floats) into `pcm`, and its length in frames.
-    /// A mono file has `right == left`.
     private struct Sample {
         let left: Int
         let right: Int
         let length: Int
     }
 
-    /// Round-robin samples of one MIDI note: `samples[first ..< first + count]`.
     private struct NoteSamples {
         var first = 0
         var count = 0
@@ -58,14 +46,14 @@ final class StudioDrumRack {
     private struct Voice {
         var active: Bool = false
         var note: UInt8 = 0
-        var sample: Int = 0   // index into `samples`
+        var sample: Int = 0
         var pos: Int = 0
-        var delaySamples: Int = 0 // sample-accurate intra-quantum onset offset!
-        var gain: Float = 1.0     // velocity curve only: the master volume is applied while mixing
+        var delaySamples: Int = 0
+        var gain: Float = 1.0 // velocity only: the master volume is applied while mixing
         var choking: Bool = false
         var chokeGain: Float = 1.0
         var fadeStartOffset: Int = 0
-        var fastFade: Bool = false // reset / mute: a 4 ms fade-out instead of the 14 ms hi-hat choke
+        var fastFade: Bool = false
     }
 
     private enum Command {
@@ -76,21 +64,17 @@ final class StudioDrumRack {
         case resetAll
     }
 
-    // Sample bank. Written once by `loadKit` (before the first render) and immutable from then on, so the render
-    // thread reads it without any synchronisation. Raw heap blocks, freed in `deinit`.
-    private var pcm: UnsafeMutablePointer<Float>?                 // every sample's channels, back to back
-    private var samples: UnsafeMutablePointer<Sample>?            // grouped by note
-    private let noteSamples: UnsafeMutablePointer<NoteSamples>    // [128]
+    // Written once by `loadKit` before the first render, immutable afterwards: the render thread reads it unsynchronised.
+    private var pcm: UnsafeMutablePointer<Float>?
+    private var samples: UnsafeMutablePointer<Sample>?
+    private let noteSamples: UnsafeMutablePointer<NoteSamples>
 
-    // Render-thread-ONLY state (never touched outside render thread once running!). Fixed heap blocks rather
-    // than Swift arrays, so the render path carries no copy-on-write uniqueness check or reallocation branch.
-    private let roundRobinIdx: UnsafeMutablePointer<Int>          // [128]
+    // Render-thread-only. Fixed heap blocks, so the render path has no copy-on-write check or reallocation branch.
+    private let roundRobinIdx: UnsafeMutablePointer<Int>
     private static let playingVoices = 32
-    // The second half holds stolen voices only while their 4 ms release renders.
     private static let voiceCapacity = playingVoices * 2
-    private let voices: UnsafeMutablePointer<Voice>               // [voiceCapacity]
+    private let voices: UnsafeMutablePointer<Voice>
     private var renderVoiceCount = playingVoices
-    /// A host-clock hit waiting for the quantum its target falls in.
     private struct PendingHit {
         var note: UInt8
         var velocity: UInt8
@@ -99,15 +83,14 @@ final class StudioDrumRack {
         var logicalSlot: Int
     }
     private static let maxPendingHits = 128
-    private let pendingScheduled: UnsafeMutablePointer<PendingHit>   // [maxPendingHits], fixed heap block
+    private let pendingScheduled: UnsafeMutablePointer<PendingHit>
     private var pendingCount = 0
-    /// Where the previous quantum ended on the host clock: a quantum that arrives without a usable timestamp
-    /// continues from here instead of losing the clock. Nil until the first timestamped quantum.
+    /// Where the previous quantum ended: a quantum without a usable timestamp continues from here.
     private var clockContinuationHostSec: Double?
-    private var mixedVolume: Float = StudioDrumRack.defaultVolume // volume the previous quantum ended on
+    private var mixedVolume: Float = StudioDrumRack.defaultVolume
 
-    // Producers serialize only with other producers. A slot is immutable from publication until
-    // the consumer releases its tail. The two overflow cutoffs cover control commands even at capacity.
+    // Producers serialize only with each other. A slot is immutable from publication until the consumer releases
+    // its tail; the two overflow cutoffs carry control commands even at capacity.
     private let producerLock = OSAllocatedUnfairLock()
     private let incomingCmds: UnsafeMutablePointer<Command>
     private let head = Atomic<Int>(0)
@@ -117,14 +100,13 @@ final class StudioDrumRack {
     private let sharedVolume = Atomic<UInt32>(StudioDrumRack.defaultVolume.bitPattern)
     fileprivate let secondsPerTick = AudioHostClock.secondsPerTick
 
-    private static let defaultVolume: Float = 0.82 // Tuned for live headroom alongside Logic EXS Bass + Rhodes
+    private static let defaultVolume: Float = 0.82
     private let sampleRate: Double
-    private let chokeDecay: Float     // hi-hat choke: 14 ms time constant
-    private let fastFadeDecay: Float  // reset / mute: down 54 dB in 4 ms — silent to the ear, and click-free
+    private let chokeDecay: Float // 14 ms hi-hat choke
+    private let fastFadeDecay: Float // 4 ms reset / mute fade: click-free
     private(set) var loadedKitName: String = "none"
 
-    /// Master gain of the whole rack, ringing voices included. Safe to set from any control thread: the render
-    /// thread adopts it at the top of its next quantum and ramps to it across that quantum (no zipper click).
+    /// Any control thread may set it: the render thread adopts it at its next quantum and ramps across that quantum.
     var volume: Float {
         get { Float(bitPattern: sharedVolume.load(ordering: .relaxed)) }
         set { sharedVolume.store(newValue.bitPattern, ordering: .relaxed) }
@@ -150,8 +132,7 @@ final class StudioDrumRack {
     }
 
     deinit {
-        // Runs on whichever thread drops the last reference. The source node holds one for as long
-        // as it exists (see `makeSourceNode`), so that is never the render thread.
+        // Runs wherever the last reference drops. The source node holds one while it exists, so never on the render thread.
         pcm?.deallocate()
         samples?.deallocate()
         noteSamples.deallocate()
@@ -161,8 +142,6 @@ final class StudioDrumRack {
         pendingScheduled.deallocate()
     }
 
-    /// Load and validate all 11 required GM articulations before accepting the studio kit.
-    /// One-shot: call it before the rack renders; a rack that already holds a kit refuses another.
     func loadKit(directory: URL) -> Bool {
         guard !isLoaded else { return false }
         let manifestURL = directory.appendingPathComponent("kit_manifest.json")
@@ -188,10 +167,8 @@ final class StudioDrumRack {
         return install(loaded, kitName: directory.lastPathComponent)
     }
 
-    /// Display name of the kit `loadBuiltInAcousticKit()` installs.
     static let builtInAcousticKitName = "Built-in Acoustic"
 
-    /// Both kits install into the same immutable PCM bank before rendering starts.
     func loadBuiltInAcousticKit() -> Bool {
         guard !isLoaded else { return false }
         var loaded = [[LoadedWav]](repeating: [], count: 128)
@@ -201,15 +178,12 @@ final class StudioDrumRack {
         return install(loaded, kitName: Self.builtInAcousticKitName)
     }
 
-    /// Validates the 11 required articulations, then packs every one-shot into the rack's sample bank.
-    /// The rack is untouched unless the whole kit is accepted.
     private func install(_ loaded: [[LoadedWav]], kitName: String) -> Bool {
         assert(!isLoaded && loaded.count == 128)
         for req in StudioDrumRack.requiredNotes {
             guard !loaded[Int(req)].isEmpty else { return false }
         }
 
-        // Pack every one-shot into one contiguous block and record where each channel starts.
         let sampleCount = loaded.reduce(0) { $0 + $1.count }
         let floatCount = loaded.joined().reduce(0) { $0 + $1.left.count + ($1.right?.count ?? 0) }
         let block = UnsafeMutablePointer<Float>.allocate(capacity: max(1, floatCount))
@@ -240,8 +214,7 @@ final class StudioDrumRack {
     private static let maxQueuedTriggers = 128
     private static let commandCapacity = maxQueuedTriggers + 64
 
-    /// Appends one command for the render thread. A full queue drops further TRIGGERS only: a cancel or reset is
-    /// always accepted, because losing one leaves hits the band already retracted to sound as ghost notes.
+    /// A full queue drops triggers only: a lost cancel or reset would leave retracted hits sounding as ghost notes.
     private func enqueue(_ command: Command) {
         producerLock.lock()
         defer { producerLock.unlock() }
@@ -261,12 +234,10 @@ final class StudioDrumRack {
         head.store(write + 1, ordering: .releasing)
     }
 
-    /// Enqueue an immediate hit (used for calibration clicks, count-in, and offline rendering).
     func trigger(note: UInt8, velocity: UInt8) {
         enqueue(.triggerImmediate(note: note, velocity: velocity))
     }
 
-    /// Enqueue a sample-accurately timestamped hit on the CoreAudio host clock (tagged with logical bar+slot)!
     func scheduleTrigger(note: UInt8, velocity: UInt8, atHostSec targetHostSec: Double, barIdx: Int, logicalSlot: Int) {
         enqueue(.triggerScheduled(note: note, velocity: velocity, targetHostSec: targetHostSec, barIdx: barIdx, logicalSlot: logicalSlot))
     }
@@ -279,17 +250,11 @@ final class StudioDrumRack {
         enqueue(.cancelAfterHostSec(hostSec))
     }
 
-    /// Silences the rack: queued and scheduled hits are dropped and ringing voices fade out over 4 ms
-    /// (a hard cut mid-waveform is an audible click on every mute and stop).
     func resetAllVoices() {
         enqueue(.resetAll)
     }
 
-    /// Create a CoreAudio AVAudioSourceNode that renders active voices directly with sample-accurate timestamps.
-    ///
-    /// The node holds the rack strongly (the rack does not hold the node, so there is no cycle). The rack
-    /// therefore outlives every render call, and its sample block is released wherever the node is torn down —
-    /// never by a render call dropping the last reference on the audio thread.
+    /// The node retains the rack (not the reverse), so the rack outlives every render call and is never freed on the audio thread.
     func makeSourceNode(format: AVAudioFormat) -> AVAudioSourceNode {
         LJDrumSource(format, self)
     }
@@ -319,12 +284,11 @@ final class StudioDrumRack {
     private var lastAppliedReset = -1
     private func releaseVoices() {
         for i in 0..<renderVoiceCount where voices[i].active {
-            // A voice that has not sounded yet simply never starts; a ringing one fades out.
             if voices[i].pos == 0 { voices[i].active = false } else { voices[i].choking = true; voices[i].fastFade = true; voices[i].fadeStartOffset = 0 }
         }
     }
 
-    /// Render `frames` stereo samples. Called ONLY by the audio render thread (or single-threaded offline renderer).
+    /// Render thread only (or the single-threaded offline renderer).
     func renderInto(left: UnsafeMutablePointer<Float>, right: UnsafeMutablePointer<Float>, frames: Int, quantumStartHostSec: Double? = nil) {
         memset(left, 0, frames * MemoryLayout<Float>.size)
         memset(right, 0, frames * MemoryLayout<Float>.size)
@@ -371,8 +335,7 @@ final class StudioDrumRack {
                 }
                 pendingCount = kept
             }
-            // An overflowing control arrived after this slot. Apply it in FIFO order before
-            // any commands published later. A reset also releases voices already ringing.
+            // An overflowing control arrived after this slot: apply it in FIFO order before commands published later.
             if index + 1 == reset {
                 releaseVoices()
                 lastAppliedReset = reset
@@ -383,10 +346,8 @@ final class StudioDrumRack {
 
         tail.store(end, ordering: .releasing)
 
-        // 2) Fire any host-clock-scheduled hits whose target falls inside this render quantum!
-        //    A quantum with no usable timestamp continues the clock from the end of the previous one. Before the
-        //    first timestamp there is no clock at all: scheduled hits then WAIT for one — they are never dumped
-        //    onto frame 0 (which played a whole bar of future hits as one flam).
+        // A quantum without a timestamp continues the clock from the previous one. Before the first timestamp, scheduled
+        // hits wait: dumping them on frame 0 would play a bar of future hits as one flam.
         if let qStart = quantumStartHostSec ?? clockContinuationHostSec {
             let qDur = Double(frames) / sampleRate
             let qEnd = qStart + qDur
@@ -408,10 +369,8 @@ final class StudioDrumRack {
             pendingCount = keepIdx
         }
 
-        // 3) Mix all active voices (sole ownership -> NEVER skips a quantum!)
         guard let pcm = pcm, let samples = samples else { return }
-        // The master volume scales every voice while mixing, so a fader move reaches ringing cymbals too. A change
-        // is ramped across this quantum; at a steady volume the product below is exactly the old baked-in gain.
+        // The master volume scales voices while mixing (a fader move reaches ringing cymbals), ramped across this quantum.
         let volFrom = mixedVolume, volTo = targetVolume
         mixedVolume = volTo
         let volStep = (volTo - volFrom) / Float(max(1, frames))
@@ -460,7 +419,6 @@ final class StudioDrumRack {
                     voices[vIdx].active = false
                 }
             } else {
-                // One pass per channel: dst += src * gain.
                 vDSP_vsma(srcL, 1, &g, dstL, 1, dstL, 1, vDSP_Length(count))
                 vDSP_vsma(srcR, 1, &g, dstR, 1, dstR, 1, vDSP_Length(count))
                 pos += count
@@ -480,12 +438,9 @@ final class StudioDrumRack {
         let bank = noteSamples[Int(note)]
         guard bank.count > 0 else { return }
 
-        // Real hi-hat choke group: Closed Hat / Pedal Hat chokes ringing Open Hat smoothly — from the sample the
-        // closing hit lands on, exactly like a voice steal. The open hat keeps ringing untouched up to there.
+        // Choke group: a closed or pedal hat fades a ringing open hat from the sample the closing hit lands on.
         if note == GMDrum.closedHat || note == GMDrum.pedalHat {
             for i in 0..<renderVoiceCount where voices[i].active && voices[i].note == GMDrum.openHat && !voices[i].choking {
-                // An open hat that has not sounded yet starts `delaySamples` into this quantum; one that only
-                // starts AFTER the closing hit is not ringing when it lands, so it is left alone.
                 let startsAt = voices[i].pos == 0 ? voices[i].delaySamples : 0
                 guard startsAt <= delaySamples else { continue }
                 voices[i].choking = true
@@ -518,7 +473,6 @@ final class StudioDrumRack {
         voices[slot] = Voice(active: true, note: note, sample: sample, pos: 0, delaySamples: delaySamples, gain: gain, choking: false, chokeGain: 1.0, fastFade: false)
     }
 
-    /// One one-shot at the rack's sample rate, decoded or synthesised (`right` is nil for a mono file).
     fileprivate struct LoadedWav: Sendable {
         let left: [Float]
         let right: [Float]?
@@ -527,7 +481,6 @@ final class StudioDrumRack {
     private func loadStereoWav(url: URL, targetRate: Double) -> LoadedWav? {
         guard let file = try? AVAudioFile(forReading: url) else { return nil }
         let srcFmt = file.processingFormat
-        // A zero-length or corrupt header must fail the load, not trap converting a negative frame count.
         guard file.length > 0, file.length <= Int64(UInt32.max), srcFmt.sampleRate > 0, targetRate > 0 else { return nil }
         let srcFrames = AVAudioFrameCount(file.length)
         guard let srcBuf = AVAudioPCMBuffer(pcmFormat: srcFmt, frameCapacity: srcFrames) else { return nil }
@@ -553,9 +506,7 @@ final class StudioDrumRack {
     }
 }
 
-/// Runs `source` through an `AVAudioConverter` to `format` and hands every converted chunk to `consume`.
-/// One `convert` call may stop at `.haveData` with the resampler's tail still inside the converter, so this
-/// keeps calling until `.endOfStream`. Returns false if the converter cannot be built or reports an error.
+/// One `convert` call can stop at `.haveData` with the resampler's tail still inside: loop until `.endOfStream`.
 func convertWholeBuffer(_ source: AVAudioPCMBuffer, to format: AVAudioFormat, consume: (AVAudioPCMBuffer) -> Void) -> Bool {
     guard source.frameLength > 0, source.format.sampleRate > 0, format.sampleRate > 0,
           let converter = AVAudioConverter(from: source.format, to: format) else { return false }
@@ -589,24 +540,14 @@ func renderDrums(_ raw: UnsafeMutableRawPointer, _ timestamp: UnsafePointer<Audi
     }
 }
 
-// MARK: - Built-in Acoustic Kit (procedural: original work under this project's MIT licence, no sample files)
-
-/// Synthesises the built-in acoustic drum kit: all 11 GM articulations the band plays, two or three round-robin
-/// takes of each, in stereo at the rack's sample rate.
-///
-/// Nothing here is recorded or derived from a recording. Every one-shot is built from sine modes, FM operators
-/// and filtered noise, with a fixed seed per take, so every build of the app renders exactly the same kit. It
-/// runs once per sample rate, on the thread that loads the kit (never on the render thread).
-///
-/// Each take is normalised to the level its counterpart in the optional external studio kit plays at, so the
-/// band's mix balance holds whichever kit is loaded.
+/// Nothing here is recorded or derived from a recording: sine modes, FM operators and filtered noise with a fixed
+/// seed per take, so every build renders the same kit. Runs once per sample rate, never on the render thread.
 private enum BuiltInAcousticKit {
     typealias OneShot = StudioDrumRack.LoadedWav
     typealias Kit = [(note: UInt8, shots: [OneShot])]
 
     private static let cache = OSAllocatedUnfairLock<(sampleRate: Double, kit: Kit)?>(initialState: nil)
 
-    /// The kit at `sampleRate`. The latest render is kept, so restarting the band does not synthesise it again.
     static func oneShots(sampleRate: Double) -> Kit {
         cache.withLock { cached in
             if let cached, cached.sampleRate == sampleRate { return cached.kit }
@@ -632,9 +573,6 @@ private enum BuiltInAcousticKit {
         ]
     }
 
-    // MARK: Drums
-
-    /// Kick: a batter head whose pitch falls as it relaxes, a wooden shell knock, and a felt beater on top.
     private static func kick(_ take: Int, _ sr: Double) -> OneShot {
         let tune = [1.0, 0.985, 1.012][take], beater = [1.0, 0.84, 1.12][take], sustain = [1.0, 1.07, 0.94][take]
         let n = Int(0.62 * sr)
@@ -643,7 +581,7 @@ private enum BuiltInAcousticKit {
         membrane(&drum, sr, restHz: 80 * tune, strikeHz: 176 * tune, glide: 0.014, decay: 0.045, gain: 0.30, attack: 0.001)
         ring(&drum, sr, hz: 228 * tune, decay: 0.028, gain: 0.09)
         ring(&drum, sr, hz: 396 * tune, decay: 0.016, gain: 0.045)
-        for i in 0..<n { drum[i] = tanh(1.1 * drum[i]) }   // the shell compresses a hard hit: glues the modes together
+        for i in 0..<n { drum[i] = tanh(1.1 * drum[i]) }
 
         let felt = noise(Int(0.05 * sr), seed: 0x4B10 + UInt64(take),
                          [Biquad(.bandpass, hz: 2400, q: 0.8, sr), Biquad(.lowpass, hz: 6500, q: 0.707, sr)])
@@ -653,11 +591,10 @@ private enum BuiltInAcousticKit {
 
         var out = Stereo(frames: n)
         out.add(drum, pan: 0)
-        room(drum, sr, rt60: 0.28, highpassHz: 180, amount: 0.07, into: &out)   // the low end stays dry and centred
+        room(drum, sr, rt60: 0.28, highpassHz: 180, amount: 0.07, into: &out)
         return finish(out, peak: 0.88, sr)
     }
 
-    /// Snare: two head modes, the stick's crack, and the wires underneath, which buzz against the head.
     private static func snare(_ take: Int, _ sr: Double) -> OneShot {
         let tune = [1.0, 0.988, 1.013][take], crack = [1.0, 0.88, 1.10][take], wireRing = [1.0, 1.10, 0.92][take]
         let n = Int(0.62 * sr)
@@ -672,7 +609,6 @@ private enum BuiltInAcousticKit {
         strike(&close, noise(Int(0.02 * sr), seed: 0x5701 + UInt64(take), [Biquad(.highpass, hz: 2200, q: 0.707, sr)]),
                sr, attack: 0.0002, decay: 0.0016, gain: 0.45 * crack)
 
-        // Wires: a broad hiss with a presence peak. They start a moment after the head and follow its motion.
         func wires(seed: UInt64) -> [Double] {
             let broad = noise(n, seed: seed, [Biquad(.highpass, hz: 1300, q: 0.707, sr), Biquad(.lowpass, hz: 8000, q: 0.707, sr)])
             let presence = noise(n, seed: seed, [Biquad(.bandpass, hz: 3400, q: 0.9, sr)])
@@ -695,7 +631,6 @@ private enum BuiltInAcousticKit {
         return finish(out, peak: 0.86, sr)
     }
 
-    /// Side stick: the stick laid across the rim. Short wooden modes over a little of the drum underneath.
     private static func rim(_ take: Int, _ sr: Double) -> OneShot {
         let tune = [1.0, 1.022][take], bite = [1.0, 0.86][take]
         let n = Int(0.30 * sr)
@@ -718,7 +653,6 @@ private enum BuiltInAcousticKit {
 
     private enum Tom { case low, mid, high }
 
-    /// Toms: a tuned head that drops in pitch after the hit, its overtones dying away faster than the note.
     private static func tom(_ which: Tom, _ take: Int, _ sr: Double) -> OneShot {
         let hz: Double, decay: Double, pan: Double, seed: UInt64
         switch which {
@@ -748,12 +682,8 @@ private enum BuiltInAcousticKit {
         return finish(out, peak: 0.76, sr)
     }
 
-    // MARK: Cymbals
-
     private enum Hat { case closed, pedal, open }
 
-    /// Hi-hats: FM metal high-passed down to its sizzle. Closed and pedal are short; open rings until the rack
-    /// chokes it with the next closed or pedal hit.
     private static func hat(_ kind: Hat, _ take: Int, _ sr: Double) -> OneShot {
         let seconds: Double, band: ClosedRange<Double>, peak: Double, seed: UInt64
         switch kind {
@@ -763,7 +693,6 @@ private enum BuiltInAcousticKit {
         }
         let tune = [1.0, 1.017, 0.989][take], length = [1.0, 1.22, 0.85][take]
         let n = Int(seconds * sr)
-        // Two takes of the same cymbals a little apart: the pair is what makes the hat wide.
         var near = metal(n, sr, tune: tune, band: band, seed: seed + UInt64(take) * 16)
         var far = metal(n, sr, tune: tune, band: band, seed: seed + UInt64(take) * 16 + 5)
         for i in 0..<n {
@@ -778,7 +707,7 @@ private enum BuiltInAcousticKit {
             far[i] *= envelope
         }
         if kind == .pedal {
-            ring(&near, sr, hz: 410, decay: 0.010, gain: 0.10)   // the pedal clamping the pair shut
+            ring(&near, sr, hz: 410, decay: 0.010, gain: 0.10)
         } else {
             let tick = noise(Int(0.006 * sr), seed: seed + 9 + UInt64(take), [Biquad(.highpass, hz: 5000, q: 0.707, sr)])
             strike(&near, tick, sr, attack: 0.0001, decay: 0.0008, gain: 0.9)
@@ -792,8 +721,6 @@ private enum BuiltInAcousticKit {
         return finish(out, peak: peak, sr)
     }
 
-    /// Crash: a field of bronze modes for the body, each with a detuned twin on the other side of the stage
-    /// for shimmer, under a wash that carries the sizzle and darkens as the cymbal rings out.
     private static func crash(_ take: Int, _ sr: Double) -> OneShot {
         let tune = [1.0, 1.06][take], sustain = [1.0, 0.90][take]
         let n = Int(2.6 * sr)
@@ -803,13 +730,13 @@ private enum BuiltInAcousticKit {
             let hz = 250 * pow(6000.0 / 250, rng.unit()) * tune
             let level = (0.5 + 0.5 * rng.unit()) * min(1, hz / 700) / (1 + pow(hz / 2200, 2))
             let decay = min(1.6, max(0.20, 2.2 * pow(450 / hz, 0.55))) * sustain * (0.8 + 0.4 * rng.unit())
-            let pan = (rng.unit() < 0.5 ? -1 : 1) * (0.6 + 0.4 * rng.unit())   // each mode well to one side...
+            let pan = (rng.unit() < 0.5 ? -1 : 1) * (0.6 + 0.4 * rng.unit())
             let twin = 1.0015 + 0.004 * rng.unit()
             ring(&out, sr, hz: hz, decay: decay, gain: level, phase: rng.unit() * 2 * .pi, pan: pan)
-            ring(&out, sr, hz: hz * twin, decay: decay, gain: level * 0.7, phase: rng.unit() * 2 * .pi, pan: -pan)   // ...its twin on the other
+            ring(&out, sr, hz: hz * twin, decay: decay, gain: level * 0.7, phase: rng.unit() * 2 * .pi, pan: -pan)
         }
         out.normalise(overFirst: Int(0.25 * sr))
-        for i in 0..<n {   // the hit spreads outward from the stick: the cymbal blooms over its first 15 ms
+        for i in 0..<n {
             let bloom = 0.6 + 0.4 * (1 - exp(-Double(i) / (0.015 * sr)))
             out.left[i] *= bloom
             out.right[i] *= bloom
@@ -819,11 +746,10 @@ private enum BuiltInAcousticKit {
         var hit = [Double](repeating: 0, count: n)
         strike(&hit, stick, sr, attack: 0.0002, decay: 0.006, gain: 1.1)
         out.add(hit, pan: 0)
-        out.scale(left: 1.0, right: 0.82)   // the crash sits left of centre
+        out.scale(left: 1.0, right: 0.82)
         return finish(out, peak: 0.78, sr)
     }
 
-    /// Ride: the stick's ping (a few strong, short modes) standing clear of a quiet, slow bed of bronze.
     private static func ride(_ take: Int, _ sr: Double) -> OneShot {
         let tune = [1.0, 1.013, 0.991][take], pingLevel = [1.0, 0.90, 1.08][take]
         let n = Int(1.6 * sr)
@@ -850,18 +776,15 @@ private enum BuiltInAcousticKit {
             ring(&out, sr, hz: mode.hz * tune, decay: mode.decay, gain: mode.gain * 0.5 * pingLevel, phase: 0, pan: mode.pan)
         }
         var stick = [Double](repeating: 0, count: n)
-        ring(&stick, sr, hz: 588 * tune, decay: 0.7, gain: 0.03)   // the bow humming under the stick
+        ring(&stick, sr, hz: 588 * tune, decay: 0.7, gain: 0.03)
         ring(&stick, sr, hz: 884 * tune, decay: 0.5, gain: 0.025)
         let tick = noise(Int(0.01 * sr), seed: 0x41F0 + UInt64(take), [Biquad(.highpass, hz: 5000, q: 0.707, sr)])
         strike(&stick, tick, sr, attack: 0.0001, decay: 0.0012, gain: 1.6 * pingLevel)
         out.add(stick, pan: 0.30)
-        out.scale(left: 0.85, right: 1.0)   // the ride sits right of centre
+        out.scale(left: 0.85, right: 1.0)
         return finish(out, peak: 0.72, sr)
     }
 
-    // MARK: Building blocks
-
-    /// A stereo work buffer. Sounds are built in Double; `finish` converts to the rack's Float.
     private struct Stereo {
         var left: [Double]
         var right: [Double]
@@ -871,7 +794,6 @@ private enum BuiltInAcousticKit {
             right = [Double](repeating: 0, count: frames)
         }
 
-        /// Equal-power gains for a stage position: -1 is hard left, 0 the centre, +1 hard right.
         static func gains(pan: Double) -> (left: Double, right: Double) {
             let angle = (max(-1, min(1, pan)) + 1) * .pi / 4
             return (cos(angle) * 2.0.squareRoot(), sin(angle) * 2.0.squareRoot())
@@ -892,7 +814,6 @@ private enum BuiltInAcousticKit {
             }
         }
 
-        /// Scales both channels so the RMS of the first `frames` (across both) is 1.
         mutating func normalise(overFirst frames: Int) {
             let count = max(1, min(frames, left.count))
             var energy = 0.0
@@ -902,7 +823,6 @@ private enum BuiltInAcousticKit {
         }
     }
 
-    /// Deterministic white noise (xorshift64*): the same seed always gives the same take.
     private struct Noise {
         private var state: UInt64
 
@@ -911,7 +831,6 @@ private enum BuiltInAcousticKit {
             if state == 0 { state = 0x9E37_79B9_7F4A_7C15 }
         }
 
-        /// Uniform in 0 ..< 1.
         mutating func unit() -> Double {
             state ^= state >> 12
             state ^= state << 25
@@ -919,11 +838,9 @@ private enum BuiltInAcousticKit {
             return Double((state &* 0x2545_F491_4F6C_DD1D) >> 11) * (1.0 / 9_007_199_254_740_992.0)
         }
 
-        /// Uniform in -1 ..< 1.
         mutating func bipolar() -> Double { unit() * 2 - 1 }
     }
 
-    /// A second-order filter section (transposed direct form II).
     private struct Biquad {
         enum Shape { case lowpass, highpass, bandpass }
         private var b0 = 1.0, b1 = 0.0, b2 = 0.0, a1 = 0.0, a2 = 0.0
@@ -959,7 +876,6 @@ private enum BuiltInAcousticKit {
         }
     }
 
-    /// `count` samples of white noise through `filters` in series, scaled to unit RMS.
     private static func noise(_ count: Int, seed: UInt64, _ filters: [Biquad]) -> [Double] {
         var rng = Noise(seed: seed), chain = filters
         var out = [Double](repeating: 0, count: count)
@@ -975,7 +891,6 @@ private enum BuiltInAcousticKit {
         return out
     }
 
-    /// Adds `source` to `out` under a linear attack and an exponential decay (times in seconds).
     private static func strike(_ out: inout [Double], _ source: [Double], _ sr: Double, attack: Double, decay: Double, gain: Double) {
         let attackFrames = max(1.0, attack * sr), fall = exp(-1 / (decay * sr))
         var level = gain
@@ -985,8 +900,6 @@ private enum BuiltInAcousticKit {
         }
     }
 
-    /// A struck drum-head mode: a sine that glides from `strikeHz` down to `restHz` as the head's tension
-    /// relaxes, under an exponential decay. Starts at a zero crossing, so it never clicks.
     private static func membrane(_ out: inout [Double], _ sr: Double, restHz: Double, strikeHz: Double, glide: Double,
                                  decay: Double, gain: Double, attack: Double) {
         let attackFrames = max(1.0, attack * sr)
@@ -1000,9 +913,7 @@ private enum BuiltInAcousticKit {
         }
     }
 
-    /// One resonant mode rung by an impulse: `gain * e^(-t/decay) * sin(2π·hz·t + phase)`, computed as a
-    /// two-pole recursion (two multiplies per sample, no `sin`), and stopped once it is 90 dB down.
-    /// Modes above the band the sample rate can carry are left out.
+    /// gain · e^(-t/decay) · sin(2π·hz·t + phase) as a two-pole recursion, stopped once it is 90 dB down.
     private static func ring(_ out: inout [Double], _ sr: Double, hz: Double, decay: Double, gain: Double, phase: Double = 0) {
         guard hz < sr * 0.45 else { return }
         let w = 2 * Double.pi * hz / sr, r = exp(-1 / (decay * sr))
@@ -1016,7 +927,6 @@ private enum BuiltInAcousticKit {
         }
     }
 
-    /// The same mode placed on the stereo stage.
     private static func ring(_ out: inout Stereo, _ sr: Double, hz: Double, decay: Double, gain: Double, phase: Double, pan: Double) {
         guard hz < sr * 0.45 else { return }
         let (toLeft, toRight) = Stereo.gains(pan: pan)
@@ -1032,8 +942,6 @@ private enum BuiltInAcousticKit {
         }
     }
 
-    /// The clang of a pair of hi-hat cymbals: six FM operators at unrelated pitches pile their sidebands into
-    /// the top octaves, a little air is added, and a steep high-pass leaves only what lies inside `band`. Unit RMS.
     private static func metal(_ n: Int, _ sr: Double, tune: Double, band: ClosedRange<Double>, seed: UInt64) -> [Double] {
         let operators: [(hz: Double, ratio: Double, index: Double)] = [
             (1047, 1.4471, 2.8), (1481, 1.6170, 2.6), (1893, 1.3183, 2.4), (2637, 1.5279, 2.1), (3229, 1.7093, 1.8), (4183, 1.4142, 1.5),
@@ -1046,7 +954,6 @@ private enum BuiltInAcousticKit {
             var carrier = rng.unit() * 2 * .pi, modulator = rng.unit() * 2 * .pi
             for i in 0..<n {
                 out[i] += sin(carrier + op.index * sin(modulator))
-                // A random walk in phase smears every sideband about 300 Hz wide: hammered bronze, not a bell.
                 carrier += carrierStep + jitter * rng.bipolar()
                 modulator += modulatorStep
             }
@@ -1065,9 +972,6 @@ private enum BuiltInAcousticKit {
         return out
     }
 
-    /// A cymbal's wash: independent noise in each channel, fading in two stages with a slow shimmer. Its top
-    /// edge falls from the upper end of `band` to `settleHz` (time constant `darken`), the way a cymbal loses
-    /// its highs first. `gain` is its level against a unit-RMS signal.
     private static func wash(_ out: inout Stereo, _ sr: Double, seed: UInt64, band: ClosedRange<Double>, settleHz: Double, darken: Double,
                              fast: Double, slow: Double, gain: Double) {
         let n = out.left.count
@@ -1090,8 +994,6 @@ private enum BuiltInAcousticKit {
         }
     }
 
-    /// A small wooden room around a close-miked drum: six damped feedback combs and two allpasses per channel,
-    /// tuned apart left and right. `amount` is the room's RMS level against the dry drum's.
     private static func room(_ dry: [Double], _ sr: Double, rt60: Double, highpassHz: Double, amount: Double, into out: inout Stereo) {
         let combMs: [[Double]] = [[9.7, 11.9, 13.3, 15.1, 17.9, 20.3], [10.3, 12.7, 14.3, 16.3, 18.7, 21.1]]
         let allpassMs: [[Double]] = [[4.1, 1.3], [4.7, 1.5]]
@@ -1105,7 +1007,7 @@ private enum BuiltInAcousticKit {
                 var line = [Double](repeating: 0, count: length), at = 0, damped = 0.0
                 for i in dry.indices {
                     let y = line[at]
-                    damped = y * 0.62 + damped * 0.38   // the walls soak up the top end first
+                    damped = y * 0.62 + damped * 0.38
                     line[at] = dry[i] + damped * feedback
                     at = at + 1 == length ? 0 : at + 1
                     wet[i] += y
@@ -1136,8 +1038,6 @@ private enum BuiltInAcousticKit {
         }
     }
 
-    /// Normalises to `peak`, fades the last 15 ms to silence (so a one-shot never ends on a step) and converts
-    /// to the rack's Float channels.
     private static func finish(_ sound: Stereo, peak: Double, _ sr: Double) -> OneShot {
         let n = sound.left.count
         let fade = max(1, min(n, Int(0.015 * sr)))

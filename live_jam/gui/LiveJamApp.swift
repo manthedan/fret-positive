@@ -2,18 +2,13 @@ import SwiftUI
 import AppKit
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
-    /// Asks the studio to wind down whatever is live. Returns false when nothing is running; otherwise
-    /// calls the handed-in closure once the take is closed and its files are on disk.
     var beginTermination: ((@escaping @MainActor @Sendable () -> Void) -> Bool)?
-    /// Answers the pending quit exactly once: when the wind-down finishes, or when the watchdog gives up on it.
     private var terminationReply: DeadlineOneShot?
-    /// How long a quit waits for the take to close. CoreAudio can hang tearing down a device that vanished;
-    /// without a bound, `.terminateLater` would then leave the app unquittable short of a force-quit.
+    /// CoreAudio can hang tearing down a vanished device: unbounded, `.terminateLater` would leave the app unquittable.
     static let terminationWatchdogSec = 8.0
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
-        // The stage is always dark: keep menus, popovers and sheets in the same light.
         NSApp.appearance = NSAppearance(named: .darkAqua)
         NSApp.activate(ignoringOtherApps: true)
     }
@@ -22,12 +17,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return true
     }
 
-    /// ⌘Q (or closing the window) mid-take: hold the quit until the recording is closed and the session
-    /// telemetry is flushed — `applicationWillTerminate` is too late to wait for another queue.
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         if terminationReply != nil { return .terminateLater }
-        // Armed before the wind-down starts, so even a teardown that never returns is answered. The one-shot
-        // guarantees `reply(toApplicationShouldTerminate:)` is sent once, whichever of the two gets there first.
+        // Armed before the wind-down starts, so a teardown that never returns is still answered, exactly once.
         let reply = DeadlineOneShot(timeoutSec: Self.terminationWatchdogSec, queue: .main, onTimeout: {
             NSLog("Quit watchdog expired after 8 seconds waiting for session teardown.")
         }) {
@@ -137,8 +129,6 @@ struct LiveJamStudioApp: App {
         }
     }
 
-    /// Single-key shortcuts for a player whose hands are on a guitar. Only the main stage window
-    /// listens, and never while a text field, sheet, popover or open panel has the keyboard.
     private func installKeyboardShortcuts() {
         guard keyMonitor == nil else { return }
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
@@ -146,7 +136,6 @@ struct LiveJamStudioApp: App {
                   window.attachedSheet == nil, window.styleMask.contains(.titled) else {
                 return event
             }
-            // Do not intercept typing when user is editing the chord chart text field!
             if let responder = window.firstResponder, responder is NSTextView {
                 return event
             }
@@ -188,7 +177,6 @@ struct LiveJamStudioApp: App {
                 }
                 return nil
             case "n":
-                // A second Nod key: easier to find than Space with a guitar in your lap.
                 if event.isARepeat { return nil }
                 if vm.phase == .jamming {
                     vm.sendCue(.nod)
@@ -214,7 +202,6 @@ struct LiveJamStudioApp: App {
                 if let n = Int(chars) { vm.toggleMute(player: n - 1) }
                 return nil
             case "p":
-                // Stage → Piano → Fretboard with a band; Piano ⇄ Fretboard in Solo Glow.
                 if vm.phase == .idle || vm.phase == .jamming || vm.phase == .soloMonitor { vm.cycleLens(); return nil }
             case "s":
                 if vm.phase == .idle { vm.toggleSoloPianoMonitor(); return nil }

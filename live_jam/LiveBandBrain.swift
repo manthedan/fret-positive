@@ -1,7 +1,5 @@
 import Foundation
 
-// MARK: - MIDI Constants & Musical Scales
-
 enum GMDrum {
     static let kick: UInt8 = 36
     static let rim: UInt8 = 37
@@ -20,21 +18,19 @@ enum JamStyle: String, Codable {
     case funk      // i7 -> IV7 Dorian funk vamp
     case blues     // 12-bar dominant blues shuffle (I7-IV7-V7)
     case neosoul   // Laid-back i9 -> IV9 groove
-    case orchestra // Full symphonic orchestra: I -> v -> bVII -> IV (Sufjan Stevens 'Chicago' D-Am-C-G!)
+    case orchestra // I -> v -> bVII -> IV
 }
 
 struct ScheduledMIDIEvent: Codable {
     let track: String     // "drums" | "bass" | "keys"
-    let barIdx: Int       // Logical bar owner (for clean slot replacement regardless of micro-timing nudge!)
-    let logicalSlot: Int  // Logical 16-slot index 0..15 (or 99 for ending)
+    let barIdx: Int
+    let logicalSlot: Int // 0..15, or 99 for the ending
     let timeSec: Double
     let note: UInt8
     let vel: UInt8
     let durSec: Double
 }
 
-// Keep the numeric pickup on the scheduler. Format its human-readable reason only
-// when a HUD or session export reads it, preserving the original string in JSON.
 @propertyWrapper
 enum DecisionReason: Codable {
     case text(String)
@@ -73,8 +69,6 @@ struct BandDecision: Codable {
     var quotedLick: [Int]
 }
 
-/// Reads a key name ("D", "F#m", "Bb", "f♯m", "bb"): any natural / sharp / flat root, optional trailing `m`.
-/// Unicode accidentals and lowercase roots are accepted; the returned name is canonical ("F#m", "Bb").
 func parseKeyName(_ key: String) -> (rootMidi: Int, keyName: String, recognized: Bool) {
     let norm = ChordSymbol.normalizeAccidentals(key.trimmingCharacters(in: .whitespacesAndNewlines))
     guard let (pc, used) = ChordSymbol.parseNotePC(norm) else { return (45, "Am", false) }
@@ -83,8 +77,7 @@ func parseKeyName(_ key: String) -> (rootMidi: Int, keyName: String, recognized:
     return (36 + pc, norm.prefix(1).uppercased() + norm.dropFirst().prefix(used - 1) + suffix, true)
 }
 
-/// Pitch-class sets as 12-bit masks (bit `pc` set = pitch class present), so the answer paths can test
-/// scale / chord membership without building arrays.
+/// 12-bit pitch-class masks (bit `pc` set = present): membership tests without building arrays.
 typealias PitchClassMask = UInt16
 
 func pitchClassMask<S: Sequence>(_ notes: S) -> PitchClassMask where S.Element == Int {
@@ -94,7 +87,6 @@ func pitchClassMask<S: Sequence>(_ notes: S) -> PitchClassMask where S.Element =
 }
 
 func scalePitchClassMask(rootMidi: Int, style: JamStyle, chordDegreeSemitones: Int = 0) -> PitchClassMask {
-    // Interval sets relative to the scale root, rotated up to it.
     let intervals: PitchClassMask
     let root: Int
     switch style {
@@ -102,7 +94,6 @@ func scalePitchClassMask(rootMidi: Int, style: JamStyle, chordDegreeSemitones: I
         intervals = 0b0110_1011_1101 // 0 2 3 4 5 7 9 10
         root = rootMidi + chordDegreeSemitones
     case .orchestra:
-        // Mixolydian (1, 2, 3, 4, 5, 6, b7) -> exact scale of D - Am - C - G (Sufjan's Chicago!)
         intervals = 0b0110_1011_0101 // 0 2 4 5 7 9 10
         root = rootMidi
     case .funk, .neosoul:
@@ -136,8 +127,6 @@ func quantizeToChordAwareScale(_ note: Int, scaleMask: PitchClassMask, chordMask
     return best
 }
 
-// MARK: - Live Reactive Band Brain (Explicit ArrangementFSM + BarPhaseFSM)
-
 final class LiveBandBrain {
     let grid: GrooveGrid
     var bpm: Double { grid.bpm }
@@ -154,13 +143,11 @@ final class LiveBandBrain {
     var barSec: Double { grid.barSec }
     var slot16Sec: Double { grid.slot16Sec }
 
-    // Explicit FSM 3: Arrangement State
     private(set) var mode: BandMode = .opening
     private(set) var prevTier: Int = 1
     private var consecutiveHighBars: Int = 0
     private(set) var phaseNudgeMs: Double = 0.0
 
-    // Explicit FSM 4: Per-Bar Scheduling Phase
     private(set) var barPhase: BarSchedulePhase = .unscheduled
     private(set) var highestScheduledBar: Int = -1
     private var lastFrameBarIdx: Int = -1
@@ -168,14 +155,12 @@ final class LiveBandBrain {
     private var barActiveFrames: Int = 0
     private var barEarlyOnsets: Int = 0
 
-    // Cue targeting with explicit bar ownership & evidence tracking (fixes Codex stale breakdown/slam_in!)
     private var pendingNodTargetBar: Int? = nil
     private var pendingBreakdownTargetBar: Int? = nil
     private var activeManualBreakdownBar: Int? = nil
     private var breakdownEnteredAtBar: Int? = nil
     private var latestCompletedSummary: (barIdx: Int, onsetCount: Int, meanEnergy: Double, dominantRole: String)? = nil
 
-    // Player memory
     private var riffAccents = [Double](repeating: 0, count: 16)
     private var hasRiff = false
     var rememberedRiff: [Double]? { hasRiff ? riffAccents : nil }
@@ -184,7 +169,6 @@ final class LiveBandBrain {
     private(set) var lastLeadLick: [LickNote] = []
     private var lickBarsAgo: Int = 99
 
-    // Ending state
     var endingCompleted: Bool {
         if case .ending = mode { return true }
         return false
@@ -194,7 +178,6 @@ final class LiveBandBrain {
         return nil
     }
 
-    // Full AX/DX observability history
     private(set) var decisions: [BandDecision] = []
     private(set) var allScheduledEvents: [ScheduledMIDIEvent] = []
     private(set) var transitions: [StateTransitionRecord] = []
@@ -202,7 +185,6 @@ final class LiveBandBrain {
     private typealias ChordContext = (bassRoot: Int, degreeSemis: Int, chordA: [Int], chordB: [Int], isMajor3rd: Bool)
     private var harmonies: [(first: ChordContext, second: ChordContext)] = []
     private var batch: [ScheduledMIDIEvent] = []
-    /// Scales of each chart bar's Beat-1 and Beat-3 chords, resolved once per chart bar (empty without a chart).
     private var chartScaleMasks: [(first: PitchClassMask, second: PitchClassMask)] = []
     private struct GroovePattern {
         // One entry per 16th slot; velocity 0 = rest.
@@ -214,10 +196,8 @@ final class LiveBandBrain {
     }
     private var patterns: [GroovePattern] = []
 
-    /// Callbacks wired by AudioEngine
     var onEmitEvents: (([ScheduledMIDIEvent]) -> Void)?
-    /// Logical bar+slot replacement (removes all scheduled noteOns for `barIdx` with `logicalSlot >= fromSlot`
-    /// REGARDLESS of ±10ms micro-timing nudge!)
+    /// Removes scheduled note-ons of `barIdx` with `logicalSlot >= fromSlot`, whatever their micro-timing nudge.
     var onCancelBarSlice: ((Int, Int) -> Void)?
     var onCancelEventsAfterTime: ((Double) -> Void)?
 
@@ -225,8 +205,7 @@ final class LiveBandBrain {
         self.grid = GrooveGrid(style: style, bpm: bpm)
         self.chordChart = chordChart
         if let firstChord = chordChart?.bar(at: 0).first {
-            // The key is the first chord's ROOT. A chart that opens on a slash chord (D/F#) is still in D:
-            // taking the slash bass here transposed every scale degree and the shared ending to F#.
+            // The key is the first chord's root, never its slash bass (D/F# is still in D).
             self.rootMidi = 36 + firstChord.rootPC
             self.keyName = ChordSymbol.splitSlashBass(firstChord.displayName).main
         } else {
@@ -236,7 +215,6 @@ final class LiveBandBrain {
         var kr = 60 + (self.rootMidi % 12)
         if kr > 66 { kr -= 12 }
         self.keysRoot = kr
-        // The chart repeats. Resolve both voicings once per chart bar (guard empty hand-built charts).
         let cycle = max(1, chordChart?.bars.count ?? (style == .blues ? 12 : style == .orchestra ? 4 : 2))
         for i in 0..<cycle {
             let first = resolveHarmony(i)
@@ -294,13 +272,11 @@ final class LiveBandBrain {
         recordTransition(machine: "ArrangementFSM", from: "\(old.modeName)(T\(old.tier))", to: "\(newMode.modeName)(T\(newMode.tier))", event: event, atSec: atSec, barIdx: barIdx, detail: detail)
     }
 
-    // MARK: - Explicit Cue Commands (Exact Target Bar Reporting!)
-
     func requestNodAnswer(nowJamSec: Double) -> String {
         guard !endingCompleted else { return "Ending already scheduled" }
         let curBar = max(0, Int(floor(nowJamSec / barSec)))
         let beat2Time = grid.slotTime(barIdx: curBar, slot: 4)
-        // If we are early in the current bar with >=120ms headroom before Beat 2, commit the answer IMMEDIATELY!
+        // With >= 120 ms of headroom before Beat 2, commit the answer in the current bar.
         if curBar > 0 && (beat2Time - nowJamSec) >= 0.12 && barPhase == .baselineScheduled(barIdx: curBar),
            let decIdx = decisions.lastIndex(where: { $0.barIdx == curBar }) {
             batch.removeAll(keepingCapacity: true)
@@ -315,7 +291,6 @@ final class LiveBandBrain {
             decisions[decIdx].reason = reason
             return "Nod! Band answering right now on Bar \(curBar + 1) Beat 2!"
         }
-        // Otherwise lock it for the exact next unscheduled bar (100% immune to mic tap latency!)
         let targetBar = max(1, highestScheduledBar + 1)
         pendingNodTargetBar = targetBar
         recordTransition(machine: "ArrangementFSM", from: mode.modeName, to: mode.modeName, event: "cue_nod", atSec: nowJamSec, barIdx: targetBar, detail: "target Bar \(targetBar + 1)")
@@ -325,7 +300,6 @@ final class LiveBandBrain {
     func requestBreakdown(nowJamSec: Double) -> String {
         // The ending owns the rest of the jam: a late 'B' must not arm a breakdown behind the final chord.
         guard !endingCompleted else { return "Ending already scheduled" }
-        // Target the exact next bar that has NOT yet had its baseline scheduled!
         let targetBar = max(1, highestScheduledBar + 1)
         pendingBreakdownTargetBar = targetBar
         recordTransition(machine: "ArrangementFSM", from: mode.modeName, to: mode.modeName, event: "cue_breakdown", atSec: nowJamSec, barIdx: targetBar, detail: "target Bar \(targetBar + 1)")
@@ -346,15 +320,12 @@ final class LiveBandBrain {
         lickBarsAgo = 99
     }
 
-    // MARK: - Event Emission & Logical Slot Replacement
-
     private func emit(_ batch: [ScheduledMIDIEvent]) {
         guard !batch.isEmpty else { return }
         allScheduledEvents.append(contentsOf: batch)
         onEmitEvents?(batch)
     }
 
-    /// Replace beats 2..4 (`logicalSlot >= fromSlot`) of `barIdx` cleanly regardless of ±10ms micro-timing nudge!
     private func replaceBarSlice(barIdx: Int, fromSlot: Int, with batch: [ScheduledMIDIEvent]) {
         allScheduledEvents.removeAll { $0.barIdx == barIdx && $0.logicalSlot >= fromSlot }
         onCancelBarSlice?(barIdx, fromSlot)
@@ -376,8 +347,6 @@ final class LiveBandBrain {
         return ScheduledMIDIEvent(track: track, barIdx: barIdx, logicalSlot: slot, timeSec: t, note: note, vel: v, durSec: max(0.04, durSec))
     }
 
-    // MARK: - Unified Lookahead Baseline Scheduler (Used Identically by Live AND Replay!)
-
     func scheduleOpeningBar() {
         highestScheduledBar = 0
         setMode(.opening, event: "start_jam", atSec: 0.0, barIdx: 0)
@@ -385,8 +354,7 @@ final class LiveBandBrain {
         emitFullBarBaseline(barIdx: 0, mode: .opening, reason: "Opening pocket (Band owns clock)")
     }
 
-    /// Ensures bars up to `nowJamSec + lookaheadSec` have baseline grooves scheduled ahead of time.
-    /// `maxBars` prevents replay from opening a phantom extra bar at exact EOF!
+    /// `maxBars` stops replay from opening a phantom bar at exact EOF.
     func ensureBarScheduledAhead(forNowJamSec nowJamSec: Double, lookaheadSec: Double = 0.16, maxBars: Int? = nil) {
         guard !endingCompleted else { return }
         var targetBar = Int(floor((nowJamSec + lookaheadSec) / barSec))
@@ -448,7 +416,6 @@ final class LiveBandBrain {
             nextMode = .breakdown(manual: true, targetBar: nextBarIdx)
             reason = style == .orchestra ? "Manual breakdown -> Bar \(nextBarIdx + 1) string whisper" : "Manual breakdown cue -> Bar \(nextBarIdx + 1) hi-hat only"
         } else if let nodTarget = pendingNodTargetBar, nextBarIdx >= nodTarget {
-            // Guaranteed lookahead Nod answer: schedule Beat-1 anchor + unmistakable featured band answer on Beats 2-4!
             pendingNodTargetBar = nil
             batch.removeAll(keepingCapacity: true)
             appendGrooveSlice(barIdx: nextBarIdx, tier: max(2, mode.tier), startSlot: 0, endSlot: 4, boostBeat1: true, into: &batch)
@@ -467,17 +434,15 @@ final class LiveBandBrain {
             ))
             return
         } else if let summary = latestCompletedSummary {
-            // Check whether we are currently in a breakdown and whether summary is FRESH post-breakdown evidence!
             let isCurrentlyBreakdown: Bool
             if case .breakdown = mode { isCurrentlyBreakdown = true } else { isCurrentlyBreakdown = false }
             let hasFreshPostBreakdownEvidence = breakdownEnteredAtBar.map { summary.barIdx >= $0 } ?? true
 
             if isCurrentlyBreakdown && !hasFreshPostBreakdownEvidence {
-                // Stay cleanly in breakdown rather than inventing a bogus slam_in from pre-breakdown audio!
+                // Stay in breakdown rather than inventing a slam_in from pre-breakdown audio.
                 nextMode = .breakdown(manual: false, targetBar: nextBarIdx)
                 reason = "Holding breakdown awaiting post-breakdown evidence"
             } else if case .slamIn(let slamTier) = mode, summary.barIdx < nextBarIdx - 1 {
-                // Bar (nextBarIdx - 1) already slammed back in mid-bar; don't relapse to breakdown from older silent summary!
                 nextMode = .groove(tier: slamTier)
                 switch slamTier {
                 case 3: reason = "Carrying post-slam momentum into Tier 3 groove"
@@ -523,13 +488,10 @@ final class LiveBandBrain {
         emitFullBarBaseline(barIdx: nextBarIdx, mode: nextMode, reason: reason)
     }
 
-    // MARK: - Intra-Bar Reactive Overlay (Explicit BarPhaseFSM + Logical Slot Replacement)
-
     func onFrame(_ ef: EarFrame, nowJamSec: Double, isFinalBarHint: Bool = false) {
         guard !endingCompleted else { return }
         let barIdx = ef.barIdx
 
-        // Reset per-bar accumulators strictly ONCE when entering a new bar ID!
         if barIdx != lastFrameBarIdx {
             lastFrameBarIdx = barIdx
             barStartedSilentFrames = 0
@@ -540,7 +502,6 @@ final class LiveBandBrain {
         if ef.isSilent { barStartedSilentFrames += 1 } else { barActiveFrames += 1 }
         if ef.onset && ef.beatInBar < 0.75 { barEarlyOnsets += 1 }
 
-        // A) Final bar natural held-chord ending
         if isFinalBarHint && ef.beatInBar >= 1.35 && ef.beatInBar <= 2.25 && ef.isHeldSustain {
             let endReason = style == .orchestra
                 ? "Held final chord sustain -> shared \(keyName)add9 full-orchestra finale!"
@@ -554,11 +515,10 @@ final class LiveBandBrain {
         guard let decIdx = decisions.lastIndex(where: { $0.barIdx == barIdx }) else { return }
 
         let beat2Time = grid.slotTime(barIdx: barIdx, slot: 4)
-        // Strict headroom guard (>= 65ms) > MIDI leadWindow (45ms) + maxNudge (12ms) -> ZERO ghost hits!
+        // 65 ms of headroom > MIDI lead window (45 ms) + max nudge (12 ms): no ghost hits.
         let hasBeat2Headroom = (beat2Time - nowJamSec) >= 0.065
         let isStickyManualBreakdown = (activeManualBreakdownBar == barIdx)
 
-        // B) Early Re-entry Slam from non-manual Breakdown
         if !isStickyManualBreakdown, case .breakdown = mode,
            ef.onset, ef.beatInBar < 0.45, hasBeat2Headroom {
             breakdownEnteredAtBar = nil
@@ -577,7 +537,6 @@ final class LiveBandBrain {
             return
         }
 
-        // C) One-shot Mid-Bar Space / Nod Overlay (crosses beat >= 0.65 once; logical slot >= 4 replacement!)
         if ef.beatInBar >= 0.65 {
             guard hasBeat2Headroom && !isStickyManualBreakdown else {
                 barPhase = .overlayCommitted(barIdx: barIdx, kind: "keep_baseline")
@@ -636,17 +595,17 @@ final class LiveBandBrain {
     private func triggerSharedEndingAtNextSafeGrid(nowJamSec: Double, reason: String) {
         let minTime = nowJamSec + 0.12
         var candBar = max(0, Int(floor(minTime / barSec)))
-        var endT = grid.slotTime(barIdx: candBar, slot: 10) // Beat 3.5 syncopated button
+        var endT = grid.slotTime(barIdx: candBar, slot: 10)
         if endT < minTime {
             candBar += 1
-            endT = grid.slotTime(barIdx: candBar, slot: 0) // Next Beat 1
+            endT = grid.slotTime(barIdx: candBar, slot: 0)
         }
         let thisBarHit = grid.slotTime(barIdx: max(0, Int(floor(nowJamSec / barSec))), slot: 10)
         if thisBarHit >= minTime && thisBarHit < endT {
             endT = thisBarHit
         }
 
-        let stopT = endT + 2.75 // Lets the full 2.6s SoCal studio crash ring out naturally!
+        let stopT = endT + 2.75
         let cutoff = max(nowJamSec + 0.01, endT - beatSec * 0.15)
         let endBar = Int(floor(endT / barSec))
 
@@ -663,7 +622,7 @@ final class LiveBandBrain {
         } else {
             let intervals: [Int]
             if style == .orchestra {
-                intervals = [0, 4, 7, 12, 14] // Lush symphonic Major add9 resolution (e.g. Dadd9!)
+                intervals = [0, 4, 7, 12, 14]
             } else if style == .blues {
                 intervals = [0, 4, 7, 10, 14]
             } else {
@@ -675,13 +634,11 @@ final class LiveBandBrain {
             batch.append(makeEvent("keys", barIdx: endBar, slot: 99, timeSec: endT, note: UInt8(min(86, max(48, n))), vel: style == .orchestra ? 96 : 82, durSec: style == .orchestra ? 2.40 : 1.75))
         }
         if style == .orchestra {
-            // Noble French Horn fifth + high Flute triumph over resolving Strings!
             let hBase = max(48, min(62, rootMidi + 12))
             for iv in [0, 7, 12] {
                 batch.append(makeEvent("horns", barIdx: endBar, slot: 99, timeSec: endT, note: UInt8(min(74, max(48, hBase + iv))), vel: 102, durSec: 2.20))
             }
-            // The flute crowns the final chord on its tonic root or fifth. (A major third stacked on the
-            // voicing's top note — the 9th — used to land a tritone over the root: G# on D, D# on Am.)
+            // The flute crowns the final chord on its tonic root or fifth (a third stacked on the 9th lands a tritone over the root).
             let tonicPC = ((rootMidi % 12) + 12) % 12
             let tonicQuality = chordChart?.bar(at: 0).first.quality
             let hasPerfectFifth = tonicQuality != .dim && tonicQuality != .halfDim && tonicQuality != .aug
@@ -708,8 +665,6 @@ final class LiveBandBrain {
         }
     }
 
-    // MARK: - Exhaustive BandMode Event Emission (Compile-Time Guarantee Against Fallthrough!)
-
     private func emitFullBarBaseline(barIdx: Int, mode: BandMode, reason: String) {
         let barT0 = Double(barIdx) * barSec
         batch.removeAll(keepingCapacity: true)
@@ -718,7 +673,6 @@ final class LiveBandBrain {
         case .breakdown:
             appendBreakdownSlice(barIdx: barIdx, startSlot: 0, endSlot: 16, into: &batch)
         case .slamIn(let tier):
-            // Emit crash + punchy horn stab (or warm French Horn swell for orchestra), and boost Beat 1 kick (ZERO duplicate kick!)
             batch.append(makeEvent("drums", barIdx: barIdx, slot: 0, timeSec: barT0, note: GMDrum.crash, vel: 112, durSec: 1.4))
             if style == .orchestra {
                 let (br, _, _, _, _) = chordContextForBar(barIdx)
@@ -760,7 +714,6 @@ final class LiveBandBrain {
 
     private func appendBreakdownSlice(barIdx: Int, startSlot: Int, endSlot: Int, into out: inout [ScheduledMIDIEvent]) {
         if style == .orchestra {
-            // Subito piano orchestral whisper: sustained pianissimo String Ensemble pad + gentle rim pulse!
             // A split bar changes chord on Beat 3: the pad holds the first chord for two beats, then the second.
             let (_, _, chordA, _, _) = chordContextForBar(barIdx)
             let hasSplitBar = (chordChart?.bar(at: barIdx).second != nil)
@@ -812,25 +765,23 @@ final class LiveBandBrain {
         let kr = keysRoot
         switch style {
         case .orchestra:
-            // Sufjan Stevens "Chicago" iconic 4-bar cycle: I -> v -> bVII -> IV (in D: D -> Am -> C -> G!)
-            // Smooth voice-leading in String Ensemble register (D4..A5):
             let step = Self.wrap(barIdx, 4)
             switch step {
-            case 0: // I (D major: D, F#, A, D5)
+            case 0:
                 let cA = [kr, kr + 4, kr + 7, kr + 12]
-                let cB = [kr + 2, kr + 4, kr + 7, kr + 12] // Dadd9 shimmer
+                let cB = [kr + 2, kr + 4, kr + 7, kr + 12]
                 return (r, 0, cA, cB, true)
-            case 1: // v (A minor: A, C, E, A -> voiced smoothly around D4: C, E, A, C5)
-                let cA = [kr - 2, kr + 2, kr + 7, kr + 10] // C4, E4, A4, C5 (actually A-C-E voiced smoothly!)
+            case 1:
+                let cA = [kr - 2, kr + 2, kr + 7, kr + 10]
                 let cB = [kr - 2, kr + 2, kr + 7, kr + 12]
                 return (r + 7, 7, cA, cB, false)
-            case 2: // bVII (C major: C, E, G, C5)
+            case 2:
                 let cA = [kr - 2, kr + 2, kr + 5, kr + 10]
-                let cB = [kr - 2, kr + 2, kr + 5, kr + 12] // Cadd9
+                let cB = [kr - 2, kr + 2, kr + 5, kr + 12]
                 return (r + 10, 10, cA, cB, true)
-            default: // IV (G major: B, D, G, B -> voiced smoothly: B3, D4, G4, B4)
+            default:
                 let cA = [kr - 3, kr, kr + 5, kr + 9]
-                let cB = [kr - 3, kr + 2, kr + 5, kr + 9] // G6/add9
+                let cB = [kr - 3, kr + 2, kr + 5, kr + 9]
                 return (r + 5, 5, cA, cB, true)
             }
         case .blues:
@@ -879,7 +830,6 @@ final class LiveBandBrain {
         let snareLaybackMs: Double = style == .neosoul ? 7.0 : (style == .blues ? 5.0 : 3.5)
 
         if style == .orchestra {
-            // Full Symphonic Indie-Orchestral Arrangement (supports BOTH built-in Chicago D-Am-C-G AND any --chords chart, including 2-chord split bars!)
             let hasSplitBar = (chordChart?.bar(at: barIdx).second != nil)
             let (br2, _, chordA2, chordB2, _) = chordContextForBar(barIdx, slot: 8)
             let bRoot1 = br > 48 ? br - 12 : br
@@ -887,20 +837,17 @@ final class LiveBandBrain {
             let phraseBar = ((barIdx % 4) + 4) % 4
 
             if tier == 1 {
-                // Chamber opening: warm strings + contrabass + gentle pianissimo French Horns & floating Flute shimmer!
                 if startSlot == 0 {
                     let holdDur = hasSplitBar ? beatSec * 1.96 : barSec * 0.98
                     for n in chordA {
                         out.append(makeEvent("keys", barIdx: barIdx, slot: 0, timeSec: grid.slotTime(barIdx: barIdx, slot: 0), note: UInt8(min(84, max(45, n))), vel: 68, durSec: holdDur))
                     }
                     out.append(makeEvent("bass", barIdx: barIdx, slot: 0, timeSec: grid.slotTime(barIdx: barIdx, slot: 0), note: UInt8(min(55, max(31, bRoot1))), vel: 80, durSec: hasSplitBar ? beatSec * 1.9 : beatSec * 3.8))
-                    // Subtle warm French Horn fifth so all 5 orchestra sections breathe from Bar 1!
                     if !suppressBeat1Horn {
                         let hRoot = min(69, max(48, bRoot1 + 12))
                         out.append(makeEvent("horns", barIdx: barIdx, slot: 0, timeSec: grid.slotTime(barIdx: barIdx, slot: 0), note: UInt8(hRoot), vel: 62, durSec: beatSec * 1.9))
                         out.append(makeEvent("horns", barIdx: barIdx, slot: 0, timeSec: grid.slotTime(barIdx: barIdx, slot: 0), note: UInt8(min(74, hRoot + 7)), vel: 54, durSec: beatSec * 1.9))
                     }
-                    // Gentle floating Solo Flute chord-top shimmer on Beat 1
                     if let top1 = chordA.last {
                         var fn1 = top1 + 12
                         while fn1 > 86 { fn1 -= 12 }
@@ -915,7 +862,6 @@ final class LiveBandBrain {
                         }
                         out.append(makeEvent("bass", barIdx: barIdx, slot: 8, timeSec: grid.slotTime(barIdx: barIdx, slot: 8), note: UInt8(min(55, max(31, bRoot2))), vel: 78, durSec: beatSec * 1.9))
                     }
-                    // Soft Flute answer shimmer on Beat 3
                     let cBeat3 = hasSplitBar ? chordA2 : chordB2
                     if cBeat3.count >= 2 {
                         var fn3 = cBeat3[min(2, cBeat3.count - 1)] + 12
@@ -930,7 +876,6 @@ final class LiveBandBrain {
                 }
             } else {
                 let isClimax = (tier >= 3)
-                // Driving Sufjan Stevens "Chicago" marching indie-orchestral pulse!
                 for s in startSlot..<endSlot {
                     let t = grid.slotTime(barIdx: barIdx, slot: s)
                     let activeBRoot = (s >= 8) ? bRoot2 : bRoot1
@@ -942,7 +887,6 @@ final class LiveBandBrain {
                     } else if s == 8 {
                         out.append(makeEvent("drums", barIdx: barIdx, slot: s, timeSec: t, note: GMDrum.kick, vel: isClimax ? 104 : 92, durSec: 0.18))
                     }
-                    // Iconic steady 8th-note driving floor-tom / snare march!
                     if s % 2 == 0 {
                         if s == 4 || s == 12 {
                             out.append(makeEvent("drums", barIdx: barIdx, slot: s, timeSec: t, note: GMDrum.snare, vel: isClimax ? 108 : 94, durSec: 0.14, nudgeMs: nudge))
@@ -956,7 +900,6 @@ final class LiveBandBrain {
                             out.append(makeEvent("drums", barIdx: barIdx, slot: s, timeSec: t, note: GMDrum.closedHat, vel: s % 4 == 0 ? 64 : 44, durSec: 0.08, nudgeMs: nudge))
                         }
                     }
-                    // Driving 8th-note Contrabass pulse (roots + 5ths!)
                     if s % 4 == 0 || (isClimax && s % 2 == 0) {
                         let useFifth = (!hasSplitBar && (s == 8 || s == 14)) || (hasSplitBar && (s == 6 || s == 14))
                         let bn = useFifth ? activeBRoot + 7 : activeBRoot
@@ -964,7 +907,6 @@ final class LiveBandBrain {
                     }
                 }
 
-                // Lush Symphonic Strings (whole-bar swell or clean Beat-3 split-bar harmonic change!)
                 if startSlot == 0 {
                     let sDur = hasSplitBar ? beatSec * 1.95 : barSec * 0.98
                     for n in chordA {
@@ -984,7 +926,6 @@ final class LiveBandBrain {
                     }
                 }
 
-                // Noble French Horns Legato counter-harmony (soaring half-notes on Beats 1 & 3!)
                 if startSlot == 0 && !suppressBeat1Horn {
                     let hRoot = min(69, max(48, bRoot1 + 12))
                     out.append(makeEvent("horns", barIdx: barIdx, slot: 0, timeSec: grid.slotTime(barIdx: barIdx, slot: 0), note: UInt8(hRoot), vel: isClimax ? 102 : 82, durSec: beatSec * 1.9))
@@ -995,7 +936,6 @@ final class LiveBandBrain {
                     out.append(makeEvent("horns", barIdx: barIdx, slot: 8, timeSec: grid.slotTime(barIdx: barIdx, slot: 8), note: UInt8(hMid), vel: isClimax ? 98 : 78, durSec: beatSec * 1.9))
                 }
 
-                // Sparkling Flute Solo arpeggiated ostinato (follows split-bar chords seamlessly!)
                 // Arpeggio step `k` (0..<4): chord tones 2-3-4-3 of a 4+ note voicing, else the voicing cycled.
                 func arpNote(_ ch: [Int], _ k: Int) -> UInt8 {
                     var x = (ch.count >= 4 ? ch[k == 3 ? 2 : k + 1] : ch[k % ch.count]) + 12
@@ -1017,7 +957,6 @@ final class LiveBandBrain {
         let phraseBar = ((barIdx % 4) + 4) % 4
         let pattern = patterns[((min(3, tier) - 1) * 2 + (isMaj ? 1 : 0)) * 4 + phraseBar]
 
-        // Deterministic per-hit human micro-timing pocket (subtle ±2..4ms organic feel, never robotic!)
         func humanMicroMs(slot: Int, track: String) -> Double {
             let h = Self.wrap(barIdx * 31 + slot * 17, 7) - 3 // -3..+3
             switch track {
@@ -1029,7 +968,7 @@ final class LiveBandBrain {
         }
 
         let doFill = (tier >= 2) && ((phraseBar == 3) || (tier == 3 && Self.wrap(barIdx, 2) == 1))
-        let fillVariant = ((barIdx / 2) % 3 + 3) % 3 // Rotate across 3 distinct human drummer fill vocabularies!
+        let fillVariant = ((barIdx / 2) % 3 + 3) % 3
 
         for s in startSlot..<endSlot {
             let t = grid.slotTime(barIdx: barIdx, slot: s)
@@ -1060,19 +999,16 @@ final class LiveBandBrain {
                 out.append(makeEvent("drums", barIdx: barIdx, slot: s, timeSec: t, note: hn, vel: hv, durSec: hn == GMDrum.closedHat ? 0.08 : 0.22, nudgeMs: nudge + humanMicroMs(slot: s, track: "hat")))
             }
         }
-        // Leave beat 4 clean during drum fills so bass/keys don't clutter the fill
         let maxAccompSlot = doFill ? min(endSlot, 12) : endSlot
         let hasSplitBar = (chordChart?.bar(at: barIdx).second != nil)
         let (br2, _, chordA2, _, isMaj2) = chordContextForBar(barIdx, slot: 8)
-        // After a Beat-3 chord change the bass line takes its third / fifth from the SECOND chord's quality.
         let pattern2 = isMaj2 == isMaj ? pattern : patterns[((min(3, tier) - 1) * 2 + (isMaj2 ? 1 : 0)) * 4 + phraseBar]
         for half in 0..<2 {
             let late = half == 1
             for (s, stockInterval, vel, dur) in (late ? pattern2 : pattern).bass where s >= startSlot && s < maxAccompSlot && (s >= 8) == late {
                 let activeSym = chordChart?.chord(at: barIdx, slot: s)
                 let interval = activeSym.map { Self.fitBassInterval(stockInterval, to: $0.quality) } ?? stockInterval
-                // On slash chords (e.g. D/F#), play the slash bass on root/pedal notes (interval == 0)
-                // while upper walking intervals remain rooted in the chord's true root (D, not F#).
+                // On a slash chord the bass plays the slash note on roots / pedals; walking intervals stay on the true root.
                 let anchorMidi: Int
                 if let sym = activeSym, sym.bassPC != sym.rootPC, interval != 0 {
                     let chordRootBase = 36 + sym.rootPC
@@ -1091,7 +1027,6 @@ final class LiveBandBrain {
             }
         }
 
-        // Funk & Blues Horn Section Stabs (active from Tier 2 turnarounds + full Tier 3 punches!)
         if style != .neosoul && tier >= 2 {
             func hornStab(slot s: Int, chord: [Int], velocity vel: Int, duration dur: Double) {
                 guard s >= startSlot, s < maxAccompSlot, !(suppressBeat1Horn && s == 0) else { return }
@@ -1111,8 +1046,7 @@ final class LiveBandBrain {
         return
     }
 
-    /// The stock bass lines are written for the built-in vamps (dominant / Dorian colours). Over a chart chord
-    /// the third, fifth and seventh follow the chord actually written: no C# under Am, no Bb under Cmaj7.
+    /// Stock bass lines assume the built-in vamps; over a chart chord the third, fifth and seventh follow the written chord.
     static func fitBassInterval(_ interval: Int, to quality: ChordQuality) -> Int {
         let octave = interval >= 12 ? 12 : 0
         switch interval - octave {
@@ -1141,7 +1075,6 @@ final class LiveBandBrain {
         }
     }
 
-    // Relative pitches and the A/B voicing selection stay valid across chord changes.
     private func makePattern(tier: Int, major: Bool, phraseBar: Int) -> GroovePattern {
         let third = major ? 4 : 3, fifth = major ? 7 : 5
         let s16 = slot16Sec
@@ -1233,11 +1166,9 @@ final class LiveBandBrain {
             keysPat = [(0, false, 72, s16 * 2.8), (6, true, 66, s16 * 1.6), (11, false, 70, s16 * 2.2)]
         }
 
-        // 4-Bar Human Phrase Evolution (stops the band from sounding like a 1-bar loop!)
         if tier >= 2 {
             switch phraseBar {
             case 1:
-                // Bar B: add subtle syncopated kick pickup + ghost snare anticipation
                 if style == .funk {
                     kicks[14] = kicks[14] ?? 78
                     snares[15] = snares[15] ?? (GMDrum.snare, 44)
@@ -1246,7 +1177,6 @@ final class LiveBandBrain {
                     snares[15] = snares[15] ?? (GMDrum.snare, 36)
                 }
             case 2:
-                // Bar C: lift hi-hat on Beat 2.5 ("and" of 2) for forward motion
                 if style != .blues {
                     hats[6] = (GMDrum.openHat, 72)
                 } else {
@@ -1264,7 +1194,6 @@ final class LiveBandBrain {
             bass: bassPat, keys: keysPat)
     }
 
-    // Accent grids the drummer quotes when the player has not left a riff to remember.
     private static func accentGrid(_ slots: [Int], strength: Double) -> [Double] {
         var grid = [Double](repeating: 0.0, count: 16)
         for s in slots { grid[s] = strength }
@@ -1277,18 +1206,14 @@ final class LiveBandBrain {
     private static let defaultQuoteSlots = [4, 7, 10, 12, 14]
     private static let nodHitSlots = [4, 7, 10, 12]
 
-    /// Appends the drummer's tom quote of `riffAccents` (plus anchor kick/bass) for Beats 2-4.
-    /// The returned slot list is the decision record; it is the only array this builds.
     private func appendDrummerRiffQuote(barIdx: Int, riffAccents: [Double], into out: inout [ScheduledMIDIEvent]) -> [Int] {
         let nudge = phaseNudgeMs
-        // Anchors on Beat 2 belong to the bar's first chord; Beats 3.5 and 4 to its second (a split bar's Beat-3 chord).
         let (br, _, _, _, _) = chordContextForBar(barIdx, slot: 4)
         let (brLate, _, _, _, isMaj) = chordContextForBar(barIdx, slot: 10)
         let quality = chordChart?.chord(at: barIdx, slot: 10).quality
         let third = quality.map { Self.fitBassInterval(4, to: $0) } ?? (isMaj ? 4 : 3)
         let fifth = quality.map { Self.fitBassInterval(7, to: $0) } ?? (isMaj ? 7 : 5)
 
-        // Cap anchor bass durations relative to next slot time so zero overlap even at 180 BPM!
         let t4 = grid.slotTime(barIdx: barIdx, slot: 4)
         let t8 = grid.slotTime(barIdx: barIdx, slot: 8)
         let t10 = grid.slotTime(barIdx: barIdx, slot: 10)
@@ -1302,7 +1227,6 @@ final class LiveBandBrain {
         targetSlots.reserveCapacity(12)
         for s in 4..<16 where riffAccents[s] >= 0.28 { targetSlots.append(s) }
         if targetSlots.count < 2 {
-            // Too little after Beat 2: quote the front of the riff, shifted a beat later.
             targetSlots.removeAll(keepingCapacity: true)
             for s in 0..<12 where riffAccents[s] >= 0.28 { targetSlots.append(s + 4) }
         }
@@ -1320,10 +1244,7 @@ final class LiveBandBrain {
         return targetSlots
     }
 
-    /// Appends the drummer quote plus the melodic answer to the player's last lead lick.
-    /// Returns the two decision-record lists (quoted slots, quoted notes).
     private func appendLickAndRiffAnswer(barIdx: Int, into out: inout [ScheduledMIDIEvent]) -> ([Int], [Int]) {
-        // Answer notes on Beat 2 are quantized to the bar's first chord, Beats 3-4 to its second.
         let (_, deg, chordA, _, _) = chordContextForBar(barIdx, slot: 8)
         let (_, degEarly, chordAEarly, _, _) = chordContextForBar(barIdx, slot: 4)
         let chartMasks = chartScaleMasks.isEmpty ? nil : chartScaleMasks[Self.wrap(barIdx, chartScaleMasks.count)]
@@ -1343,7 +1264,6 @@ final class LiveBandBrain {
             var note = ln.midi + 3
             while note < 60 { note += 12 }
             while note > 81 { note -= 12 }
-            // Prefer active bar chord tones on strong accented beats (Beat 2/3/4 or first/last answer note)!
             let preferChord = (respSlot % 4 == 0) || (i == 0)
             let scaleMask = respSlot < 8 ? earlyScaleMask : lateScaleMask
             let chordMask = respSlot < 8 ? earlyChordMask : lateChordMask
@@ -1351,7 +1271,6 @@ final class LiveBandBrain {
             let vel = Int(min(108, max(76, 76 + ln.strength * 28)))
             let t = grid.slotTime(barIdx: barIdx, slot: respSlot)
             if style == .orchestra {
-                // In Full Orchestra mode, Solo Flute quotes back the guitarist's melody + French Horn harmonizes!
                 let fluteNote = UInt8(min(86, max(67, note + 12 > 86 ? note : note + 12)))
                 out.append(makeEvent("winds", barIdx: barIdx, slot: respSlot, timeSec: t, note: fluteNote, vel: vel, durSec: min(0.32, beatSec * 0.7)))
                 let hornNote = UInt8(min(72, max(50, note - 12)))
@@ -1366,8 +1285,6 @@ final class LiveBandBrain {
         return (quotedSlots, quotedNotes)
     }
 
-    /// Appends an unmistakable, joyful featured band answer for the "Nod / Answer" (`Space`) cue —
-    /// quotes the player's lead lick if available, OR unleashes a soaring Flute+Horn / Brass+Rhodes melodic flourish!
     private func appendNodAnswerSlice(barIdx: Int, into out: inout [ScheduledMIDIEvent]) -> (mode: BandMode, slots: [Int], notes: [Int], reason: String) {
         if lickBarsAgo <= 2 && lastLeadLick.count >= 2 {
             let (slots, notes) = appendLickAndRiffAnswer(barIdx: barIdx, into: &out)
@@ -1378,9 +1295,7 @@ final class LiveBandBrain {
                 : "Nod -> Band quoted your \(notes.count)-note lick + drum fill!"
             return (.lickAnswer, slots, notes, r)
         }
-        // Featured instrumental flourish over the bar's harmony (works even when strumming chords!). A split
-        // bar changes chord on Beat 3, so every hit takes the chord sounding at ITS slot: Beat 2 stays on the
-        // bar's first chord instead of anticipating the second by two beats.
+        // Every hit takes the chord sounding at its own slot: Beat 2 stays on a split bar's first chord.
         let early = chordContextForBar(barIdx, slot: 4)
         let late = chordContextForBar(barIdx, slot: 8)
         let hasSplitBar = (chordChart?.bar(at: barIdx).second != nil)
@@ -1389,9 +1304,6 @@ final class LiveBandBrain {
         featuredNotes.reserveCapacity(6)
 
         if style == .orchestra {
-            // Soaring Solo Flute ascending flourish + noble French Horn swell + lush String pad!
-            // The flourish climbs each chord's two voicings merged in pitch order (sorted on the stack):
-            // the first chord's pool fills `0..<earlyCount`, the second chord's the rest.
             let earlyCount = early.chordA.count + early.chordB.count
             let lateCount = late.chordA.count + late.chordB.count
             withUnsafeTemporaryAllocation(of: Int.self, capacity: max(1, earlyCount + lateCount)) { pool in
@@ -1427,7 +1339,6 @@ final class LiveBandBrain {
             let hRootLate = min(69, max(48, (late.bassRoot > 48 ? late.bassRoot - 12 : late.bassRoot) + 12))
             let t4 = grid.slotTime(barIdx: barIdx, slot: 4)
             let t10 = grid.slotTime(barIdx: barIdx, slot: 10)
-            // In a split bar the Beat-2 horns and strings release at the Beat-3 chord change.
             let earlyHold = hasSplitBar ? beatSec * 0.95 : beatSec * 1.4
             out.append(makeEvent("horns", barIdx: barIdx, slot: 4, timeSec: t4, note: UInt8(hRoot), vel: 104, durSec: earlyHold))
             out.append(makeEvent("horns", barIdx: barIdx, slot: 4, timeSec: t4, note: UInt8(min(74, hRoot + 7)), vel: 96, durSec: earlyHold))
@@ -1442,7 +1353,6 @@ final class LiveBandBrain {
             }
             return (.lickAnswer, slots, featuredNotes, "Nod -> Solo Flute flourish + French Horn swell + tom fill!")
         } else {
-            // Punchy Horn Section + Rhodes call-and-response answer + tom cascade!
             for (idx, s) in Self.nodHitSlots.enumerated() {
                 let ctx = s < 8 ? early : late
                 let chord = (idx % 2 == 0) ? ctx.chordA : ctx.chordB

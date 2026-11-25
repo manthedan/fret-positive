@@ -1,19 +1,9 @@
 import Foundation
 import Accelerate
 
-// MARK: - Council v2: Onset-Synchronous Differential-Power Polyphonic Guitar Tracker
-// Architecture synthesized from GPT-6.2-Astra + Claude Fable 5.2 Council:
-//   1) SuperFlux short-window onset detector (1024-sample / 21.3ms window, 256-sample / 5.33ms hop)
-//      -> fires instant onsetPulse (~15ms) and pins exact onset timestamp (±2ms)
-//   2) Staged Differential Power Spectrum (|FFT(post)|^2 - |FFT(pre)|^2 via 16384-pt vDSP FFT):
-//      - Ringing strings cancel out completely -> reveals ONLY the newly plucked string(s),
-//        including true octaves/twelfths AND 134ms same-string re-plucks!
-//      - Stage 1 (1024 / 21ms): trebles >= A3 commit in ~25ms
-//      - Stage 2 (2048 / 43ms): full guitar range (E2..C6) commits in ~44ms
-//      - Stage 3 (3072 / 64ms): tie-breaker for quiet bass notes
-//      - Adaptive multi-note extraction: detects simultaneous chord strums (up to 3 notes)
-//        when residual unexplained differential peak energy stays strong!
-//   3) Independent per-voice sustain tracker -> clean noteOff events + zero 10Hz key pulsing!
+// Onset-synchronous differential-power tracker. A SuperFlux detector (1024-sample window, 256-sample hop) pins each
+// pluck to ±2 ms; |FFT(post)|² - |FFT(pre)|² then cancels ringing strings, leaving only the newly plucked ones.
+// Stages of 21 / 43 / 64 ms commit trebles first, then the full range, then quiet basses.
 
 enum GuitarVisualEventKind {
     case onsetPulse(strength: Double)
@@ -32,27 +22,23 @@ final class PolyphonicGuitarTracker {
     static let maxMidi = 84  // C6 (1046.5 Hz)
 
     let sampleRate: Double
-    let hopSize: Int         // 256 @ 48kHz (5.33 ms!)
+    let hopSize: Int // 256 @ 48 kHz (5.33 ms)
     let onsetWin: Int        // 1024 @ 48kHz (21.3 ms)
-    let idFFTSize: Int       // 16384 @ 48kHz (2.93 Hz bin spacing for crisp parabolic peak ID)
+    let idFFTSize: Int // 16384 @ 48 kHz (2.93 Hz bins)
     let idHalfN: Int
     var noiseFloorRMS: Double
 
-    // Causal audio history buffer (stores last ~0.45s of HPF-cleaned mono audio)
     private var history: [Float]
     private var historyHead = 0
     private let historyCap: Int
     var inputDurationSec: Double { Double(totalSamplesFed + Int64(accumFill)) / sampleRate }
     private var totalSamplesFed: Int64 = 0
-    /// The hop being assembled: exactly `hopSize` slots, filled up to `accumFill`.
     private var sampleAccum: [Float] = []
     private var accumFill = 0
 
-    // 62 Hz 2nd-order Butterworth HPF (preserves low E2=82.4Hz while removing sub-60Hz rumble)
     private let hpfB0: Float, hpfB1: Float, hpfA1: Float, hpfA2: Float
     private var hpfZ1: Float = 0.0, hpfZ2: Float = 0.0
 
-    // Short-window SuperFlux onset FFT (1024 @ 48kHz)
     private let onsetLog2n: vDSP_Length
     private let onsetHalfN: Int
     private let onsetFFT: FFTSetup
@@ -61,14 +47,13 @@ final class PolyphonicGuitarTracker {
     private var onsetReal: [Float]
     private var onsetImag: [Float]
     private var onsetMag: [Float]
-    private var logSpecRing: [[Float]] // mu+1 ring of freq-max-filtered log spectra
+    private var logSpecRing: [[Float]]
     private var logSpecIdx: Int = 0
     private var logSpecFrames: Int = 0
     private let superFluxMu: Int = 3
     private let onsetBandLo: Int
     private let onsetBandHi: Int
 
-    // Onset ODF ring + peak picker (1-frame causal lookahead = 5.33ms)
     private var odfRing = [Float](repeating: 0, count: 64)
     private var odfWriteIdx: Int = 0
     private var odfCount: Int = 0
@@ -76,7 +61,6 @@ final class PolyphonicGuitarTracker {
     private var lastOnsetSample: Int64 = -100000
     private let minIOISamples: Int64
 
-    // 16384-pt Differential Power Spectrum FFT (reused scratch buffers — zero hot-path allocs!)
     private let idLog2n: vDSP_Length
     private let idFFT: FFTSetup
     private var idHann1024: [Float]
@@ -92,7 +76,6 @@ final class PolyphonicGuitarTracker {
     private let idLoBin: Int
     private let idHiBin: Int
 
-    // Pending staged-commit onsets waiting for post-pluck samples (1024 / 2048 / 3072)
     private struct PendingOnset {
         let onsetSample: Int64       // estimated physical pluck sample t0
         let detectedAtSample: Int64  // sample at which SuperFlux confirmed the onset
@@ -104,7 +87,6 @@ final class PolyphonicGuitarTracker {
     private var remainingPeaks: [(freq: Double, amp: Double)] = []
     private var matches: [(midi: Int, score: Double, ratio: Double)] = []
 
-    // Active ringing voices (for clean sustain length & noteOff emission + live chord label!)
     private struct ActiveVoice {
         let voiceID: UInt64
         let midi: Int
@@ -119,14 +101,11 @@ final class PolyphonicGuitarTracker {
     private var nextVoiceID: UInt64 = 1
     private var lastChordLabel: String? = nil
 
-    // Precomputed MIDI frequencies (40..84)
     private let midiFreqs: [Double]
 
-    // Hybrid Neural Engine: Native Swift/Accelerate JIT-MPE S-s1 (403 KB, MIT License)
-    // Fused with 5.33 ms SuperFlux onset timing (±1.7 ms backdating, true velocity, instant ~15 ms LED pulse, & re-pluck assist!)
+    // With JIT-MPE weights present the network names pitches and sustain; SuperFlux keeps the pluck time and velocity.
     private let jitCore: JITMPECore?
     var isHybridNeuralActive: Bool { jitCore != nil }
-    // Non-overlapping frames: the ring itself is the contiguous inference scratch.
     private var neuralFrame: [Float]
     private var neuralWrite = 0
     private var curOnsetD40 = [Float](repeating: 0, count: 45)
@@ -137,7 +116,7 @@ final class PolyphonicGuitarTracker {
     private var hasNewEvents = false
     private var neuralFrameCount: Int64 = 0
     private var prev2OnsetD40 = [Float](repeating: 0, count: 45) // t - 4
-    private var prev1OnsetD40 = [Float](repeating: 0, count: 45) // t - 3 (candidate peak evaluated once t - 2 arrives!)
+    private var prev1OnsetD40 = [Float](repeating: 0, count: 45) // t - 3: the candidate peak, judged once t - 2 arrives
     private var prev1PresD40 = [Float](repeating: -6.0, count: 45)
     private var lastTriggerSecByMidi = [Double](repeating: -10.0, count: 45)
     private struct RecentPluck {
@@ -160,9 +139,9 @@ final class PolyphonicGuitarTracker {
         eventScratch.reserveCapacity(16)
         let scale = sampleRate > 128000 ? 4 : (sampleRate > 64000 ? 2 : 1)
         self.stages = [
-            (1024 * scale, 57, 1.50,  Int64(192 * scale)), // Stage 0: +4ms shift, 21.3ms win -> ~25ms commit
-            (2048 * scale, 40, 1.25,  Int64(864 * scale)), // Stage 1: +18ms shift (past body thump!), 42.7ms win -> ~60ms commit
-            (3072 * scale, 40, 0.00,  Int64(960 * scale)), // Stage 2: +20ms shift, 64.0ms win -> ~84ms tie-breaker
+            (1024 * scale, 57, 1.50,  Int64(192 * scale)), // Stage 0: +4 ms shift, 21.3 ms window -> ~25 ms commit
+            (2048 * scale, 40, 1.25,  Int64(864 * scale)), // Stage 1: +18 ms shift (past the body thump), 42.7 ms window -> ~60 ms commit
+            (3072 * scale, 40, 0.00,  Int64(960 * scale)), // Stage 2: +20 ms shift, 64.0 ms window -> ~84 ms tie-breaker
         ]
         self.hopSize = 256 * scale
         self.onsetWin = 1024 * scale
@@ -179,7 +158,6 @@ final class PolyphonicGuitarTracker {
         self.idHiBin = min(self.idHalfN - 2, Int(ceil(5200.0 / self.idBinHz)))
 
         if jitCore == nil {
-            // A local maximum needs a bin on each side.
             remainingPeaks.reserveCapacity(max(0, (idHiBin - idLoBin + 1) / 2))
             matches.reserveCapacity(4)
             pendingOnsets.reserveCapacity(4)
@@ -207,7 +185,6 @@ final class PolyphonicGuitarTracker {
         let onsetBinHz = sampleRate / Double(self.onsetWin)
         self.onsetBandLo = max(1, Int(floor(70.0 / onsetBinHz)))
         self.onsetBandHi = min(self.onsetHalfN - 1, Int(ceil(6000.0 / onsetBinHz)))
-        // Give each frame its own storage before the first audio callback.
         let spectrumBins = self.onsetHalfN + 1
         self.logSpecRing = (0..<(self.superFluxMu + 2)).map { _ in
             [Float](repeating: 0, count: spectrumBins)
@@ -257,8 +234,6 @@ final class PolyphonicGuitarTracker {
         recentPlucks.removeAll(keepingCapacity: true)
     }
 
-    /// Feed an arbitrary chunk of mono audio samples (e.g., 256-frame SinkNode callback or 512-frame hop)
-    /// and receive exact timestamped `GuitarVisualEvent`s!
     func processSamples(_ samples: UnsafeBufferPointer<Float>) -> [GuitarVisualEvent] {
         guard samples.count > 0 else { return [] }
         hasNewEvents = false
@@ -267,8 +242,6 @@ final class PolyphonicGuitarTracker {
         let source = samples.baseAddress!
         var consumed = 0
         while consumed < samples.count {
-            // Run to whichever boundary comes first: end of this chunk, the analysis hop, or the neural frame.
-            // Inside a run there is nothing to decide per sample.
             var run = min(samples.count - consumed, hopSize - accumFill)
             if jc != nil { run = min(run, neuralLen - neuralWrite) }
             let src = source + consumed
@@ -287,7 +260,6 @@ final class PolyphonicGuitarTracker {
                 hpfZ2 = z2
             }
             accumFill += run
-            // A hop that completes on the same sample as a neural frame steps first, as before.
             if accumFill == hopSize {
                 stepOneHop()
                 accumFill = 0
@@ -312,7 +284,6 @@ final class PolyphonicGuitarTracker {
     }
 
     private func emit(_ event: GuitarVisualEvent) {
-        // The UI may still own the previous batch. A quiet hop never needs to detach it.
         if !hasNewEvents {
             eventScratch.removeAll(keepingCapacity: true)
             hasNewEvents = true
@@ -320,28 +291,22 @@ final class PolyphonicGuitarTracker {
         eventScratch.append(event)
     }
 
-    /// Hybrid SuperFlux + JIT-MPE S-s1 fusion step (runs every 20 ms, ~0.85 ms on M5 Max):
-    ///   - Exact 3-frame local-maximum peak-picking on the calibrated d=40ms neural onset head (~50ms total commit!)
-    ///   - Snaps neural note-ons to SuperFlux's exact ±1.7 ms physical pluck time + true acoustic velocity!
-    ///   - DSP-assisted re-pluck booster catches rapid 134 ms same-string repeats over ringing drones!
-    ///   - Calibrated neural presence (d=20ms) drives rock-solid sustain & instant palm-mute noteOff!
+    /// Every 20 ms: 3-frame local-maximum picking on the d=40 ms onset head, snapped to SuperFlux's pluck time and
+    /// velocity; the d=20 ms presence head drives sustain and release.
     private func stepHybridNeuralFrame(_ jc: JITMPECore) {
         let frameDur = Double(jc.hopSize) / sampleRate
         let curTimeSec = Double(neuralFrameCount) * frameDur
-        // prev1OnsetD40 holds the d=40ms estimate for frame (neuralFrameCount - 3) -> exact onset time is (neuralFrameCount - 3) * frameDur!
         let candTimeSec = Double(max(Int64(0), neuralFrameCount - 3)) * frameDur
 
-        // Prune stale SuperFlux plucks (> 240 ms old)
         recentPlucks.removeAll { (curTimeSec - $0.onsetSec) > 0.24 }
 
-        // Gather true local-maximum neural onset peaks across guitar range E2..C6 (MIDI 40..84)
         rawCands.removeAll(keepingCapacity: true)
         var bestProb: Float = 0
 
         for idx in 0..<45 {
             let midi = Self.minMidi + idx
             let pCur = jc.onsetProbability(midi: midi, delayIdx: 1) // d=40ms for frame t-2
-            let pMid = prev1OnsetD40[idx]                            // d=40ms for frame t-3 (candidate!)
+            let pMid = prev1OnsetD40[idx] // d=40ms for frame t-3: the candidate
             let pPrev = prev2OnsetD40[idx]                           // d=40ms for frame t-4
             let calPresCur = jc.calibratedPresence(midi: midi, delayIdx: 2)
             let calPresMid = prev1PresD40[idx]
@@ -357,10 +322,9 @@ final class PolyphonicGuitarTracker {
             }
         }
 
-        // Cross-pitch filtering within same 20ms frame:
         accepted.removeAll(keepingCapacity: true)
         if !rawCands.isEmpty {
-            // Match & consume ALL nearby SuperFlux plucks within ±55 ms so re-pluck booster won't double-fire!
+            // Consume every SuperFlux pluck within ±55 ms so the re-pluck booster cannot double-fire.
             var matchedPluckIdx: Int? = nil
             var bestDt = 0.055
             for pi in recentPlucks.indices {
@@ -385,7 +349,6 @@ final class PolyphonicGuitarTracker {
 
             let relCutoff = max(0.42, bestProb * 0.52)
             for c in rawCands where c.prob >= relCutoff {
-                // Reject weak same-frame +12 / +19 harmonic bleed from a stronger lower fundamental in the same frame
                 let isHarmonicBleed = rawCands.contains { low in
                     let diff = c.midi - low.midi
                     return low.prob >= relCutoff && (diff == 12 || diff == 19) && low.prob >= 0.55 && c.prob < max(0.72, low.prob * 0.86)
@@ -396,9 +359,7 @@ final class PolyphonicGuitarTracker {
             }
         }
 
-        // DSP-Assisted Re-Pluck Booster:
-        // If a physical SuperFlux pluck is 65..100ms old and STILL completely unmatched by primary neural onset
-        // (e.g. rapid 134ms same-string repeat over ringing drones!), check ringing voices for a true local-max onset bump!
+        // Re-pluck booster: a 65..100 ms old pluck with no neural onset is a same-string repeat over ringing drones.
         if accepted.isEmpty {
             for pi in recentPlucks.indices where !recentPlucks[pi].matched {
                 let age = curTimeSec - recentPlucks[pi].onsetSec
@@ -427,7 +388,6 @@ final class PolyphonicGuitarTracker {
             }
         }
 
-        // Commit accepted hybrid note-ons!
         for item in accepted {
             let idx = item.midi - Self.minMidi
             lastTriggerSecByMidi[idx] = item.onsetSec
@@ -452,13 +412,12 @@ final class PolyphonicGuitarTracker {
             ))
         }
 
-        // True Neural Polyphonic Sustain & Instant Palm-Mute Release (calibrated d=20ms presence head!)
         var vi = 0
         while vi < activeVoices.count {
             activeVoices[vi].ageHops += 1
             let m = activeVoices[vi].midi
-            let calPres20 = jc.calibratedPresence(midi: m, delayIdx: 1) // d=20ms fast release!
-            let tooOld = activeVoices[vi].ageHops > 250 // 5.0 seconds safety cap
+            let calPres20 = jc.calibratedPresence(midi: m, delayIdx: 1)
+            let tooOld = activeVoices[vi].ageHops > 250 // 5 s safety cap
             if (calPres20 < -0.55 && activeVoices[vi].ageHops >= 3) || tooOld {
                 activeVoices[vi].lowFrames += 1
                 if activeVoices[vi].lowFrames >= 2 || tooOld {
@@ -472,12 +431,10 @@ final class PolyphonicGuitarTracker {
             vi += 1
         }
 
-        // Shift 3-frame rolling neural onset & presence buffers
         swap(&prev2OnsetD40, &prev1OnsetD40)
         swap(&prev1OnsetD40, &curOnsetD40)
         swap(&prev1PresD40, &curPresD40)
 
-        // Emit clean polyphonic chord label updates
         let newChord = inferChordFromActiveVoices()
         if newChord != lastChordLabel {
             lastChordLabel = newChord
@@ -487,7 +444,6 @@ final class PolyphonicGuitarTracker {
 
     private func stepOneHop() {
         let h = hopSize
-        // The capacity is a multiple of the hop. Mirroring gives both FFTs contiguous windows.
         history.withUnsafeMutableBufferPointer { hp in
             sampleAccum.withUnsafeBufferPointer { sp in
                 (hp.baseAddress! + historyHead).update(from: sp.baseAddress!, count: h)
@@ -498,12 +454,10 @@ final class PolyphonicGuitarTracker {
         totalSamplesFed += Int64(h)
         let curTimeSec = Double(totalSamplesFed) / sampleRate
 
-        // Measure latest hop RMS for quiet gate & sustain check
         var hopMeanSq: Float = 0
         vDSP_measqv(sampleAccum, 1, &hopMeanSq, vDSP_Length(h))
         let hopRMS = sqrt(Double(hopMeanSq) + 1e-12)
 
-        // 1) Short-Window SuperFlux Onset Detector (21.3ms window, 5.33ms hop!)
         if totalSamplesFed >= Int64(onsetWin) {
             let startIdx = historyHead + historyCap - onsetWin
             history.withUnsafeBufferPointer { hp in
@@ -518,7 +472,7 @@ final class PolyphonicGuitarTracker {
                         }
                     }
                     vDSP_fft_zrip(onsetFFT, &split, 1, onsetLog2n, FFTDirection(FFT_FORWARD))
-                    // Match numpy rfft magnitude scaling: /(NO/4) -> vDSP zrip has 2x factor, so *(0.5 / (NO/4)) = 2.0/NO
+                    // numpy rfft magnitude scaling /(N/4); vDSP zrip carries a 2x factor, so 0.5 / (N/4) = 2/N.
                     var scale: Float = 2.0 / Float(onsetWin)
                     vDSP_vsmul(rp.baseAddress!, 1, &scale, rp.baseAddress!, 1, vDSP_Length(onsetHalfN))
                     vDSP_vsmul(ip.baseAddress!, 1, &scale, ip.baseAddress!, 1, vDSP_Length(onsetHalfN))
@@ -528,7 +482,6 @@ final class PolyphonicGuitarTracker {
                 }
             }
 
-            // Log-compressed spectrum L = log(1 + 2000 * |X|) stored in ring
             let ringLen = logSpecRing.count
             let curSlot = logSpecIdx
             let gamma: Float = 2000.0
@@ -548,7 +501,6 @@ final class PolyphonicGuitarTracker {
                 }
             }
 
-            // Push ODF and run 1-frame lookahead causal peak-picker
             odfRing[odfWriteIdx] = odfVal
             let ringN = odfRing.count
             let idxN = odfWriteIdx
@@ -563,7 +515,6 @@ final class PolyphonicGuitarTracker {
                 let valPrev = odfRing[idxPrev]
                 let valN = odfRing[idxN]
                 if valC > valPrev && valC >= valN {
-                    // Compute median & max over up to 40 past ODF frames (excluding candidate c)
                     let histLen = min(40, odfCount - 2)
                     var histMax: Float = 0
                     for j in 0..<histLen {
@@ -572,7 +523,6 @@ final class PolyphonicGuitarTracker {
                         odfScratch[j] = v
                         if v > histMax { histMax = v }
                     }
-                    // Fast insertion sort on <=40 elements
                     if histLen > 1 {
                         for i in 1..<histLen {
                             let key = odfScratch[i]
@@ -582,7 +532,6 @@ final class PolyphonicGuitarTracker {
                         }
                     }
                     let med = histLen > 0 ? odfScratch[histLen / 2] : 0
-                    // Scale delta gently when noiseFloorRMS is elevated (e.g. Couch Mode)
                     let deltaBoost: Float = Float(max(0.0, (noiseFloorRMS - 0.008) * 35.0))
                     let thresh = med * 1.55 + 0.45 + deltaBoost + 0.14 * histMax
                     if valC > thresh {
@@ -593,7 +542,6 @@ final class PolyphonicGuitarTracker {
                         if (candEndSample - lastOnsetSample) >= minIOISamples {
                             lastOnsetSample = candEndSample
                             if jitCore != nil {
-                                // Hybrid mode: record exact ±1.7 ms physical pluck time + velocity for neural fusion & re-pluck assist!
                                 recentPlucks.append(RecentPluck(onsetSec: Double(t0Sample) / sampleRate, strength: strength, odfVal: valC, matched: false))
                             } else {
                                 pendingOnsets.append(PendingOnset(
@@ -603,7 +551,6 @@ final class PolyphonicGuitarTracker {
                                     stageIdx: 0
                                 ))
                             }
-                            // Immediate ~15ms LED horizon pulse (zero wrong-key flash!)
                             emit(GuitarVisualEvent(
                                 commitTimeSec: curTimeSec,
                                 kind: .onsetPulse(strength: strength)
@@ -612,8 +559,7 @@ final class PolyphonicGuitarTracker {
                                   let lastIdx = recentPlucks.indices.last,
                                   !recentPlucks[lastIdx].matched,
                                   valC >= recentPlucks[lastIdx].odfVal * 1.25 {
-                            // Fable R2 Provisional-Onset Holdover: a soft finger damp/scrape inside minIOI
-                            // before a louder real pluck should not steal the onset timestamp or velocity.
+                            // A soft damp or scrape inside minIOI must not steal the onset time or velocity of the real pluck after it.
                             lastOnsetSample = candEndSample
                             recentPlucks[lastIdx] = RecentPluck(onsetSec: Double(t0Sample) / sampleRate, strength: strength, odfVal: valC, matched: false)
                             emit(GuitarVisualEvent(
@@ -626,13 +572,8 @@ final class PolyphonicGuitarTracker {
             }
         }
 
-        // In Hybrid Neural mode, JIT-MPE S-s1 handles polyphonic pitch ID + sustain/noteOff every 20 ms!
         if jitCore != nil { return }
 
-        // 2) Staged Differential-Power Pitch Identification (skipping initial wooden body thump T(1,1) @ ~180Hz!)
-        //    - Stage 0 (21ms @ +4ms): ultra-fast commit (~25ms) for clean isolated trebles >= A3 with no low-end thump
-        //    - Stage 1 (43ms @ +18ms): acoustic body resonance T(1,1) decays 4x -> dead-on 220Hz A3 / 293Hz D4 / 370Hz F#4!
-        //    - Stage 2 (64ms @ +20ms): full-ring tie-breaker for quiet bass & simultaneous chord strums!
         let guardSamples = Int64(hopSize)
 
         var idx = 0
@@ -646,7 +587,6 @@ final class PolyphonicGuitarTracker {
                 continue
             }
 
-            // Extract post-pluck window [a0..a1] and pre-pluck window [p1-win..p1] from circular history
             let p1 = po.onsetSample - guardSamples
             let p0 = p1 - Int64(st.win)
             let hann: [Float] = (po.stageIdx == 0) ? idHann1024 : (po.stageIdx == 1 ? idHann2048 : idHann3072)
@@ -654,8 +594,7 @@ final class PolyphonicGuitarTracker {
             computeSpecPower(sampleStart: a0, winLen: st.win, hann: hann, into: &postPow)
             computeSpecPower(sampleStart: p0, winLen: st.win, hann: hann, into: &prePow)
 
-            // Differential amplitude spectrum A = sqrt(max(0, postPow - prePow))
-            // All previously ringing strings cancel cleanly here!
+            // A = sqrt(max(0, postPow - prePow)): previously ringing strings cancel.
             var maxDiff: Float = 0
             var sumDiff: Double = 0
             let nBins = idHiBin - idLoBin + 1
@@ -667,13 +606,11 @@ final class PolyphonicGuitarTracker {
                 if a > maxDiff { maxDiff = a }
             }
             let meanDiff = sumDiff / Double(max(1, nBins))
-            // Spectral crest / tonality: broadband white noise or pick-scrape sits around ~2.5-3.8;
-            // real acoustic guitar plucks & chord strums sit around ~7.0-35.0!
+            // Spectral crest: noise and pick scrape sit near 2.5-3.8, real plucks and strums at 7-35.
             let tonality = Double(maxDiff) / max(meanDiff, 1e-9)
 
             remainingPeaks.removeAll(keepingCapacity: true)
             if tonality >= 5.0 { collectParabolicPeaks(maxAmp: maxDiff, relThresh: 0.055) }
-            // Guard Stage 0 (trebles >= A3 only): NEVER commit early if significant differential energy exists below 212 Hz!
             let hasBassEnergy = (po.stageIdx == 0) && remainingPeaks.contains { $0.freq < 212.0 && $0.amp >= Double(maxDiff) * 0.14 }
             matches.removeAll(keepingCapacity: true)
             if !hasBassEnergy && !remainingPeaks.isEmpty {
@@ -683,10 +620,8 @@ final class PolyphonicGuitarTracker {
             let ratioOK = !matches.isEmpty && stage0Clean && matches.allSatisfy { $0.ratio >= st.needRatio || matches.count >= 2 }
 
             if ratioOK || po.stageIdx == stages.count - 1 {
-                // Commit!
                 let onsetSec = Double(po.onsetSample) / sampleRate
                 for m in matches {
-                    // Close any previously active voice on the SAME pitch at exact onset boundary (clean 134ms re-pluck!)
                     if let existingIdx = activeVoices.firstIndex(where: { $0.midi == m.midi }) {
                         let old = activeVoices.remove(at: existingIdx)
                         emit(GuitarVisualEvent(commitTimeSec: onsetSec, kind: .noteOff(voiceID: old.voiceID, midi: old.midi)))
@@ -720,7 +655,6 @@ final class PolyphonicGuitarTracker {
             }
         }
 
-        // 3) Sustain & Release Tracking for Active Voices (clean noteOff + live chord readout!)
         var i = 0
         while i < activeVoices.count {
             activeVoices[i].ageHops += 1
@@ -746,7 +680,6 @@ final class PolyphonicGuitarTracker {
             i += 1
         }
 
-        // Emit chord label updates whenever >= 2 active pitch classes form a clean triad
         let newChord = inferChordFromActiveVoices()
         if newChord != lastChordLabel {
             lastChordLabel = newChord
@@ -755,7 +688,6 @@ final class PolyphonicGuitarTracker {
     }
 
     private func computeSpecPower(sampleStart: Int64, winLen: Int, hann: [Float], into outPow: inout [Float]) {
-        // Zero buffer then copy available samples from history ring
         idTimeBuf.withUnsafeMutableBufferPointer { bp in
             _ = memset(bp.baseAddress!, 0, idFFTSize * MemoryLayout<Float>.size)
             let histStartSample = totalSamplesFed - Int64(historyCap)
@@ -805,10 +737,6 @@ final class PolyphonicGuitarTracker {
         }
     }
 
-    /// Differential-power Gaussian harmonic-comb matcher tuned for REAL acoustic guitar on laptop mics:
-    ///   - Handles warm fingerpicking (even with only 2 dominant harmonics!)
-    ///   - Handles simultaneous 3-4 string acoustic strums (where each string explains 15-30% of total peak energy!)
-    ///   - Preserves odd-harmonic octave accuracy on fast overlapping arpeggios!
     private func identifyFromDiffPeaks(
         winLen: Int,
         loMidi: Int,
@@ -824,13 +752,11 @@ final class PolyphonicGuitarTracker {
             guard !remainingPeaks.isEmpty else { break }
             let tot = remainingPeaks.reduce(0.0) { $0 + $1.amp }
             if iter == 0 { tot0 = tot }
-            // Single-string fingerpicks explain ~68-92% on iter 0 (remaining < 36% -> stops cleanly at 1 note).
-            // Multi-string acoustic strums leave >= 36% residual energy -> extracts up to 4 chord tones!
+            // A single pluck explains 68-92% of the peak energy; a strum leaves >= 36% residual: extract up to 4 tones.
             let minRemFrac = (iter == 1) ? 0.36 : 0.25
             if iter > 0 && tot < minRemFrac * tot0 { break }
 
-            // Precompute peak energy above the wooden acoustic body-resonance band (~205 Hz: A0 ~98Hz & T(1,1) ~182Hz)
-            // so treble/mid plucks aren't crushed when the guitar's wooden soundbox thumps at 98Hz + 182Hz!
+            // Energy above the body-resonance band (~205 Hz: A0 ~98 Hz, T(1,1) ~182 Hz): a soundbox thump cannot crush trebles.
             let totAboveBody = remainingPeaks.reduce(0.0) { $0 + ($1.freq >= 205.0 ? $1.amp : 0.0) }
             let totBody = tot - totAboveBody
 
@@ -874,7 +800,7 @@ final class PolyphonicGuitarTracker {
                 var wSum = 0.0
                 for hIdx in 0..<Hp {
                     var wh = 1.0 / sqrt(Double(hIdx + 1))
-                    if hIdx == 0 && f0 < 140.0 { wh *= 0.30 } // bass fundamental physically weaker on acoustic / laptop mics!
+                    if hIdx == 0 && f0 < 140.0 { wh *= 0.30 } // bass fundamentals are weak on acoustic / laptop mics
                     wSum += wh
                     if found[hIdx] > 0.07 * ref {
                         wHitSum += wh
@@ -882,8 +808,6 @@ final class PolyphonicGuitarTracker {
                         if hIdx < 6 { hitCount6 += 1 }
                     }
                 }
-                // For mid/treble notes (f0 >= 205Hz), discount sub-205Hz wooden body thump (A0 ~98Hz & T(1,1) ~182Hz)
-                // from the denominator — a treble string's harmonics all live >= 205Hz!
                 let effTot: Double
                 if f0 >= 205.0 && totAboveBody > 0.15 * tot {
                     effTot = totAboveBody + 0.18 * totBody
@@ -895,8 +819,6 @@ final class PolyphonicGuitarTracker {
                 let maxRemAmp = remainingPeaks.reduce(0.0) { max($0, $1.amp) }
                 let localMaxAmp = (f0 >= 205.0 && maxAboveBodyAmp > 0) ? maxAboveBodyAmp : maxRemAmp
 
-                // Warm fingerstyle acoustic notes (e.g. thumb/finger-plucked D4, A3) often have just 2 strong partials
-                // (h=1 + h=2, or h=1 + h=4) when finger-flesh plucking rolls off intermediate harmonics!
                 let hasSecondOrFourth = (H >= 2 && found[1] >= 0.07 * found[0]) || (H >= 4 && found[3] >= 0.08 * found[0])
                 let dominantWarmPair = (iter == 0 && hitCount >= 2 && found[0] >= 0.60 * localMaxAmp && hasSecondOrFourth && explRatio >= 0.34)
                 let hasLowAnchor = (found[0] > 0.14 * ref) || (H >= 2 && found[1] > 0.14 * ref)
@@ -908,21 +830,18 @@ final class PolyphonicGuitarTracker {
                     pres = 0.62 + (pres * 0.30)
                 }
 
-                // Upper-harmonic octave & twelfth discriminator (EXCLUDES h=1,2 in the <205Hz body-resonance zone!):
-                //  1) Sub-octave ghost check (e.g. F#3=185Hz body thump masquerading under F#4=370Hz):
-                //     Only applies inside the <205Hz body-resonance zone when h=2 is strong (>=0.55*h=1) AND odd upper partials h=3,5,7 are absent!
+                // Octave / twelfth discriminators inside the <205 Hz body-resonance zone:
+                //  1) sub-octave ghost: h=2 strong (>= 0.55·h1) with the odd upper partials h=3,5,7 absent;
                 let upperOdd = (H >= 3 ? found[2] : 0.0) + (H >= 5 ? found[4] : 0.0) + (H >= 7 ? found[6] : 0.0)
                 let upperEven = (H >= 2 ? found[1] : 0.0) + (H >= 4 ? found[3] : 0.0) + (H >= 6 ? found[5] : 0.0)
                 let subOctaveGhost = (f0 < 205.0 && H >= 2 && found[1] >= 0.55 * found[0] && upperEven > 0.10 * ref && upperOdd < 0.08 * upperEven)
 
-                //  2) Sub-twelfth / Helmholtz A0 body-thump check (e.g. G2=98Hz + 196Hz body thump under D4=294Hz):
-                //     A true bass string (E2..B2) has energy at h=4,5,7,8 (non-multiples of 3*f0).
-                //     If ALL upper energy (>=210Hz) sits exclusively at multiples of 3*f0 (h=3,6,9,12) -> it's D4 + A0 thump!
+                //  2) sub-twelfth: all upper energy sits on multiples of 3·f0, so it is the twelfth above plus an A0 body thump;
                 let mult3Upper = (H >= 3 ? found[2] : 0.0) + (H >= 6 ? found[5] : 0.0) + (H >= 9 ? found[8] : 0.0) + (H >= 12 ? found[11] : 0.0)
                 let nonMult3Upper = (H >= 4 ? found[3] : 0.0) + (H >= 5 ? found[4] : 0.0) + (H >= 7 ? found[6] : 0.0) + (H >= 8 ? found[7] : 0.0) + (H >= 10 ? found[9] : 0.0)
                 let subTwelfthBodyGhost = (f0 < 120.0 && mult3Upper > 0.08 * ref && nonMult3Upper < 0.10 * mult3Upper)
 
-                //  3) Lone Helmholtz A0 body thump with NO upper harmonic series at all (no h=2..5):
+                //  3) lone A0 thump: no upper harmonic series at all.
                 let isLoneBodyThump = (f0 < 115.0 && H >= 5 && (found[1] + found[3] + found[4]) < 0.15 * found[0])
 
                 var ghostPenalty = 1.0
@@ -945,8 +864,7 @@ final class PolyphonicGuitarTracker {
             }
 
             guard bestMidi >= 0 else {
-                // Pure warm-fundamental fallback for fingerstyle re-plucks where upper harmonics were already ringing
-                // and canceled in the differential spectrum, leaving ONE razor-sharp tonal peak >= 205Hz!
+                // Fallback for re-plucks whose upper harmonics were already ringing and cancelled: one sharp peak >= 205 Hz.
                 if iter == 0 && tonality >= 14.0 && totAboveBody > 0 {
                     let upperPeaks = remainingPeaks.lazy.filter { $0.freq >= 205.0 && $0.freq <= 680.0 }
                     if let dom = upperPeaks.max(by: { $0.amp < $1.amp }),
@@ -961,21 +879,16 @@ final class PolyphonicGuitarTracker {
                 }
                 break
             }
-            // Accept EITHER:
-            //   (a) clean single/fingerpicked note (score >= 0.22 on iter 0, >= 0.25 on extra strum voices), OR
-            //   (b) rich harmonic member of a genuinely tonal multi-string acoustic chord strum (tonality >= 7.0, <= E5)!
             let cleanSingle = (bestScore >= (iter == 0 ? 0.22 : 0.25))
             let strumMember = (tonality >= 7.0 && bestMidi <= 76 && initialPeakCount >= 12 && bestHits >= 4 && bestPres >= 0.65 && bestExplRatio >= 0.18)
             guard cleanSingle || strumMember else { break }
 
             let ratio = bestScore / (secondScore + 1e-9)
             if iter > 0 && ratio < 1.08 && !strumMember { break }
-            // Avoid duplicates or exact octave ghosts on same strum
             if matches.contains(where: { $0.midi == bestMidi || abs($0.midi - bestMidi) == 12 }) { break }
 
             matches.append((bestMidi, min(1.0, bestScore * 1.25), ratio))
 
-            // Remove harmonics explained by this winning pitch
             let f0 = midiFreqs[bestMidi - Self.minMidi]
             let tolFloor = 6.2 * winScale
             remainingPeaks.removeAll { (fp, _) in

@@ -1,6 +1,5 @@
 import SwiftUI
 
-/// A plain sRGB triple, so venue colours can be mixed (player tints, note ribbons) without AppKit.
 struct RGB: Equatable {
     let r: Double
     let g: Double
@@ -19,12 +18,10 @@ struct RGB: Equatable {
 
     static let white = RGB(1, 1, 1)
 
-    /// One allocation instead of the two `color.opacity(_:)` makes.
     func color(opacity: Double) -> Color { Color(.sRGB, red: r, green: g, blue: b, opacity: opacity) }
 }
 
-/// Solid sRGB shadings built without boxing a `Color`: the 120 Hz canvases fill thousands of shapes a second
-/// with a colour that differs only in opacity, and `Color(...).opacity(...)` costs two heap allocations each.
+/// Solid sRGB shadings built without boxing a `Color` (two heap allocations each on the 120 Hz canvases).
 extension GraphicsContext.Shading {
     static func rgb(_ c: RGB, _ opacity: Double = 1) -> GraphicsContext.Shading {
         .color(.sRGB, red: c.r, green: c.g, blue: c.b, opacity: opacity)
@@ -50,7 +47,6 @@ struct StageTheme: Equatable {
     let accent2RGB: RGB
     let ink: Color
 
-    /// Rising note ribbons: bass register → treble register, both inside the venue's accent family.
     let ribbonLow: RGB
     let ribbonHigh: RGB
 
@@ -60,14 +56,10 @@ struct StageTheme: Equatable {
     var accent: Color { accentRGB.color }
     var accent2: Color { accent2RGB.color }
 
-    /// Drums, bass, keys/strings, horns, flute — five tints of the one venue accent.
     var players: [Color] {
         (0..<5).map { accentRGB.mix(accent2RGB, Double($0) * 0.22).color }
     }
 
-    /// Note colour for a MIDI pitch (shared by ribbons, sparks and lit keys). The register reads as
-    /// warmth: copper-amber bass → champagne-gold mids → pale warm-ivory highs, each stop pulled toward
-    /// the venue's own ribbon family so a cool room (Neo-Soul) keeps its violet light.
     func ribbon(midi: Int) -> RGB {
         let t = min(1.0, max(0.0, Double(midi - 40) / 44.0))
         let warmRoom = ribbonLow.r >= ribbonLow.b
@@ -82,12 +74,9 @@ struct StageTheme: Equatable {
     static let radius: CGFloat = 12
     static let emerald = Color(red: 0.36, green: 0.88, blue: 0.62)
     static let recordRed = Color(red: 1.0, green: 0.40, blue: 0.40)
-    /// Restrained rose for Stop: separates it from the mixer strips without neon glare.
     static let stopRose = Color(red: 0.94, green: 0.36, blue: 0.42)
-    /// Soft crimson for "Rec Armed": clearly not Off, clearly not the live red.
     static let armedRose = Color(red: 0.90, green: 0.36, blue: 0.44)
     static let warning = Color(red: 1.0, green: 0.56, blue: 0.50)
-    /// Warm amber for "heads-up, not an error": an uncalibrated latency estimate, the speaker-bleed guard.
     static let caution = Color(red: 1.0, green: 0.75, blue: 0.38)
 
     static func == (a: StageTheme, b: StageTheme) -> Bool { a.style == b.style }
@@ -122,9 +111,6 @@ struct StageTheme: Equatable {
         heroWeight: .bold
     )
 
-    /// Funk: club personality without neon glare — the room is ~20% less saturated than v1.5 and the
-    /// old cyan counter-accent is gone. Amber leads; the key light is the room's own violet, so a peak
-    /// blooms clean amber-on-violet instead of stirring rose into the amber (a muddy rose-brown).
     static let electricStudio = StageTheme(
         style: .funk,
         venue: "Electric Studio",
@@ -183,11 +169,7 @@ struct StageTheme: Equatable {
     )
 }
 
-// MARK: - Shared Surfaces & Small Controls
-
-/// Hand-painted dark neutral panel (deliberately not a system material, so the stage looks identical
-/// whether or not the window is key and never flattens to grey mid-jam). `tint` adds only a whisper
-/// of colour; the hairline is always `white 0.10`.
+/// Hand-painted, deliberately not a system material: the stage looks identical whether or not the window is key.
 struct StagePanel: ViewModifier {
     var cornerRadius: CGFloat = StageTheme.radius
     var tint: Color = .white
@@ -215,7 +197,6 @@ extension View {
         modifier(StagePanel(cornerRadius: cornerRadius, tint: tint, strength: strength))
     }
 
-    /// Small tracked caption used for every section label ("NEXT", "TEMPO", ...).
     func stageLabel(_ color: Color, size: CGFloat = 10) -> some View {
         self.font(.system(size: size, weight: .bold, design: .rounded))
             .kerning(1.3)
@@ -223,12 +204,10 @@ extension View {
     }
 }
 
-/// A physical-looking keycap hint (shortcuts are first-class in a hands-on-guitar app).
 struct Keycap: View {
     let label: String
     var ink: Color = .white
     var size: CGFloat = 10
-    /// Set when the keycap sits on a bright surface (the Jam button).
     var onLight: Bool = false
 
     var body: some View {
@@ -251,7 +230,6 @@ struct Keycap: View {
     }
 }
 
-/// Pressable surface: springs down a touch and brightens on hover. Used by every custom button.
 struct StagePressStyle: ButtonStyle {
     var scale: CGFloat = 0.965
 
@@ -263,7 +241,6 @@ struct StagePressStyle: ButtonStyle {
     }
 }
 
-/// Subtle hover lift for interactive tiles.
 struct HoverGlow: ViewModifier {
     @State private var hovering = false
     var cornerRadius: CGFloat = StageTheme.radius
@@ -288,8 +265,6 @@ extension View {
     }
 }
 
-/// A labelled on/off pill: icon + word + state. Lit pills stay calm — a dark surface with a whisper of
-/// the venue accent and a soft hairline — so three of them in a row never compete with the stage.
 struct TogglePill: View {
     let title: String
     let symbolOn: String
@@ -324,7 +299,6 @@ struct TogglePill: View {
 }
 
 extension View {
-    /// The one surface every stage-bar pill shares: dark glass, `tint 0.14` when lit, a subtle hairline.
     func calmPill(tint: Color?) -> some View {
         self
             .background(Capsule().fill(tint.map { $0.opacity(0.14) } ?? Color.clear))
@@ -333,8 +307,6 @@ extension View {
     }
 }
 
-/// A compact capsule of mutually exclusive choices: the stage lens (Stage | Piano | Fretboard) and
-/// Solo Glow's visualizer (Piano | Fretboard) are the same control, so they read as the same idea.
 struct SegmentedPill<Value: Hashable>: View {
     struct Segment {
         let value: Value
@@ -387,14 +359,8 @@ struct SegmentedPill<Value: Hashable>: View {
     }
 }
 
-/// Recording has three honest states that can be told apart from across the room:
-///   Off     — a hollow neutral ring on plain glass, muted "Rec Off": nothing will be recorded
-///   Armed   — a soft muted-crimson dot on a neutral capsule: the next take is recorded
-///   Live    — one crisp red dot (slow breath) on a dark neutral surface: a take is being written right now
-/// The pill itself never wears a red border or fill: Stop is the only crimson surface on screen.
 struct RecPill: View {
     let isOn: Bool
-    /// True only while audio is actually being written (jamming or Solo Glow, with recording on).
     let live: Bool
     var ink: Color = .white
     var locked: Bool = false
@@ -451,7 +417,6 @@ struct RecPill: View {
     }
 }
 
-/// Thin custom slider (drag anywhere on the track, double-click to reset).
 struct StageSlider: View {
     @Binding var value: Double
     let range: ClosedRange<Double>
@@ -461,7 +426,6 @@ struct StageSlider: View {
     var dimmed: Bool = false
     var notch: Double? = nil
     var height: CGFloat = 16
-    /// Thumb diameter; derived from `height` when nil.
     var knobSize: CGFloat? = nil
 
     var body: some View {
@@ -479,7 +443,6 @@ struct StageSlider: View {
                     .frame(width: max(3, knob / 2 + frac * (w - knob)), height: 3)
                 if let n = notch {
                     let nf = CGFloat((n - range.lowerBound) / span)
-                    // The detent tick stands a hair taller than the thumb, so "parked at unity" is still visible.
                     Capsule()
                         .fill(Color.white.opacity(0.46))
                         .frame(width: 1.5, height: knob + 4)
@@ -519,7 +482,6 @@ struct MicLevelBar: View {
     var tint: Color = StageTheme.emerald
     var width: CGFloat = 120
     var height: CGFloat = 6
-    /// Animate only while a mic is actually open.
     var active: Bool = true
 
     var body: some View {

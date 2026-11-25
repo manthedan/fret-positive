@@ -7,8 +7,6 @@ import os
 import Synchronization
 import RealtimeAudio
 
-// MARK: - Audio Device Inspection & Smart Bluetooth-Mic Avoidance
-
 struct AudioDeviceInfo {
     let outputName: String
     let isBluetooth: Bool
@@ -87,8 +85,7 @@ func defaultAudioDevice(_ selector: AudioObjectPropertySelector) -> AudioDeviceI
     return deviceID
 }
 
-/// A device's CoreAudio UID: its identity across re-plugs and reboots. Neither the `AudioDeviceID` (reassigned
-/// on every connection) nor the name (two interfaces can share one) identifies a route.
+/// A route's identity across re-plugs is its UID: AudioDeviceIDs are reassigned and names can collide.
 func audioDeviceUID(_ deviceID: AudioDeviceID) -> String? {
     var uidRef: Unmanaged<CFString>? = nil
     var size = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
@@ -144,9 +141,7 @@ func listAudioInputDevices() -> [AudioInputDeviceInfo] {
     return result
 }
 
-/// Smart input resolver: if Auto (`requestedID == nil`) and the System Default Input is Bluetooth (e.g. AirPods),
-/// automatically routes mic capture to a USB/Thunderbolt audio interface or the Mac's Built-In Microphone
-/// so AirPods stay in full 48 kHz hi-fi stereo A2DP output instead of degrading to 16 kHz mono HFP!
+/// Auto never picks a Bluetooth mic: opening one drops AirPods from 48 kHz stereo A2DP to 16 kHz mono HFP.
 func resolvePreferredInputDevice(
     devices: [AudioInputDeviceInfo] = listAudioInputDevices(),
     requestedID: AudioDeviceID? = nil
@@ -159,7 +154,6 @@ func resolvePreferredInputDevice(
         return (def, nil)
     }
     let avoidedName = sysDefault?.isBluetooth == true ? sysDefault?.name : nil
-    // Prefer external USB/Thunderbolt interface -> Built-In Mac mic -> any non-BT non-virtual mic -> fallback
     if let hw = devices.first(where: { $0.isHardwareInterface && !$0.isBluetooth && !$0.isVirtual }) {
         return (hw, avoidedName)
     }
@@ -188,7 +182,6 @@ enum MicPermission {
     case authorized, notDetermined, denied, restricted
 }
 
-/// Non-blocking snapshot of the microphone privacy (TCC) state.
 func currentMicPermission() -> MicPermission {
     switch AVCaptureDevice.authorizationStatus(for: .audio) {
     case .authorized: return .authorized
@@ -198,17 +191,12 @@ func currentMicPermission() -> MicPermission {
     }
 }
 
-/// `.denied` is something the player can fix in System Settings; `.restricted` (parental controls, a
-/// device-management profile) is not, so the two get different words.
 func micPermissionBlockedMessage(_ permission: MicPermission) -> String {
     permission == .restricted
         ? "Microphone access is restricted on this Mac (Screen Time or a device-management profile), so the band can't hear you."
         : "Microphone access is turned off. Enable it in System Settings -> Privacy & Security -> Microphone."
 }
 
-/// Waits for the answer to a permission request without ever being un-interruptible: `cancelCheck` is polled
-/// every `pollSec`, so Ctrl-C / SIGTERM during the first-launch macOS prompt ends the wait instead of hanging
-/// the process until the player clicks. Returns nil when cancelled; a late answer is then simply dropped.
 func awaitPermissionDecision(
     pollSec: Double = 0.05,
     cancelCheck: (() -> Bool)?,
@@ -226,8 +214,6 @@ func awaitPermissionDecision(
     return granted.load(ordering: .acquiring)
 }
 
-/// True when the microphone may be used. On first launch this shows the macOS prompt and waits for the answer;
-/// nil means `cancelCheck` fired (a shutdown signal) while the prompt was still up.
 func checkMicrophoneAuthorized(cancelCheck: (() -> Bool)? = nil) -> Bool? {
     switch AVCaptureDevice.authorizationStatus(for: .audio) {
     case .authorized:
@@ -261,7 +247,6 @@ func makeBusGlueCompressor() -> AVAudioUnitEffect {
         componentFlagsMask: 0
     )
     let unit = AVAudioUnitEffect(audioComponentDescription: desc)
-    // Gentle 2.5:1 studio bus glue: preserves drum punch (12ms attack) while gelling kit + bass + keys
     AudioUnitSetParameter(unit.audioUnit, kDynamicsProcessorParam_Threshold, kAudioUnitScope_Global, 0, -12.0, 0)
     AudioUnitSetParameter(unit.audioUnit, kDynamicsProcessorParam_HeadRoom, kAudioUnitScope_Global, 0, 6.0, 0)
     AudioUnitSetParameter(unit.audioUnit, kDynamicsProcessorParam_AttackTime, kAudioUnitScope_Global, 0, 0.012, 0)
@@ -272,18 +257,15 @@ func makeBusGlueCompressor() -> AVAudioUnitEffect {
 
 func makeMasterStudioEQ() -> AVAudioUnitEQ {
     let eq = AVAudioUnitEQ(numberOfBands: 3)
-    // Band 0: warm low-end shelf (+1.8 dB @ 85 Hz)
     eq.bands[0].filterType = .lowShelf
     eq.bands[0].frequency = 85.0
     eq.bands[0].gain = 1.8
     eq.bands[0].bypass = false
-    // Band 1: gentle low-mid mud carve (-1.5 dB @ 340 Hz)
     eq.bands[1].filterType = .parametric
     eq.bands[1].frequency = 340.0
     eq.bands[1].bandwidth = 1.1
     eq.bands[1].gain = -1.5
     eq.bands[1].bypass = false
-    // Band 2: crisp studio cymbal/air shelf (+2.0 dB @ 9 kHz)
     eq.bands[2].filterType = .highShelf
     eq.bands[2].frequency = 9000.0
     eq.bands[2].gain = 2.0
@@ -293,7 +275,6 @@ func makeMasterStudioEQ() -> AVAudioUnitEQ {
 
 func makeRhodesEQ() -> AVAudioUnitEQ {
     let eq = AVAudioUnitEQ(numberOfBands: 2)
-    // Keep Rhodes out of the bass's low-end pocket + add warm bell shimmer
     eq.bands[0].filterType = .highPass
     eq.bands[0].frequency = 150.0
     eq.bands[0].bypass = false
@@ -304,8 +285,6 @@ func makeRhodesEQ() -> AVAudioUnitEQ {
     eq.bands[1].bypass = false
     return eq
 }
-
-// MARK: - Queued MIDI Action (Tagged with Logical Bar + Slot for Exact Cancellation!)
 
 private struct QueuedAction {
     let noteId: UInt64
@@ -318,24 +297,17 @@ private struct QueuedAction {
     let vel: UInt8
 }
 
-// MARK: - Real-Time Lock-Free SPSC Audio Capture Ring Buffer (Zero Allocations on Audio I/O Thread!)
-
-/// Single-producer / single-consumer ring of mono Float32 samples.
-///
-/// The producer publishes PCM and its callback descriptors together with a release store. A drain
-/// combines contiguous callbacks, but stops at a gap so losses remain attached to the right sample.
-/// Capture selects one active input at unity gain across all available channels.
+/// SPSC ring of mono Float32. The producer publishes PCM and its block descriptor with one release store;
+/// a drain stops at a gap so every loss stays attached to its sample.
 enum MicSampleFormat {
     case float32, int16, int32
 }
 
 final class RealtimeMicRingBuffer: @unchecked Sendable {
-    /// How long the auto-selected channel is held before another live channel may take over.
     static let channelHoldSec = 1.5
     private var activeChannel = 0 // producer only
-    /// Frames the auto-selector keeps its channel after a switch. Set before the producer starts.
     private var channelHoldFrames: Int
-    private var framesSinceChannelSwitch = Int.max / 2 // producer only; "long ago", so the first pick is instant
+    private var framesSinceChannelSwitch = Int.max / 2 // producer only
     let selectedChannel: Int?
     private struct Block {
         var end: Int
@@ -346,11 +318,8 @@ final class RealtimeMicRingBuffer: @unchecked Sendable {
     private var nextBlock = 0 // consumer only
     private var written = 0 // producer only
     private var expectedNextSampleTime: Double? // producer only
-    private var lastHostEndSec: Double?         // producer only: where the previous callback ended on the host clock
-    /// A device sample-time step this far past the expected frame is a hole (a one-frame gap is 1.0).
+    private var lastHostEndSec: Double? // producer only
     static let sampleTimeGapFrames = 0.5
-    /// Without device sample times, only a host-clock hole longer than this — and longer than three
-    /// callbacks — is a loss. Scheduling jitter and clock drift stay far below it.
     static let hostGapFloorSec = 0.045
     private let accepting = Atomic<Bool>(true)
     private let pushing = Atomic<Bool>(false)
@@ -360,8 +329,7 @@ final class RealtimeMicRingBuffer: @unchecked Sendable {
     private let storage: UnsafeMutablePointer<Float>
     private let published = Atomic<Int>(0) // count of fully initialized block descriptors
     private let consumed = Atomic<Int>(0)
-    private var dropping = false   // producer-only: the ring overflowed and has not been drained empty since
-    /// Frames the producer had to drop because the consumer stalled (diagnostics; either side may read).
+    private var dropping = false // producer only
     let droppedFrames = Atomic<Int>(0)
 
     init(capacity: Int = 65536, selectedChannel: Int? = nil, channelHoldFrames: Int = 72_000) {
@@ -383,7 +351,7 @@ final class RealtimeMicRingBuffer: @unchecked Sendable {
         storage.deallocate()
     }
 
-    /// Discards everything buffered. Consumer-only. The caller must serialize reset with drain on the session queue.
+    /// Consumer only: serialize with `drain` on the session queue.
     func reset() {
         let end = published.load(ordering: .acquiring)
         if end > 0 {
@@ -394,31 +362,23 @@ final class RealtimeMicRingBuffer: @unchecked Sendable {
         }
     }
 
-    /// The producer never waits. Stop waits only for a bounded memory copy already in progress,
-    /// before freezing the final drain. No CoreAudio operation is required to reach this barrier.
+    /// The producer never waits; this waits only for a bounded copy already in progress.
     func finishProducing() {
         accepting.store(false, ordering: .sequentiallyConsistent)
         while pushing.load(ordering: .sequentiallyConsistent) { sched_yield() }
     }
 
-    /// Sizes the auto-selector's dwell for the capture rate. Call ONLY before the producer starts pushing.
+    /// Call only before the producer starts.
     func setChannelHold(sampleRate: Double) {
         channelHoldFrames = max(0, Int((Self.channelHoldSec * max(0, sampleRate)).rounded()))
     }
 
-    /// Frames dropped since the newest buffered run began: an overrun still in progress that no drain has
-    /// reported (or ever will, if capture stops now). Consumer side; call after the final drain of a take.
     var unreportedDroppedFrames: Int {
         max(0, droppedFrames.load(ordering: .relaxed) - lastDrainedDropCount)
     }
 
-    /// Real-time audio I/O thread producer: lock-free SPSC, ZERO allocations, ZERO Objective-C/Dispatch calls!
-    ///
-    /// Every frame the device advertised and this ring did not store is counted in `droppedFrames`, and the
-    /// count rides on the next stored block so the consumer can pad the hole exactly where it happened:
-    ///  - a step in the device's own sample time (`sampleTime`), down to a single frame;
-    ///  - with no sample time, a hole in the host clock (needs `sampleRate`) too long to be jitter;
-    ///  - a callback whose buffers cannot hold the frames it advertises (no buffer, no data, too few bytes).
+    /// IO-thread producer: lock-free, no allocation, no ObjC or Dispatch. Every advertised frame that is not
+    /// stored is counted in `droppedFrames` and rides on the next stored block.
     func push(
         audioBufferList: UnsafePointer<AudioBufferList>,
         frameCount: Int,
@@ -434,7 +394,6 @@ final class RealtimeMicRingBuffer: @unchecked Sendable {
         defer { pushing.store(false, ordering: .sequentiallyConsistent) }
         guard accepting.load(ordering: .sequentiallyConsistent), frameCount > 0 else { return }
 
-        // 1) What went missing BEFORE this callback, on the best clock it carries.
         let haveSampleTime = sampleTimeValid && sampleTime.isFinite
         var lost = 0.0
         if haveSampleTime, let expectedNextSampleTime {
@@ -449,18 +408,15 @@ final class RealtimeMicRingBuffer: @unchecked Sendable {
             droppedFrames.wrappingAdd(Int(min(lost, Double(Int32.max)).rounded()), ordering: .relaxed)
         }
 
-        // 2) Can this callback's buffers really hold `frameCount` frames? Decided before either clock moves on.
         let abl = LJBuffers(audioBufferList)
         let buffers = Int(audioBufferList.pointee.mNumberBuffers)
         let channels = max(1, channelCount)
         let bytesPerSample = format == .int16 ? MemoryLayout<Int16>.size : MemoryLayout<Float>.size
-        // Either one buffer of interleaved frames, or one mono buffer per channel.
         let planar = !isInterleaved
         let strideStep = planar ? 1 : channels
         let inputCount = planar ? min(channels, buffers) : channels
         var readable = buffers > 0
         if let pinned = selectedChannel, !(0..<inputCount).contains(pinned) {
-            // Never silently record a different channel when the player pinned a specific input.
             readable = false
         }
         if readable {
@@ -472,8 +428,7 @@ final class RealtimeMicRingBuffer: @unchecked Sendable {
             }
         }
 
-        // 3) Both clocks now stand at the end of this callback, whether or not its audio can be kept: the
-        //    frames it advertised are accounted for exactly once, here or (when unreadable) as a drop.
+        // Both clocks advance whether or not the audio is kept: each advertised frame is accounted for exactly once.
         expectedNextSampleTime = haveSampleTime ? sampleTime + Double(frameCount) : nil
         if endHostSec.isFinite { lastHostEndSec = endHostSec }
         guard readable else {
@@ -530,9 +485,6 @@ final class RealtimeMicRingBuffer: @unchecked Sendable {
                 if peak > bestPeak { bestPeak = peak; best = c }
             }
             if bestPeak > currentPeak * 1.5 && bestPeak * scale > 0.002 {
-                // Two live inputs (a stereo interface, a room mic beside a DI) trade the louder peak from
-                // buffer to buffer. Hold the chosen one for ~1.5 s so the take does not flap between them —
-                // but move at once on the first pick, or when the held channel has gone silent.
                 let currentSilent = currentPeak * scale <= 0.002
                 if currentSilent || framesSinceChannelSwitch >= channelHoldFrames {
                     activeChannel = best
@@ -552,9 +504,7 @@ final class RealtimeMicRingBuffer: @unchecked Sendable {
         }
     }
 
-    /// Consumer on `sessionQueue`: moves up to `out.count` of the oldest buffered samples into `out` and returns
-    /// the host timestamp, count and whether this run begins after dropped frames. Never blocks, never allocates. Hand it a buffer of `capacity` samples to take
-    /// everything in one call.
+    /// Consumer on `sessionQueue`. Never blocks or allocates.
     func drain(into out: UnsafeMutableBufferPointer<Float>, sampleRate: Double) -> (startHostSec: Double, count: Int, dropped: Int) {
         let end = published.load(ordering: .acquiring)
         let read = consumed.load(ordering: .relaxed)
@@ -581,7 +531,7 @@ final class RealtimeMicRingBuffer: @unchecked Sendable {
     }
 }
 
-/// The sink node owns this immutable context for the entire lifetime of its native block.
+/// Immutable; owned by the sink node for the lifetime of its render block.
 final class MicSinkState {
     let ring: RealtimeMicRingBuffer
     let rate: Double
@@ -612,8 +562,6 @@ func captureMic(_ raw: UnsafeMutableRawPointer, _ timestamp: UnsafePointer<Audio
     }
 }
 
-/// Replaces NaN / ±Inf samples (a misbehaving driver or plug-in) with silence so they can never poison the
-/// analysis filters or the recording. Returns how many samples were replaced.
 @discardableResult
 func sanitizeNonFiniteSamples(_ samples: UnsafeMutableBufferPointer<Float>) -> Int {
     var replaced = 0
@@ -624,25 +572,16 @@ func sanitizeNonFiniteSamples(_ samples: UnsafeMutableBufferPointer<Float>) -> I
     return replaced
 }
 
-/// One capture gap on the tracker's timeline: the silence inserted into the take by this gap and every one
-/// before it, and the tracker time (delivered samples, gap-free) the gap fell at.
 struct GapShift: Equatable, Sendable {
     let trackerTimeSec: Double
     let cumulativeSilenceSec: Double
 }
 
-/// Puts tracker times on the take's timeline — the one `mic_dry.wav` is written on.
-///
-/// The tracker counts the samples it was fed, so its clock has no gaps; the WAV is padded with silence across
-/// every capture gap. A tracker time therefore moves by the silence inserted AT OR BEFORE it, and only that:
-/// a note the tracker confirms just after a gap, but dates (its `onsetSec`) just before it, stays before the
-/// silence instead of being pushed into it.
+/// Tracker time has no gaps; the WAV is padded with silence across each capture gap. A tracker time therefore
+/// shifts only by the silence inserted at or before it.
 struct TakeTimelineMap: Equatable, Sendable {
-    /// Where tracker time 0 (the first analysed sample) sits on the take.
     let streamOffsetSec: Double
-    /// Silence from gaps too old to be listed any more.
     var floorSilenceSec = 0.0
-    /// In time order; `cumulativeSilenceSec` never decreases.
     var gaps: [GapShift] = []
 
     func silenceInserted(atOrBefore trackerSec: Double) -> Double {
@@ -664,26 +603,20 @@ struct HopTimeline {
     private var runStartSec: Double?
     private var runFrames: Int64 = 0
     private(set) var nextHopStartSec: Double?
-    // Tracker time counts every delivered sample, including the partial hop discarded by the ear at a gap.
     private(set) var streamStartSec: Double?
     private(set) var resyncCount = 0
-    /// The host time of the first analysed sample. Unlike `streamStartSec`, a gap never moves it.
     private(set) var originStartSec: Double?
-    /// Every sample handed to the analysis since the origin: the tracker's own clock.
     private(set) var deliveredFrames: Int64 = 0
     private(set) var gapShifts: [GapShift] = []
     private var retiredSilenceSec = 0.0
     private var totalSilenceSec = 0.0
-    /// A tracker dates a note at most a fraction of a second back, so only recent gaps can matter to it.
     static let maxGapShifts = 64
 
     mutating func reset() {
         self = HopTimeline()
     }
 
-    /// Call once per captured buffer, before splitting it into hops. `pendingSamples` is how much of the
-    /// current hop is already accumulated. Returns the discontinuity in seconds when the clock was
-    /// re-anchored — the caller must then discard its partial hop — or nil when the buffer is contiguous.
+    /// Once per buffer, before hop splitting. A non-nil result means the clock was re-anchored: discard the partial hop.
     mutating func align(bufStartSec: Double, pendingSamples: Int, sampleRate: Double, discontinuity: Bool = false, droppedFrames: Int? = nil) -> Double? {
         guard let next = nextHopStartSec else {
             runStartSec = bufStartSec
@@ -711,20 +644,16 @@ struct HopTimeline {
         return drift
     }
 
-    /// Call once per captured buffer, after `align`: these samples are now on the tracker's clock.
     mutating func deliver(frames: Int) {
         deliveredFrames += Int64(max(0, frames))
     }
 
-    /// The take-timeline map for everything delivered so far; nil before the first buffer. The opening offset
-    /// is bounded the way the writer bounds its opening silence, so the two files stay in step.
     func takeTimeline(takeStartHostSec: Double) -> TakeTimelineMap? {
         guard let origin = originStartSec else { return nil }
         return TakeTimelineMap(streamOffsetSec: min(origin - takeStartHostSec, MonoRecordingWriter.maxGapSec),
                                floorSilenceSec: retiredSilenceSec, gaps: gapShifts)
     }
 
-    /// Consumes one hop and returns its end time.
     mutating func advance(hopSamples: Int, sampleRate: Double) -> Double {
         runFrames += Int64(hopSamples)
         let end = (runStartSec ?? 0) + Double(runFrames) / max(1, sampleRate)
@@ -733,9 +662,8 @@ struct HopTimeline {
     }
 }
 
-/// The exact route a latency calibration was measured on. UIDs, not names: two interfaces can share a name,
-/// and the offset belongs to the output AND the microphone — down to the input channel — it was measured
-/// through. (`inputChannel == nil` is automatic channel selection, a route of its own.)
+/// UIDs, not names. The offset belongs to the output and the exact input channel it was measured through
+/// (`inputChannel == nil` is auto selection, a route of its own).
 struct CalibrationRoute: Equatable, Sendable {
     let outputUID: String
     let inputUID: String
@@ -752,13 +680,10 @@ struct CalibrationRoute: Equatable, Sendable {
         self.init(outputUID: engine.boundOutputUID, inputUID: engine.boundInputUID, inputChannel: engine.micRing.selectedChannel)
     }
 
-    /// True when `inputUID` / `inputChannel` is the microphone path this route was measured through.
     func isInput(uid: String?, channel: Int?) -> Bool {
         inputUID == uid && inputChannel == channel
     }
 }
-
-// MARK: - Shared 5-Bus Studio Band Graph (one builder for the live engine AND the offline renderer)
 
 struct StudioBandNodes {
     let drumSource: AVAudioNode
@@ -774,7 +699,7 @@ struct StudioBandNodes {
     let limiter: AVAudioUnitEffect
 }
 
-/// AVAudioEngine can raise NSException during graph setup or teardown. Keep only graph calls inside the barrier.
+/// AVAudioEngine raises NSException on graph errors and Swift cannot catch it: every graph mutation goes through here.
 func withObjCExceptionBarrier(while activity: String, _ body: () -> Void) throws {
     var caught: NSError?
     guard !LJTryObjC(body, &caught) else { return }
@@ -816,9 +741,7 @@ func buildStudioBandGraph(on engine: AVAudioEngine, nodes: StudioBandNodes, form
     }
 }
 
-/// Per-bus sampler levels for a style.
 struct StudioBandLevels {
-    /// The Apple GM bass is quieter than the Logic EXS basses, so it runs hotter.
     static let gmBassFallback: Float = 0.72
     let gmDrums: Float
     let studioDrums: Float
@@ -844,12 +767,10 @@ struct StudioBandLevels {
     }
 }
 
-/// What the drum bus says it is playing. Each label names the source that actually loaded.
 enum DrumSourceLabel {
     static let builtInAcoustic = "Studio Kit (Built-in Acoustic)"
     static let appleGM = "Apple GM Percussion"
 
-    /// An external WAV kit, named after its folder: `kit_socal` reads `Studio Kit (SoCal)`.
     static func externalKit(_ directory: URL) -> String {
         let folder = directory.lastPathComponent
         let name = folder.hasPrefix("kit_") ? String(folder.dropFirst(4)) : folder
@@ -858,10 +779,6 @@ enum DrumSourceLabel {
 }
 
 extension StudioDrumRack {
-    /// Loads the best studio kit there is, in priority order, and returns its label:
-    ///   1. `externalKit`, a folder of WAV one-shots on this Mac (local development, or a kit the user installed);
-    ///   2. the built-in acoustic kit, synthesised in memory — what every redistributable build plays.
-    /// Nil means neither loaded, and the caller falls back to Apple GM percussion.
     func loadBestKit(externalKit: URL?) -> String? {
         if let externalKit, loadKit(directory: externalKit) { return DrumSourceLabel.externalKit(externalKit) }
         if loadBuiltInAcousticKit() { return DrumSourceLabel.builtInAcoustic }
@@ -877,9 +794,6 @@ struct StudioBandInstrumentLabels {
     var bassIsGM = true
 }
 
-/// Loads every sampler: the Logic EXS instrument when it is installed and loads cleanly, otherwise the Apple GM
-/// program that plays the same role. (Orchestra strings fall back to GM String Ensemble — program 48 — never to
-/// the Rhodes.) Pass `gmDrums` only when no studio kit could be loaded.
 func loadStudioBandInstruments(
     style: JamStyle,
     gmDrums: AVAudioUnitSampler?,
@@ -934,15 +848,10 @@ func loadStudioBandInstruments(
     return labels
 }
 
-// MARK: - Live CoreAudio Jam Engine (Explicit SessionLifecycleFSM + MidiVoiceLedger + Peak Limiter)
-
 struct RecordingResult: Sendable {
     let framesWritten: Int64
     let failedError: String?
-    /// Captured audio that never reached the WAV: capture-ring overruns and disk-backlog skips, mid-take
-    /// (padded with silence so the file stays on the session timeline) and at the very end of the take.
     let droppedFrames: Int64
-    /// How many separate holes those frames were lost in.
     let gapCount: Int
     let sampleRate: Double
 
@@ -956,19 +865,15 @@ struct RecordingResult: Sendable {
 
     var savedAudio: Bool { framesWritten > 0 && failedError == nil }
 
-    /// Lost audio in whole milliseconds (never rounds a real dropout down to 0).
     var dropoutMs: Int {
         guard droppedFrames > 0, sampleRate > 0 else { return 0 }
         return max(1, Int((Double(droppedFrames) / sampleRate * 1000).rounded()))
     }
 
-    /// "Saved session", or "Saved session (12 ms audio dropout)" when the take has a hole in it: a recording
-    /// with missing audio is still kept, but it is never reported as an unqualified success.
     func savedStatus(_ label: String) -> String {
         droppedFrames > 0 ? "\(label) (\(dropoutMs) ms audio dropout)" : label
     }
 
-    /// Every take warning survives a restart and names its own files. Only clean saves are generation-scoped.
     func saveWarning(failedJSON: [String]) -> String? {
         var issues = failedJSON.map { "Couldn’t save " + $0 + "." }
         if let failedError { issues.append(failedError) }
@@ -982,10 +887,8 @@ struct RecordingResult: Sendable {
         return currentGeneration ? (success, false) : nil
     }
 
-    /// What a repeat `stop()` gets when it cannot wait for the first one (see `finishStop`).
     static let stopInProgress = RecordingResult(framesWritten: 0, failedError: nil)
 
-    /// The take's missing audio for its event log; nil (the key is simply absent) for a clean take.
     var dropoutInfo: AudioDropoutInfo? {
         guard droppedFrames > 0 else { return nil }
         return AudioDropoutInfo(droppedFrames: droppedFrames, gapCount: gapCount,
@@ -993,31 +896,21 @@ struct RecordingResult: Sendable {
     }
 }
 
-/// Written into `session_events.json` (key `audioDropout`) when `mic_dry.wav` has holes in it.
 struct AudioDropoutInfo: Codable, Equatable {
     let droppedFrames: Int64
     let gapCount: Int
     let droppedMs: Double
 }
 
-/// A session that ended before bar 1 — cancelled during setup, calibration or the count-in — is not a take:
-/// it captured no audio, finished no bar and logged no event. Nothing is saved for it and nothing is reported
-/// as "incomplete". (A jam whose recording could not be opened still has bars and events, so it is a take.)
 func sessionEndedBeforeBarOne(framesWritten: Int64, barsCompleted: Int, eventsLogged: Int) -> Bool {
     framesWritten == 0 && barsCompleted == 0 && eventsLogged == 0
 }
 
-/// Puts a tracker event on the take's timeline. The tracker counts samples from its own stream anchor, and the
-/// engine moves that anchor when a capture gap is skipped; the recording's timeline starts at the jam clock and
-/// is padded across the same gap. Adding the distance between the two anchors keeps every logged timestamp —
-/// before and after a gap — lined up with `mic_dry.wav`.
 func takeRelativeSeconds(_ streamSec: Double, streamStartHostSec: Double, takeStartHostSec: Double) -> Double {
     streamSec + (streamStartHostSec - takeStartHostSec)
 }
 
-/// Thread-safe, append-only log of one take's events. The engine's session queue appends as the events are
-/// produced; the owner drains it once, AFTER `engine.stop()` has run that queue dry — so nothing still hopping
-/// between threads at the moment Stop was pressed is missing from the saved file.
+/// The session queue appends; the owner drains once, after `engine.stop()` has run that queue dry.
 final class TakeEventLog<Event>: @unchecked Sendable {
     private let lock = NSLock()
     private var events: [Event] = []
@@ -1035,7 +928,6 @@ final class TakeEventLog<Event>: @unchecked Sendable {
         return events.count
     }
 
-    /// Takes everything logged so far, leaving the log empty.
     func drain() -> [Event] {
         lock.lock()
         defer { lock.unlock() }
@@ -1045,13 +937,8 @@ final class TakeEventLog<Event>: @unchecked Sendable {
     }
 }
 
-/// Cookie -> callback table for C listener APIs that hand back an opaque context pointer (the HAL's
-/// `AudioObjectAddPropertyListener`). A cookie is never reused, so a call the system had already queued when
-/// its listener was removed looks up nothing and does nothing.
-///
-/// `retire` ALWAYS drops the callback — the closure and everything it captured are released even when the
-/// system refuses to remove the listener. A failed removal is remembered and retried by later `retire` /
-/// `sweepOrphans` calls, a bounded number of times, so neither the closure nor the bookkeeping can pile up.
+/// A cookie is never reused, so a HAL call queued before its listener was removed resolves to nothing.
+/// `retire` always drops the closure; removals the system refuses are retried a bounded number of times.
 final class ListenerCookieRegistry<Key: Hashable>: @unchecked Sendable {
     private struct Orphan {
         let cookie: Int
@@ -1077,7 +964,6 @@ final class ListenerCookieRegistry<Key: Hashable>: @unchecked Sendable {
         return cookie
     }
 
-    /// The callback for a cookie, retained for the duration of the caller's use; nil once retired.
     func callback(for cookie: Int) -> (@Sendable () -> Void)? {
         lock.lock()
         defer { lock.unlock() }
@@ -1087,8 +973,6 @@ final class ListenerCookieRegistry<Key: Hashable>: @unchecked Sendable {
     var liveCount: Int { lock.lock(); defer { lock.unlock() }; return callbacks.count }
     var orphanCount: Int { lock.lock(); defer { lock.unlock() }; return orphans.count }
 
-    /// Retires `cookie`: its callback is dropped at once, then `removeListener(cookie, key)` (true = removed)
-    /// runs for each key. Removals that fail are queued for retry. Also retries older failures.
     func retire(cookie: Int, keys: [Key], removeListener: (Int, Key) -> Bool) {
         lock.lock()
         callbacks[cookie] = nil
@@ -1097,8 +981,6 @@ final class ListenerCookieRegistry<Key: Hashable>: @unchecked Sendable {
         sweepOrphans(removeListener: removeListener)
     }
 
-    /// Retries every remembered removal once. An entry leaves the list when its removal succeeds or its
-    /// attempts run out (the listener is then inert for good: its cookie resolves to nothing).
     func sweepOrphans(removeListener: (Int, Key) -> Bool) {
         lock.lock()
         let pending = orphans
@@ -1116,7 +998,7 @@ final class ListenerCookieRegistry<Key: Hashable>: @unchecked Sendable {
     }
 }
 
-// Canonical mono PCM16 WAV. Positioned writes keep the sample cursor independent of header checkpoints.
+// Positioned writes keep the sample cursor independent of header checkpoints.
 private enum PCM16Wav {
     static func ioError() -> NSError { NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
 
@@ -1146,8 +1028,7 @@ private enum PCM16Wav {
         let riffBytes = UInt32(dataStart - 8) + dataBytes
         try withUnsafeBytes(of: dataBytes.littleEndian) { try write(fd, bytes: $0, at: dataStart - 4) }
         try withUnsafeBytes(of: riffBytes.littleEndian) { try write(fd, bytes: $0, at: 4) }
-        // On macOS fsync alone may leave bytes in the device write cache. Request a drive flush
-        // on local filesystems and use the supported durability operation on other volumes.
+        // fsync alone can leave bytes in the drive's write cache on macOS.
         if fcntl(fd, F_FULLFSYNC) < 0 {
             guard errno == ENOTSUP || errno == ENOTTY || errno == EINVAL else { throw ioError() }
             guard fsync(fd) == 0 else { throw ioError() }
@@ -1155,8 +1036,7 @@ private enum PCM16Wav {
     }
 }
 
-/// Recover a crashed mono PCM16 take, including the padded audio files written by AVAudioFile.
-/// A live writer holds an exclusive lock until its final checkpoint is complete.
+/// A live writer holds an exclusive lock until its final checkpoint, so only crashed takes are repaired.
 @discardableResult
 func repairOrphanedWavHeaderIfNeeded(at url: URL) throws -> Bool {
     let fd = Darwin.open(url.path, O_RDWR | O_EXLOCK | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC)
@@ -1170,7 +1050,7 @@ func repairOrphanedWavHeaderIfNeeded(at url: URL) throws -> Bool {
     guard st.st_mode & S_IFMT == S_IFREG, st.st_size > 44, st.st_size - 8 <= Int64(UInt32.max) else { return false }
     func read(_ count: Int, at offset: Int64) throws -> Data {
         var data = Data(count: count)
-        let n = data.withUnsafeMutableBytes { pread(fd, $0.baseAddress!, count, offset) }
+        let n = data.withUnsafeMutableBytes { raw in raw.baseAddress.map { pread(fd, $0, count, offset) } ?? 0 }
         guard n >= 0 else { throw PCM16Wav.ioError() }
         return data.prefix(n)
     }
@@ -1181,7 +1061,7 @@ func repairOrphanedWavHeaderIfNeeded(at url: URL) throws -> Bool {
     guard riff.count == 12, riff.prefix(4).elementsEqual("RIFF".utf8), riff.suffix(4).elementsEqual("WAVE".utf8) else { return false }
     var pcm = false
     var offset: Int64 = 12
-    // AVAudioFile may place JUNK/FLLR chunks before the PCM. Skip by their declared sizes, without reading their bodies.
+    // AVAudioFile may put JUNK/FLLR chunks before the PCM: skip them by declared size.
     while offset + 8 <= st.st_size {
         let header = try read(8, at: offset)
         guard header.count == 8 else { return false }
@@ -1191,8 +1071,6 @@ func repairOrphanedWavHeaderIfNeeded(at url: URL) throws -> Bool {
             guard pcm else { return false }
             let actual = (st.st_size - start) & ~1
             guard actual > 0, word(riff, at: 4) != UInt32(start - 8 + actual) || size != actual else { return false }
-            // A complete RIFF can have valid LIST, cue or other chunks following its data.
-            // Validate their boundaries before interpreting trailing bytes as an uncheckpointed take.
             var next = start + size + (size & 1)
             while next + 8 <= st.st_size {
                 let chunk = try read(8, at: next)
@@ -1226,33 +1104,24 @@ func recoverSessionRecordings(in parent: URL) {
     }
 }
 
-/// Used exclusively on recordQueue. One writer owns one take, including its final error and frame count.
-///
-/// The WAV is a gap-free copy of what the device delivered. Host timestamps place the FIRST buffer on the
-/// session timeline and measure a hole the capture path has positively reported (`discontinuity`); they are
-/// never used to second-guess contiguous audio. A USB interface's clock runs tens of ppm off the host clock,
-/// so over a long take the two timelines slide apart by design — "correcting" that would splice silence into
-/// (or cut samples out of) a perfectly continuous recording.
+/// recordQueue only. The WAV is a gap-free copy of what the device delivered: host timestamps place the first
+/// buffer and size reported holes, never contiguous audio (a USB clock drifts tens of ppm from the host clock).
 final class MonoRecordingWriter {
     private var fd: Int32 = -1
     private var outputURL: URL?
     private var pcm = [Int16](repeating: 0, count: chunkFrames)
     private var checkpointFrame: Int64 = 0
 
-    // An abandoned writer leaves its latest durable header and unlocks the file for recovery.
     deinit { if fd >= 0 { _ = Darwin.close(fd) } }
     private var framesWritten: Int64 = 0
     private var failedError: String?
     private var sampleRate: Double = 0
-    /// How far the host timeline runs ahead of the file, in frames (host frame of a buffer minus the frames
-    /// written before it). It follows the device clock's drift with a 0.5 s time constant, so timestamp jitter
-    /// averages out and hours of drift never accumulate into the size of a reported hole. Nil until anchored.
+    /// Host timeline minus file position, in frames; follows device-clock drift with a 0.5 s time constant.
     private var timelineLeadFrames: Double?
     private static let baselineTimeConstantSec = 0.5
     private var droppedFrames: Int64 = 0
     private var gapCount = 0
     private static let chunkFrames = 4096
-    /// Bound silence for a measured device gap. Reject larger jumps inferred only from host time.
     static let maxGapSec = 30.0
 
     static func paddingFrames(for missing: Int, sampleRate: Double) -> Int {
@@ -1280,12 +1149,6 @@ final class MonoRecordingWriter {
         }
     }
 
-    /// Appends one captured buffer that starts `startSec` after the start of the take.
-    ///
-    /// `discontinuity == false` (the normal case): every sample is appended, back to back — no silence is
-    /// inserted and nothing is dropped, however far the device clock has drifted from the host clock.
-    /// `discontinuity == true`: audio was lost just before this buffer. The hole is padded with silence (so
-    /// what follows stays on the session timeline) and counted in `droppedFrames` / `gapCount`.
     func writeTimestampedMono(_ mono: UnsafeBufferPointer<Float>, startSec: Double, discontinuity: Bool, missingFrames: Int? = nil) throws {
         guard fd >= 0, let src = mono.baseAddress else { return }
         let rate = sampleRate
@@ -1302,8 +1165,7 @@ final class MonoRecordingWriter {
                         guard frame.isFinite, hole <= Self.maxGapSec * rate else { throw Self.clockJumpError }
                         padding = Int64(hole)
                     }
-                    // Timestamp jitter can make a real hole measure as zero: it is still a reported loss,
-                    // and real samples are never cut to "close" an overlap.
+                    // Jitter can measure a real hole as zero: still count it, and never cut real samples to close an overlap.
                     droppedFrames += Int64(missingFrames ?? max(1, Int(padding)))
                     gapCount += 1
                 } else if frame.isFinite {
@@ -1313,11 +1175,8 @@ final class MonoRecordingWriter {
                 }
             } else {
                 guard frame.isFinite else { throw Self.clockJumpError }
-                guard frame > -Double(mono.count) else { return } // entirely before the start of the take
-                offset = Int(max(0, -frame))                       // count-in audio before bar 1
-                // The take's first audio arrives late: silence up to it, and never more. The take holds only
-                // the time since bar 1, so that is all of a reported loss that can be padded or counted —
-                // the part of the hole that fell in the count-in is not part of this recording.
+                guard frame > -Double(mono.count) else { return }
+                offset = Int(max(0, -frame))
                 let late = max(0, frame)
                 let cap = Self.maxGapSec * rate
                 padding = Int64(min(late, cap))
@@ -1326,7 +1185,6 @@ final class MonoRecordingWriter {
                     droppedFrames += Int64(lost)
                     gapCount += 1
                 }
-                // An opening hole longer than the cap is bounded like any other gap; what follows is kept.
                 timelineLeadFrames = late - Double(padding)
             }
             while padding > 0 {
@@ -1365,7 +1223,6 @@ final class MonoRecordingWriter {
     }
 
     static let sizeLimitErrorCode = 23
-    /// A RIFF/WAV header counts bytes in 32 bits. This is the format's ceiling, not a full disk.
     static var sizeLimitError: NSError {
         NSError(domain: "LiveJam", code: sizeLimitErrorCode, userInfo: [
             NSLocalizedDescriptionKey: "the take reached the 4 GB limit of a WAV file. Everything up to this point is saved; start a new take to keep recording."
@@ -1376,8 +1233,6 @@ final class MonoRecordingWriter {
         NSError(domain: "LiveJam", code: 18, userInfo: [NSLocalizedDescriptionKey: "The input clock jumped outside the recording timeline."])
     }
 
-    /// Audio lost at the very end of the take (an overrun still in progress at Stop, or chunks the disk never
-    /// caught up on): there is no later buffer to pad in front of, so it is only counted.
     func noteTrailingDropout(frames: Int) {
         guard frames > 0, sampleRate > 0 else { return }
         droppedFrames += Int64(frames)
@@ -1402,28 +1257,26 @@ final class MonoRecordingWriter {
     }
 }
 
-/// Capture wiring posts the same notification as a disconnected device. Ignore our own mutations,
-/// then verify the bound device, format and running engines before admitting live notifications.
-/// An output change during setup always invalidates the graph.
+/// Wiring capture posts the same notification as a disconnected device: ignore our own mutations, then verify
+/// device, format and running engines before admitting live notifications.
 struct SetupRouteGate {
     enum Phase { case starting, routeChangedDuringSetup, running }
     enum Disposition: Equatable {
-        case expectedInputSetupMutation   // our own capture-engine setup: ignore
-        case verifiedAtFinish             // capture-side, after wiring: `finish` decides from the engine's state
-        case abortsSetup                  // a real change during setup: `finish` will refuse
-        case liveRouteChange              // setup is over: report it to the session
+        case expectedInputSetupMutation
+        case verifiedAtFinish
+        case abortsSetup
+        case liveRouteChange
     }
 
     private(set) var phase = Phase.starting
     var inputSetupMutating = true
-    /// Counts every notification, whatever it meant. `finish(observedGeneration:)` compares it with the value
-    /// read before the engines were inspected, so a change that lands DURING the inspection is never missed.
+    /// Compared across the engine inspection, so a change that lands during it is never missed.
     private(set) var changeGeneration: UInt64 = 0
 
     enum FinishOutcome: Equatable {
-        case running   // setup is over; later notifications are live route changes
-        case recheck   // a notification arrived while the engines were being inspected: inspect them again
-        case refused   // the route changed during setup
+        case running
+        case recheck
+        case refused
     }
 
     mutating func note(fromInputEngine: Bool) -> Disposition {
@@ -1442,7 +1295,7 @@ struct SetupRouteGate {
         }
     }
 
-    /// Called under the same lock as `note`. Retry if a notification raced the inspection.
+    /// Called under the same lock as `note`.
     mutating func finish(observedGeneration: UInt64, enginesRunning: Bool, inputDeviceStillBound: Bool,
                          inputFormatUnchanged: Bool = true) -> FinishOutcome {
         guard phase == .starting else { return .refused }
@@ -1455,7 +1308,6 @@ struct SetupRouteGate {
         return .running
     }
 
-    /// The route would not hold still long enough to verify: setup fails.
     mutating func abort() {
         if phase == .starting { phase = .routeChangedDuringSetup }
     }
@@ -1463,18 +1315,15 @@ struct SetupRouteGate {
 
 final class LiveJamEngine: @unchecked Sendable {
     let engine: AVAudioEngine
-    /// The dedicated capture engine. Internal (not private) only so the self-tests can post its notifications.
     let inputEngine = AVAudioEngine()
     private var micSinkNode: AVAudioSinkNode?
     private static let micRingCapacity = 65536
     let micRing: RealtimeMicRingBuffer
     private var micDrainTimer: DispatchSourceTimer?
-    // As large as the ring, so one drain always takes everything buffered and never has to grow.
     private var micDrainScratch = [Float](repeating: 0, count: micRingCapacity)
     let drums = AVAudioUnitSampler()
     var studioDrums: StudioDrumRack?
     var studioDrumNode: AVAudioSourceNode?
-    /// The external studio kit `setupAudio` tries first. Set it to nil beforehand to play the built-in acoustic kit.
     var externalStudioKitURL: URL? = LiveJamEngine.resolveStudioKitURL()
     let bass = AVAudioUnitSampler()
     let keys = AVAudioUnitSampler()
@@ -1493,9 +1342,7 @@ final class LiveJamEngine: @unchecked Sendable {
     private(set) var hornsSourceLabel: String = "GM Brass"
     private(set) var windsSourceLabel: String = "Off"
     private(set) var boundInputUID: String?
-    /// The device the capture unit was bound to during setup; `finishSetup` checks it has not moved.
     private(set) var boundInputDeviceID: AudioDeviceID?
-    /// The capture format the sink / tap was wired for; `finishSetup()` checks the device still delivers it.
     private var wiredInputFormat: AVAudioFormat?
     private(set) var boundOutputUID: String?
     private(set) var inputDeviceLabel: String = "Default Mic"
@@ -1504,15 +1351,14 @@ final class LiveJamEngine: @unchecked Sendable {
     private var micTapInstalled = false
     private var hasMicCapture: Bool { micTapInstalled || micSinkNode != nil }
 
-    // Strict serial owners
     let sessionQueue = DispatchQueue(label: "livejam.session", qos: .userInteractive)
     private let midiQueue = DispatchQueue(label: "livejam.midi", qos: .userInteractive)
     private let recordQueue = DispatchQueue(label: "livejam.record", qos: .utility)
 
-    // Explicit FSM 1 (owned exclusively by sessionQueue!)
+    // Owned by sessionQueue.
     private(set) var sessionFSM = SessionLifecycleFSM()
 
-    // Explicit FSM 5 (owned exclusively by midiQueue!)
+    // Owned by midiQueue.
     private var nextNoteId: UInt64 = 1
     private var midiEvents: [QueuedAction] = []
     private var voiceLedger = MidiVoiceLedger()
@@ -1535,18 +1381,17 @@ final class LiveJamEngine: @unchecked Sendable {
     private var keysGainScale: Float = 1.0
     private var hornsGainScale: Float = 1.0
     private var windsGainScale: Float = 1.0
-    /// Set exactly once by whichever `stop()` gets there first (any thread, including `deinit`).
     private let stopCondition = NSCondition()
     private var finalRecording: RecordingResult?
     private let stopped = Atomic<Bool>(false)
     private static let midiLeadWindowSec = 0.045
 
-    // Each serial queue is tagged so a call that is ALREADY on it runs inline instead of deadlocking in `sync`.
+    // Queue-specific tags let a call already on its queue run inline instead of deadlocking in `sync`.
     private let sessionQueueKey = DispatchSpecificKey<Bool>()
     private let midiQueueKey = DispatchSpecificKey<Bool>()
     private let recordQueueKey = DispatchSpecificKey<Bool>()
 
-    // SessionQueue-owned analysis & calibration state
+    // Owned by sessionQueue.
     private var lookaheadTimer: DispatchSourceTimer?
     private var hopAccumulator: [Float] = []
     private var hopClock = HopTimeline()
@@ -1560,12 +1405,10 @@ final class LiveJamEngine: @unchecked Sendable {
 
     private(set) var sampleRate: Double = 48000.0
 
-    // Route / configuration changes. Setup, a notification thread and `stop()` can all touch this state at
-    // once, so it lives behind ONE lock; the debounce flags below it belong to sessionQueue.
+    // Setup, a notification thread and `stop()` all touch this state, so it sits behind one lock.
     private struct RouteState {
         var gate = SetupRouteGate()
         var observers: [NSObjectProtocol] = []
-        /// The input device's own I/O buffer size before we asked for 256 frames (restored in `stop()`).
         var savedInputBufferFrames: (device: AudioDeviceID, frames: UInt32, requested: UInt32)?
     }
     private let routeState = OSAllocatedUnfairLock(uncheckedState: RouteState())
@@ -1574,25 +1417,20 @@ final class LiveJamEngine: @unchecked Sendable {
     private var routeChangeFromOutput: Bool = false
     private var routeChangeDispatched: Bool = false
 
-    // Recording owned exclusively by recordQueue (gated via sessionQueue!)
+    // Owned by recordQueue (gated via sessionQueue).
     private let writer = MonoRecordingWriter()
-    private var writerSkippedFrames = 0    // sessionQueue: skipped for the disk since the last chunk it accepted
+    private var writerSkippedFrames = 0 // sessionQueue
     private var recordOverflowWarned: Bool = false   // sessionQueue
     private let recordWriterActive = Atomic<Bool>(false)
     private let recordBacklog = Atomic<Int>(0)
 
-    /// True while `mic_dry.wav` is open and accepting audio (any thread).
     var isRecordingActive: Bool { recordWriterActive.load(ordering: .acquiring) }
 
-    // Connected modules and callbacks. Assign them ONLY inside `configureBeforeStart` (nothing is running yet)
-    // or inside `wire { ... }` (which holds the queues that read them) — never bare from another thread.
-    // `onWarning` can be called from any queue, so it belongs in `configureBeforeStart`.
+    // Assign these only inside `configureBeforeStart` (nothing runs yet) or `wire { }` (holds the queues that read them).
     var ear: LiveMusicalEar?
     var brain: LiveBandBrain?
     var polyTracker: PolyphonicGuitarTracker?
     var onHudUpdate: ((EarFrame, BandDecision?) -> Void)?
-    /// (events timed from the tracker's stream start, that stream start on the host clock). The stream start is
-    /// re-based when a capture gap is skipped; see `takeRelativeSeconds` for putting an event on the take's timeline.
     var onGuitarVisualEvents: (([GuitarVisualEvent], Double) -> Void)?
     var onJamClockStarted: ((Double, Double) -> Void)?
     var onTrackActivity: ((String) -> Void)?
@@ -1601,12 +1439,9 @@ final class LiveJamEngine: @unchecked Sendable {
     var onInputLevel: ((Double) -> Void)?
     var onCountInBeat: ((Int, Int) -> Void)?
     var onEndingComplete: (() -> Void)?
-    /// A calm, human-readable heads-up (recording unavailable, a device that would not bind, ...). Never fatal.
     var onWarning: ((String) -> Void)?
     var suppressConsoleLogs: Bool = false
     var couchMode: Bool = false
-    /// Polled while setup waits on the first-launch microphone prompt, so a shutdown signal can end the wait
-    /// (setup then throws `setupCancelledErrorCode`). Set it before calling setup; any thread may be asked.
     var setupCancelCheck: (() -> Bool)?
     private var isMicOnlyMonitor: Bool = false
 
@@ -1637,8 +1472,7 @@ final class LiveJamEngine: @unchecked Sendable {
         return try recordQueue.sync(execute: body)
     }
 
-    /// Runs `body` while holding BOTH the session and MIDI queues — the only threads that read the connected
-    /// modules and callbacks — so they can be (re)assigned on a running engine without a data race.
+    /// Holds both the session and MIDI queues (the only readers of the connected modules) while `body` reassigns them.
     func wire(_ body: () -> Void) {
         syncOnSession { syncOnMidi(body) }
     }
@@ -1648,16 +1482,11 @@ final class LiveJamEngine: @unchecked Sendable {
         onWarning?(message)
     }
 
-    /// Where a user may install their own studio kit (a folder of WAV one-shots with a `kit_manifest.json`),
-    /// for example one extracted from their own Logic Pro library by `jam_bench/extract_studio_kit.py`.
     static var userStudioKitURL: URL? {
         FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first?
             .appendingPathComponent("FretPositive/kit_socal")
     }
 
-    /// The external studio kit to play, if one is on this Mac: inside the app bundle or next to the binary
-    /// (local development builds only — release builds ship without it), in the working directory, or in the
-    /// user's Application Support folder. Nil when there is none; the band then plays the built-in acoustic kit.
     static func resolveStudioKitURL() -> URL? {
         let exeDir = URL(fileURLWithPath: CommandLine.arguments[0]).deletingLastPathComponent()
         var candidates: [URL] = []
@@ -1677,14 +1506,8 @@ final class LiveJamEngine: @unchecked Sendable {
         return nil
     }
 
-    /// Builds and starts the band (and, with `attachMicTap`, the dedicated mic engine).
-    ///
-    /// `configureBeforeStart` runs once the capture sample rate is known and BEFORE the mic engine, its drain
-    /// timer or any notification observer can call back: assign `onWarning`, `onRouteChanged`, and every other
-    /// callback or module that is ready there. Anything that only exists later (an ear built from calibration
-    /// results) goes through `wire { ... }`.
-    ///
-    /// If setup throws, everything it had built is torn down first — the engine is then stopped for good.
+    /// `configureBeforeStart` runs once the capture rate is known and before the mic engine, its drain timer or any
+    /// observer can call back. If setup throws, everything built so far is torn down first.
     func setupAudio(
         recordDir: URL?,
         style: JamStyle = .funk,
@@ -1735,7 +1558,6 @@ final class LiveJamEngine: @unchecked Sendable {
             useStudioDrums = false
         }
 
-        // 5-bus studio mix chain -> Master EQ -> Reverb -> Glue Compressor -> Peak Limiter -> Output
         let nodes = StudioBandNodes(
             drumSource: studioDrumNode ?? drums, bass: bass, keys: keys, keysEQ: keysEQ, horns: horns, winds: winds,
             mixer: bandMixer, masterEQ: masterEQ, reverb: reverb, glueComp: glueComp, limiter: peakLimiter
@@ -1759,7 +1581,7 @@ final class LiveJamEngine: @unchecked Sendable {
             for track in ["drums", "bass", "keys", "horns", "winds"] { applyBusVolumeOnMidiQueue(track) }
         }
         bandMixer.outputVolume = couchMode ? 0.44 : 0.62
-        engine.mainMixerNode.outputVolume = 1.0 // `stop()` fades this node; a fresh setup always starts at unity
+        engine.mainMixerNode.outputVolume = 1.0
 
         try engine.start()
         boundOutputUID = boundDeviceUID(of: engine.outputNode.audioUnit)
@@ -1776,9 +1598,6 @@ final class LiveJamEngine: @unchecked Sendable {
         }
     }
 
-    /// Starts ONLY the dedicated microphone capture engine (zero backing audio!) for instant Solo Rousseau Piano visualization!
-    /// Pass `recordDir` to save `mic_dry.wav` during Solo Glow for real-guitar analysis & debugging.
-    /// `configureBeforeStart` wires `ear`, `polyTracker` and callbacks BEFORE the mic engine starts (zero startup race!).
     func startMicOnlyMonitor(
         recordDir: URL? = nil,
         preferredInputDeviceID: AudioDeviceID? = nil,
@@ -1798,9 +1617,8 @@ final class LiveJamEngine: @unchecked Sendable {
         }
     }
 
-    /// Dedicated separate `inputEngine` for mic capture!
-    /// Never touches `engine.outputNode`, so binding MacBook Pro Microphone while AirPods are active
-    /// succeeds cleanly with ZERO CoreAudio aggregate-device error and ZERO AirPods 16 kHz HFP downgrade!
+    /// A separate capture engine never touches `engine.outputNode`: binding the built-in mic while AirPods play
+    /// creates no aggregate device and no 16 kHz HFP downgrade.
     @discardableResult
     private func setupAndStartInputEngine(recordDir: URL?, preferredInputDeviceID: AudioDeviceID?, configureBeforeStart: ((Double) -> Void)?) throws -> Double {
         guard let authorized = checkMicrophoneAuthorized(cancelCheck: setupCancelCheck) else {
@@ -1829,8 +1647,6 @@ final class LiveJamEngine: @unchecked Sendable {
                     AudioUnitSetProperty($0, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0, &devID, UInt32(MemoryLayout<AudioDeviceID>.size))
                 } ?? kAudioUnitErr_Uninitialized
                 if bindErr != noErr {
-                    // The capture engine stays on the system default input: say so, instead of naming (and
-                    // claiming to have avoided Bluetooth with) a device we are not actually listening to.
                     boundID = sysDefIn
                     avoidedBluetoothMicName = nil
                     inputDeviceLabel = devices.first(where: { $0.id == sysDefIn })?.name ?? getAudioDeviceName(sysDefIn)
@@ -1875,12 +1691,11 @@ final class LiveJamEngine: @unchecked Sendable {
         for warning in warnings { emitWarning(warning) }
 
         syncOnSession { micRing.reset() }
-        micRing.setChannelHold(sampleRate: sr) // nothing is pushing yet
+        micRing.setChannelHold(sampleRate: sr)
         let isInterleaved = tapInFmt.isInterleaved
         let chCount = Int(tapInFmt.channelCount)
         if sampleFormat == .float32 {
-            // Council low-latency capture path: attach AVAudioSinkNode directly to inputEngine.inputNode!
-            // Runs at the 256-frame (~5.3ms) hardware I/O quantum instead of installTap's ~100ms chunks!
+            // A sink node runs at the 256-frame hardware quantum (~5.3 ms); installTap delivers ~100 ms chunks.
             let state = MicSinkState(ring: micRing, rate: sr, interleaved: isInterleaved, channels: chCount)
             let sink = LJMicSink(state)
             // The device can change format between the query above and these calls; AVAudioEngine then raises.
@@ -1893,13 +1708,11 @@ final class LiveJamEngine: @unchecked Sendable {
             try installMicTap(on: inNode, sampleRate: sr, isInterleaved: isInterleaved, channelCount: chCount, format: sampleFormat)
         }
 
-        // Drain the SPSC ring every 4ms on sessionQueue (zero audio-thread allocations/dispatch!). Both capture
-        // paths — sink node and tap fallback — feed the same ring, so there is one consumer and one clock.
+        // One consumer, one clock: the sink node and the tap fallback feed the same ring, drained every 4 ms on sessionQueue.
         let dTimer = DispatchSource.makeTimerSource(queue: sessionQueue)
         dTimer.schedule(deadline: .now(), repeating: .milliseconds(4), leeway: .microseconds(500))
         dTimer.setEventHandler { [weak self] in self?.drainMicRing(sampleRate: sr) }
-        // Published on the queue that owns it. A `stop()` that already ran its final drain will never cancel
-        // this timer, so it must never start.
+        // Published on the owning queue: a `stop()` that already ran its final drain will never cancel this timer.
         let timerPublished: Bool = syncOnSession {
             guard !stopped.load(ordering: .acquiring) else { return false }
             micDrainTimer = dTimer
@@ -1911,18 +1724,14 @@ final class LiveJamEngine: @unchecked Sendable {
             throw Self.alreadyStoppedError
         }
 
-        // Everything above — the device bind, the 256-frame buffer request, the sink / tap wiring — changed the
-        // capture engine's own configuration, and its notifications were ignored as ours. The wiring is final
-        // now: from here on `finishSetup()` judges a capture-side change by what it did to the engine.
         routeState.withLockUnchecked { $0.gate.inputSetupMutating = false }
         do {
             try inputEngine.start()
         } catch {
-            // If AVAudioSinkNode ever hits an exotic device constraint, fall back seamlessly to installTap!
             guard let sink = micSinkNode else {
                 throw error
             }
-            routeState.withLockUnchecked { $0.gate.inputSetupMutating = true } // re-wiring is ours again
+            routeState.withLockUnchecked { $0.gate.inputSetupMutating = true }
             try withObjCExceptionBarrier(while: "re-wiring the microphone") {
                 inputEngine.disconnectNodeInput(sink)
                 inputEngine.detach(sink)
@@ -1935,9 +1744,7 @@ final class LiveJamEngine: @unchecked Sendable {
         return sampleRate
     }
 
-    /// Tap fallback (non-Float32 devices, or a device the sink node cannot start on). The tap thread only copies
-    /// into the lock-free ring: no per-callback array, no `sessionQueue.async` backlog, and the tap's buffer is
-    /// never touched outside the callback.
+    /// The tap thread only copies into the lock-free ring; its buffer is never touched outside the callback.
     private func installMicTap(on inNode: AVAudioInputNode, sampleRate sr: Double, isInterleaved: Bool, channelCount: Int, format: MicSampleFormat) throws {
         let ringRef = micRing
         let secondsPerTick = AudioHostClock.secondsPerTick
@@ -1958,11 +1765,8 @@ final class LiveJamEngine: @unchecked Sendable {
         micTapInstalled = true
     }
 
-    /// The slowest capture rate the analysis is built for: below it the tracker's and the ear's windows no
-    /// longer cover the guitar's range (a telephony-rate Bluetooth route is 8 kHz or 16 kHz, never less).
     static let minInputSampleRate = 8000.0
 
-    /// Nil when the live input format can be captured; otherwise what to tell the player.
     static func inputFormatProblem(channels: Int, sampleRate: Double, device: String) -> String? {
         guard channels > 0, sampleRate.isFinite, sampleRate > 0 else {
             return "No active audio input device detected (channels=\(channels), rate=\(sampleRate))."
@@ -1973,7 +1777,6 @@ final class LiveJamEngine: @unchecked Sendable {
         return nil
     }
 
-    /// Keep about 5.3 ms per hardware quantum at the common interface rates.
     static func inputBufferFrames(sampleRate: Double) -> UInt32 {
         sampleRate <= 48000 ? 256 : (sampleRate <= 96000 ? 512 : 1024)
     }
@@ -1994,8 +1797,7 @@ final class LiveJamEngine: @unchecked Sendable {
         var requested = Self.inputBufferFrames(sampleRate: sampleRate)
         guard haveOriginal, original != requested,
               AudioObjectSetPropertyData(deviceID, &addr, 0, nil, UInt32(MemoryLayout<UInt32>.size), &requested) == noErr else { return }
-        // A driver may clamp the request to its own range. `stop()` restores the original only while the
-        // device still holds the size WE left it at, so remember what was actually applied.
+        // A driver may clamp the request. `stop()` restores the original only while the device still holds what we applied.
         var readBack: UInt32 = 0
         size = UInt32(MemoryLayout<UInt32>.size)
         let haveReadBack = AudioObjectGetPropertyData(deviceID, &addr, 0, nil, &size, &readBack) == noErr
@@ -2003,8 +1805,6 @@ final class LiveJamEngine: @unchecked Sendable {
         routeState.withLockUnchecked { $0.savedInputBufferFrames = (deviceID, original, applied) }
     }
 
-    /// The buffer size the device ended up with after our request (`readBack`, or the request itself when the
-    /// device would not say), or nil when the driver left it at `original` and there is nothing to restore.
     static func appliedBufferToRemember(requested: UInt32, readBack: UInt32?, original: UInt32) -> UInt32? {
         let applied = readBack.flatMap { $0 > 0 ? $0 : nil } ?? requested
         return applied == original ? nil : applied
@@ -2029,8 +1829,6 @@ final class LiveJamEngine: @unchecked Sendable {
         _ = AudioObjectSetPropertyData(saved.device, &addr, 0, nil, UInt32(MemoryLayout<UInt32>.size), &frames)
     }
 
-    /// Opens `mic_dry.wav`. A recording that cannot be created must never cost the player their jam: on failure
-    /// this returns a warning to show, and the session simply runs without a recording.
     func openRecordingFile(in dir: URL) -> String? {
         do {
             try syncOnRecord { try writer.open(in: dir, sampleRate: sampleRate) }
@@ -2040,8 +1838,6 @@ final class LiveJamEngine: @unchecked Sendable {
             return "Recording is off for this session: the session file couldn't be created (\(error.localizedDescription))."
         }
     }
-
-    // MARK: - Route / Configuration Changes
 
     private func boundDeviceID(of unit: AudioUnit?) -> AudioDeviceID? {
         guard let unit else { return nil }
@@ -2059,7 +1855,6 @@ final class LiveJamEngine: @unchecked Sendable {
     static let routeChangedDuringSetupErrorCode = 17
     static let setupCancelledErrorCode = 19
 
-    /// What setup built, as it stands right now.
     struct SetupProbe {
         var enginesRunning: Bool
         var inputDeviceStillBound: Bool
@@ -2067,7 +1862,6 @@ final class LiveJamEngine: @unchecked Sendable {
     }
 
     private func probeSetup() -> SetupProbe {
-        // A notification is only a hint, and one can be missed. Look at what setup actually built.
         var probe = SetupProbe(
             enginesRunning: (isMicOnlyMonitor || engine.isRunning) && (!hasMicCapture || inputEngine.isRunning),
             inputDeviceStillBound: !hasMicCapture || boundInputDeviceID == nil
@@ -2082,10 +1876,8 @@ final class LiveJamEngine: @unchecked Sendable {
 
     static let setupSettleAttempts = 4
 
-    /// Ends setup atomically. The engines are inspected outside the lock (CoreAudio queries can block), so the
-    /// gate's generation is read first and re-checked under the lock: a notification that lands while the
-    /// engines are being inspected makes the inspection stale, and it is simply repeated. A route that is
-    /// still changing after a few rounds fails setup. Internal (and `probe` injectable) for the self-tests.
+    /// CoreAudio queries can block, so the engines are inspected outside the lock: the gate generation is read first
+    /// and re-checked under the lock, and a stale inspection is repeated.
     func settleSetup(probe: () -> SetupProbe) -> Bool {
         for _ in 0..<Self.setupSettleAttempts {
             let generation = routeState.withLockUnchecked { $0.gate.changeGeneration }
@@ -2105,7 +1897,6 @@ final class LiveJamEngine: @unchecked Sendable {
         return false
     }
 
-    /// The setup gate's phase (any thread).
     var setupRoutePhase: SetupRouteGate.Phase { routeState.withLockUnchecked { $0.gate.phase } }
 
     private func finishSetup() throws {
@@ -2116,8 +1907,6 @@ final class LiveJamEngine: @unchecked Sendable {
         }
     }
 
-    /// Both engines are observed from the first line of setup — an interface unplug can notify only the capture
-    /// engine — and `SetupRouteGate` tells our own capture-setup mutations from a real change.
     private func observeConfigurationChanges() {
         var tokens: [NSObjectProtocol] = []
         for (source, isInput) in [(engine, false), (inputEngine, true)] {
@@ -2130,7 +1919,6 @@ final class LiveJamEngine: @unchecked Sendable {
             })
         }
         routeState.withLockUnchecked { $0.observers.append(contentsOf: tokens) }
-        // A `stop()` that ran while the tokens were being created has already emptied the list.
         if stopped.load(ordering: .acquiring) { removeConfigurationObservers() }
     }
 
@@ -2142,9 +1930,7 @@ final class LiveJamEngine: @unchecked Sendable {
         for token in tokens { NotificationCenter.default.removeObserver(token) }
     }
 
-    /// macOS posts a burst of these when AirPods connect or a device re-negotiates its format. They are
-    /// coalesced into ONE `onRouteChanged`, delivered on `sessionQueue` after the burst settles.
-    /// Internal (not private) only so the self-tests can deliver one at an exact moment.
+    /// macOS posts a burst when a device re-negotiates; it is coalesced into one `onRouteChanged` on `sessionQueue`.
     func noteConfigurationChange(fromInputEngine: Bool) {
         guard !stopped.load(ordering: .acquiring) else { return }
         let disposition = routeState.withLockUnchecked { $0.gate.note(fromInputEngine: fromInputEngine) }
@@ -2158,8 +1944,8 @@ final class LiveJamEngine: @unchecked Sendable {
                 guard let self = self else { return }
                 self.routeChangePending = false
                 guard !self.stopped.load(ordering: .acquiring) else { return }
-                // AVAudioEngine stops itself before posting a real change. A capture-side notification that
-                // leaves the mic engine running is start-up noise from binding the device, not a lost route.
+                // AVAudioEngine stops itself before posting a real change: a capture-side notification that leaves the mic
+                // engine running is start-up noise.
                 guard self.routeChangeFromOutput || !self.inputEngine.isRunning else { return }
                 self.routeChangeDispatched = true
                 self.onRouteChanged?()
@@ -2193,7 +1979,7 @@ final class LiveJamEngine: @unchecked Sendable {
         return (ok, desc)
     }
 
-    /// sessionQueue: takes everything the capture ring holds and hands it to calibration / analysis / the writer.
+    /// sessionQueue.
     @discardableResult
     func drainMicRing(sampleRate sr: Double, final: Bool = false) -> Bool {
         let drained = micDrainScratch.withUnsafeMutableBufferPointer { scratch in
@@ -2224,20 +2010,16 @@ final class LiveJamEngine: @unchecked Sendable {
         }
 
         enqueueRecording(mono: mono, bufStartSec: bufStartSec, jamStart: startHost, dropped: dropped, synchronously: final)
-        // The audio still queued at Stop is part of the take, so the ear hears it too (its onsets and bar
-        // summaries go into the session log) — but a stopping band must not answer it.
         processLiveBuffer(mono: mono, bufStartSec: bufStartSec, jamStart: startHost, sr: sr, dropped: dropped,
                           analysisOnly: final && !isMicOnlyMonitor)
     }
 
-    /// sessionQueue: hands one captured chunk to the writer queue. The backlog is bounded: if the disk stalls,
-    /// chunks are skipped rather than piling up in memory, and the writer pads the hole with silence so the
-    /// WAV stays aligned with the session timeline.
+    /// sessionQueue. The backlog is bounded: if the disk stalls, chunks are skipped and the writer pads the hole.
     private func enqueueRecording(mono: UnsafeBufferPointer<Float>, bufStartSec: Double, jamStart: Double, dropped: Int, synchronously: Bool) {
         guard recordWriterActive.load(ordering: .acquiring) else { return }
         let missing = dropped + writerSkippedFrames
         if synchronously {
-            writerSkippedFrames = 0 // the writer pads and counts the hole in front of this chunk
+            writerSkippedFrames = 0
             syncOnRecord { writeTimestampedMono(mono: mono, bufStartSec: bufStartSec, jamStart: jamStart, dropped: missing) }
             return
         }
@@ -2251,7 +2033,7 @@ final class LiveJamEngine: @unchecked Sendable {
             return
         }
         writerSkippedFrames = 0
-        let recording = Array(mono) // The writer outlives the drain buffer.
+        let recording = Array(mono)
         recordQueue.async { [self] in
             recording.withUnsafeBufferPointer {
                 self.writeTimestampedMono(mono: $0, bufStartSec: bufStartSec, jamStart: jamStart, dropped: missing)
@@ -2269,10 +2051,6 @@ final class LiveJamEngine: @unchecked Sendable {
         }
     }
 
-    // MARK: - Interactive 4-Click Calibration (Driven by SessionLifecycleFSM)
-
-    /// Sleeps in <=25ms slices so Stop / Escape lands within a frame or two instead of after the whole wait.
-    /// Deadline-based, so the slices never add up to a longer beat. Returns false if cancelled.
     private func sleepCancellable(_ seconds: Double, cancelCheck: (() -> Bool)?) -> Bool {
         let deadline = ProcessInfo.processInfo.systemUptime + seconds
         while true {
@@ -2283,8 +2061,6 @@ final class LiveJamEngine: @unchecked Sendable {
         }
     }
 
-    /// Pairs each click with the first onset in its window that no earlier click has claimed, so one strum can
-    /// never be counted for two clicks (the windows overlap at fast tempos).
     static func matchCalibrationOffsets(clicks: [Double], onsets: [Double]) -> [Double] {
         var claimed = Set<Int>()
         var offsets: [Double] = []
@@ -2393,8 +2169,6 @@ final class LiveJamEngine: @unchecked Sendable {
         }
     }
 
-    // MARK: - Live Jam Lifecycle
-
     func setTrackMuted(_ track: String, _ muted: Bool) {
         switch track {
         case "keys": syncOnSession { brain?.keysMuted = muted }
@@ -2417,7 +2191,7 @@ final class LiveJamEngine: @unchecked Sendable {
         }
     }
 
-    /// midiQueue: the one place a bus level is computed — mute flag x style level x the player's fader.
+    /// midiQueue: the one place a bus level is computed (mute flag x style level x fader).
     private func applyBusVolumeOnMidiQueue(_ track: String) {
         switch track {
         case "drums":
@@ -2431,18 +2205,16 @@ final class LiveJamEngine: @unchecked Sendable {
         }
     }
 
-    /// midiQueue: a muted track must be silent AND leave nothing behind — no queued events, no ledger entries,
-    /// no note held inside the sampler waiting to drone on when the track is unmuted.
+    /// midiQueue. Leaves nothing behind: no queued events, no ledger entries, no note held inside the sampler.
     private func silenceTrackOnMidiQueue(_ track: String) {
         midiEvents.removeAll { $0.track == track }
         let sounding = voiceLedger.drainAllActive(forTrack: track)
         if track == "drums", let rack = studioDrums {
-            rack.resetAllVoices()   // 4ms fade, never a hard cut
+            rack.resetAllVoices()
             return
         }
         guard let unit = sampler(for: track) else { return }
-        // Note-ons already handed to the sampler inside the lead window have not started yet, so an immediate
-        // note-off alone would miss them: also schedule one just past the window.
+        // Note-ons already handed to the sampler inside the lead window have not started: schedule a second note-off past it.
         let afterLeadWindowHost = ProcessInfo.processInfo.systemUptime + Self.midiLeadWindowSec + 0.005
         for (_, pitch) in sounding {
             unit.stopNote(pitch, onChannel: 0)
@@ -2480,8 +2252,6 @@ final class LiveJamEngine: @unchecked Sendable {
         return syncOnMidi { voiceLedger.stats }
     }
 
-    /// Bar 1: the session clock starts at `startNow` and the band's opening bar is scheduled. `startLiveJam`
-    /// calls this after the count-in; it is separate so the self-tests can start a jam's timeline directly.
     func beginJamTimeline(at startNow: Double) {
         syncOnSession {
             hopAccumulator.removeAll(keepingCapacity: true)
@@ -2493,8 +2263,6 @@ final class LiveJamEngine: @unchecked Sendable {
         }
     }
 
-    /// Where the tracker's clock sits on the take's timeline right now (nil before the first analysed buffer).
-    /// Inside `onGuitarVisualEvents` it already includes any gap in front of the buffer those events came from.
     func takeTimelineMap() -> TakeTimelineMap? {
         syncOnSession {
             sessionFSM.jamStartHostSec.flatMap { hopClock.takeTimeline(takeStartHostSec: $0) }
@@ -2540,7 +2308,6 @@ final class LiveJamEngine: @unchecked Sendable {
             midiActive = true
         }
         beginJamTimeline(at: startNow)
-        // Compute exact audible output delay so on-screen chords & beats flip at the EXACT moment audio hits your ears!
         let hwLatency = engine.outputNode.presentationLatency
         let outInfo = inspectDefaultOutputDevice()
         let audibleDelay: Double
@@ -2561,7 +2328,6 @@ final class LiveJamEngine: @unchecked Sendable {
                 if self.sessionFSM.endingStopAtJamSec == nil {
                     _ = self.sessionFSM.send(.scheduleEnding(stopAtJamSec: stopAt), atSec: now)
                 }
-                // One-shot: this timer keeps ticking every 25ms until the owner has torn the session down.
                 if now >= stopAt && !self.endingDispatched {
                     self.endingDispatched = true
                     self.onEndingComplete?()
@@ -2572,7 +2338,6 @@ final class LiveJamEngine: @unchecked Sendable {
         mTimer.schedule(deadline: .now(), repeating: .milliseconds(2), leeway: .microseconds(400))
         mTimer.setEventHandler { [weak self] in self?.pumpMidiQueue() }
 
-        // Publish the timers under their owning queues; if a stop() won the race, never start them.
         let startTimers: Bool = syncOnSession {
             guard !stopped.load(ordering: .acquiring) else { return false }
             lookaheadTimer = barTimer
@@ -2593,30 +2358,22 @@ final class LiveJamEngine: @unchecked Sendable {
         if !startMidi { mTimer.cancel() }
     }
 
-    /// Stops the session. `onRecordingFinalized` runs on the calling thread once the last captured audio has
-    /// been analysed and `mic_dry.wav` is closed and verified, and BEFORE either audio engine is stopped:
-    /// CoreAudio teardown can stall on a device that is going away, and the take's logs must not wait behind
-    /// it. Only the call that actually performs the stop runs the hook; a repeat caller gets the result alone.
     @discardableResult
     func stop(reason: String = "user_quit", onRecordingFinalized: ((RecordingResult) -> Void)? = nil) -> RecordingResult {
         finishStop(reason: reason, finalRelease: false, onRecordingFinalized: onRecordingFinalized)
     }
 
-    /// The post-everything output ramp used by `stop()`: a short run of falling gains that ends at exactly 0.
     static func finalOutputFadeGains(from gain: Float, steps: Int = 6) -> [Float] {
         let n = max(1, steps)
         return (1...n).map { max(0, gain) * Float(n - $0) / Float(n) }
     }
 
-    /// True once any `stop()` has begun (any thread).
     var isStopped: Bool { stopped.load(ordering: .acquiring) }
 
     private func finishStop(reason: String, finalRelease: Bool, onRecordingFinalized: ((RecordingResult) -> Void)? = nil) -> RecordingResult {
         stopCondition.lock()
         if stopped.exchange(true, ordering: .acquiringAndReleasing) {
-            // A repeat caller waits for the first stop's result — unless it is ON one of the serial queues the
-            // first stop still has to `sync` onto (a callback stopping the engine from `sessionQueue`). Waiting
-            // there would hold that queue forever, so such a caller returns at once with what is known so far.
+            // A repeat caller waits for the first stop's result, unless it is on a serial queue that stop must still `sync` onto.
             let onOwnedQueue = DispatchQueue.getSpecific(key: sessionQueueKey) != nil
                 || DispatchQueue.getSpecific(key: midiQueueKey) != nil
                 || DispatchQueue.getSpecific(key: recordQueueKey) != nil
@@ -2632,9 +2389,7 @@ final class LiveJamEngine: @unchecked Sendable {
             micDrainTimer?.cancel()
             micDrainTimer = nil
             micRing.finishProducing()
-            while drainMicRing(sampleRate: captureRate, final: true) { /* drain every run through the cutoff */ }
-            // Audio lost after the last chunk the writer saw has no later buffer to show up in front of: an
-            // overrun still in progress when capture stopped, or chunks skipped for a disk that never caught up.
+            while drainMicRing(sampleRate: captureRate, final: true) {}
             if sessionFSM.jamStartHostSec != nil {
                 trailingDropout = micRing.unreportedDroppedFrames + writerSkippedFrames
             }
@@ -2645,8 +2400,7 @@ final class LiveJamEngine: @unchecked Sendable {
             lookaheadTimer = nil
         }
 
-        // At final release no queue can acquire self again. In particular, never wait upstream
-        // from MIDI or the writer for a session queue that could be waiting for this queue.
+        // At final release no queue can acquire self again: never wait upstream for a queue that could be waiting for this one.
         if finalRelease && (DispatchQueue.getSpecific(key: midiQueueKey) != nil || DispatchQueue.getSpecific(key: recordQueueKey) != nil) {
             finishCapture()
         } else {
@@ -2669,10 +2423,8 @@ final class LiveJamEngine: @unchecked Sendable {
         }
 
         removeConfigurationObservers()
-        // The take is complete on disk and the band is silent; nothing below can change the result.
         onRecordingFinalized?(result)
-        // Fade the FINAL output, not the band bus: the reverb, glue compressor and limiter sit after
-        // `bandMixer`, so ramping only that leaves a wet tail for `engine.stop()` to cut into a click.
+        // Fade the final output, not the band bus: reverb, compressor and limiter sit after `bandMixer` and would leave a wet tail.
         let outputMixer = engine.isRunning ? engine.mainMixerNode : nil
         let outputGain = outputMixer?.outputVolume ?? 0
         if let outputMixer {
@@ -2707,7 +2459,6 @@ final class LiveJamEngine: @unchecked Sendable {
             try? withObjCExceptionBarrier(while: "detachStudioDrums") { engine.detach(node) }
             studioDrumNode = nil
         }
-        // Nothing is rendering any more: put the fader back so the node is never left parked at zero.
         outputMixer?.outputVolume = outputGain
         stopCondition.lock()
         finalRecording = result
@@ -2715,8 +2466,6 @@ final class LiveJamEngine: @unchecked Sendable {
         stopCondition.unlock()
         return result
     }
-
-    // MARK: - MIDI Note Lifecycle Queue (Owned by midiQueue)
 
     private func triggerDrumImmediate(note: UInt8, velocity: UInt8) {
         guard !stopped.load(ordering: .acquiring) else { return }
@@ -2738,10 +2487,8 @@ final class LiveJamEngine: @unchecked Sendable {
         }
     }
 
-    /// Sample-accurate CoreAudio MIDI delivery via `AUScheduleMIDIEventBlock` on the running render sample clock.
-    /// Uses `AUEventSampleTimeImmediate` if target falls before the already-rendered timestamp so notes are never dropped!
-    /// `sampleBias` nudges a scheduled (never an immediate) event by whole samples: -1 puts a retrigger's
-    /// note-off strictly before the note-on that follows it.
+    /// Uses `AUEventSampleTimeImmediate` when the target is already rendered, so a late note is never dropped.
+    /// `sampleBias` -1 puts a retrigger's note-off strictly before the note-on that follows it.
     private func scheduleSampleAccurateMIDI(unit: AVAudioUnitSampler, status: UInt8, data1: UInt8, data2: UInt8, targetHostSec: Double, sampleBias: Int64 = 0) {
         if let block = unit.auAudioUnit.scheduleMIDIEventBlock {
             var eventSample: AUEventSampleTime = AUEventSampleTimeImmediate
@@ -2791,9 +2538,7 @@ final class LiveJamEngine: @unchecked Sendable {
         }
     }
 
-    /// Logical bar+slot cancellation across BOTH midiEvents AND StudioDrumRack's pending render queue!
-    /// Both happen on midiQueue, in that order, so a drum hit can never be handed to the rack AFTER the rack
-    /// was told to cancel its slice.
+    /// midiQueue. Cancels `midiEvents` first, then the rack's pending queue, so a hit is never handed over after its cancel.
     private func cancelBarSlice(barIdx: Int, fromSlot: Int) {
         midiQueue.async { [weak self] in
             guard let self = self else { return }
@@ -2816,8 +2561,7 @@ final class LiveJamEngine: @unchecked Sendable {
             }
             self.voiceLedger.recordCanceled(count: canceledIds.count)
             self.midiEvents.removeAll { canceledIds.contains($0.noteId) }
-            // Harmonic notes that are sounding (or about to start) must not ring on through what replaces them:
-            // pull every surviving note-off that lies beyond the cutoff back to the cutoff.
+            // Sounding notes must not ring through what replaces them: pull surviving note-offs back to the cutoff.
             var pulledBack = false
             for i in self.midiEvents.indices where !self.midiEvents[i].isNoteOn
                 && self.midiEvents[i].track != "drums" && self.midiEvents[i].timeSec > cutoffSec {
@@ -2832,7 +2576,7 @@ final class LiveJamEngine: @unchecked Sendable {
     private func pumpMidiQueue() {
         guard midiActive, !stopped.load(ordering: .acquiring) else { return }
         let now = ProcessInfo.processInfo.systemUptime - midiJamStartHostSec
-        // 45ms lead window stays well ahead of CoreAudio's ~21ms output render buffer!
+        // The 45 ms lead window stays ahead of CoreAudio's ~21 ms output render buffer.
         let leadWindow = Self.midiLeadWindowSec
         while let ev = midiEvents.first, ev.timeSec <= now + leadWindow {
             midiEvents.removeFirst()
@@ -2846,8 +2590,7 @@ final class LiveJamEngine: @unchecked Sendable {
                         continue
                     }
                     rack.scheduleTrigger(note: ev.note, velocity: ev.vel, atHostSec: targetHost, barIdx: ev.barIdx, logicalSlot: ev.logicalSlot)
-                    // Rack one-shots own their own decay: counted, but never entered as a held voice (nothing
-                    // would ever release it).
+                    // Rack one-shots own their decay: counted, never entered as a held voice (nothing would release it).
                     voiceLedger.recordSounded()
                     onTrackActivity?("drums")
                 }
@@ -2856,7 +2599,6 @@ final class LiveJamEngine: @unchecked Sendable {
 
             guard let unit = sampler(for: ev.track) else { continue }
             if ev.isNoteOn {
-                // Respect live mute flags on midiQueue so muted tracks NEVER emit new note-ons!
                 if (ev.track == "drums" && midiDrumsMuted) || (ev.track == "bass" && midiBassMuted) || (ev.track == "keys" && midiKeysMuted) || (ev.track == "horns" && midiHornsMuted) || (ev.track == "winds" && midiWindsMuted) {
                     continue
                 }
@@ -2877,10 +2619,7 @@ final class LiveJamEngine: @unchecked Sendable {
         }
     }
 
-    // MARK: - Live Buffer Analysis (Owned by sessionQueue; zero front-shift O(n) copy per hop!)
-
-    /// `analysisOnly` (a jam's final drain at Stop): the ear analyses the audio, and nothing else happens — no
-    /// bar is handed to the band, nothing is scheduled, and no visual or HUD callback fires.
+    /// sessionQueue. `analysisOnly` (the final drain at Stop): the ear listens, the band is not told and no callback fires.
     private func processLiveBuffer(mono: UnsafeBufferPointer<Float>, bufStartSec: Double, jamStart: Double, sr: Double, dropped: Int, analysisOnly: Bool = false) {
         guard let ear = self.ear else { return }
         let hopN = ear.hopSize
@@ -2893,8 +2632,6 @@ final class LiveJamEngine: @unchecked Sendable {
         }
         hopClock.deliver(frames: mono.count)
 
-        // Feed the Council v2 PolyphonicGuitarTracker directly at its native 5.33ms (256-sample) hop!
-        // Anchor exact Mach host time on the first analyzed sample so backdated ribbons have sub-ms accuracy!
         if !analysisOnly, let pt = polyTracker, let visCb = onGuitarVisualEvents {
             let evs = pt.processSamples(mono)
             if !evs.isEmpty {
@@ -2943,9 +2680,6 @@ final class LiveJamEngine: @unchecked Sendable {
     }
 }
 
-// MARK: - Session Folders
-
-/// Atomically claim a take directory, including when another app or CLI starts in the same second.
 func uniqueSessionDirectoryURL(parent: URL, prefix: String, date: Date = Date()) throws -> URL {
     try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
     let df = DateFormatter()
@@ -2962,10 +2696,6 @@ func uniqueSessionDirectoryURL(parent: URL, prefix: String, date: Date = Date())
     }
 }
 
-/// Removes a take directory that captured nothing — a session cancelled during setup or the count-in, before
-/// bar 1. Deliberately narrow: the directory goes only if all it holds is an audio-less `mic_dry.wav` (and
-/// Finder's `.DS_Store`). Anything else — real audio, an event log, a file the player put there — keeps it.
-/// Returns true when the directory was removed.
 @discardableResult
 func discardEmptyTakeDirectory(_ dir: URL) -> Bool {
     let fm = FileManager.default
@@ -2977,7 +2707,6 @@ func discardEmptyTakeDirectory(_ dir: URL) -> Bool {
         if let audio = try? AVAudioFile(forReading: wav) {
             guard audio.length == 0 else { return false }
         } else {
-            // Not readable as audio: only a bare header (a writer that was opened and never fed) is "empty".
             let bytes = (try? fm.attributesOfItem(atPath: wav.path)[.size] as? NSNumber)?.intValue ?? Int.max
             guard bytes <= 44 else { return false }
         }
@@ -2985,30 +2714,24 @@ func discardEmptyTakeDirectory(_ dir: URL) -> Bool {
     return (try? fm.removeItem(at: dir)) != nil
 }
 
-/// Runs `action` exactly once: when `fulfill()` is called, or `timeoutSec` after creation if it never is.
-/// Used for replies that MUST be sent once and only once even if the work they wait on never returns —
-/// `NSApp.reply(toApplicationShouldTerminate:)` while CoreAudio is stuck tearing a device down.
+/// Runs `action` exactly once on `queue`: at `fulfill()`, or after `timeoutSec` if the awaited work never returns.
 final class DeadlineOneShot: @unchecked Sendable {
     private let fired = Atomic<Bool>(false)
     private let queue: DispatchQueue
     private let action: () -> Void
 
-    /// `action` always runs on `queue`.
     init(timeoutSec: Double, queue: DispatchQueue = .main, onTimeout: @escaping @Sendable () -> Void = {}, action: @escaping () -> Void) {
         self.queue = queue
         self.action = action
         queue.asyncAfter(deadline: .now() + timeoutSec) { [self] in fire(onTimeout) }
     }
 
-    /// True once the outcome is settled: the action ran, is committed to run, or was cancelled.
     var hasFired: Bool { fired.load(ordering: .acquiring) }
 
-    /// The awaited work finished: run the action now (a no-op if the deadline already did). Any thread.
     func fulfill() {
         queue.async { [self] in fire() }
     }
 
-    /// The action turned out not to be needed: neither `fulfill()` nor the deadline will run it. Any thread.
     func cancel() {
         fired.store(true, ordering: .releasing)
     }
@@ -3020,19 +2743,14 @@ final class DeadlineOneShot: @unchecked Sendable {
     }
 }
 
-// MARK: - Bounded, Validated Audio File Decode (shared by the GUI importer and the CLI)
-
 enum AudioImportLimits {
-    /// Chord learning needs a couple of passes through the progression, not the whole album side.
     static let chordDetectMaxSec = 180.0
-    /// Offline replay keeps every sample in memory: one hour of mono 48 kHz Float32 is ~690 MB.
     static let replayMaxSec = 3600.0
 }
 
 struct BoundedMonoAudio {
     let samples: [Float]
     let sampleRate: Double
-    /// True when the file was longer than `maxDurationSec` and only its beginning was decoded.
     let truncated: Bool
 }
 
@@ -3052,9 +2770,6 @@ enum AudioDecodeError: LocalizedError {
     }
 }
 
-/// Why an audio file would not open or decode, in words. CoreAudio reports these as bare four-character
-/// OSStatus codes ("The operation couldn’t be completed. (com.apple.coreaudio.avfaudio error 2003334207.)"),
-/// which tell a player nothing.
 func describeAudioFileError(_ error: Error) -> String {
     let nsError = error as NSError
     switch OSStatus(truncatingIfNeeded: nsError.code) {
@@ -3068,15 +2783,12 @@ func describeAudioFileError(_ error: Error) -> String {
     case kAudioFileNotOpenError, kAudioFileUnspecifiedError: return "macOS couldn't open it"
     default:
         let text = nsError.localizedDescription
-        // Keep a real sentence; replace Foundation's "couldn’t be completed. (domain error N.)" boilerplate.
         return text.contains(" error ") && text.hasSuffix(".)") ? "macOS couldn't decode it (code \(nsError.code))" : text
     }
 }
 
-/// THE safe decoder for audio files a user hands the app: validates the format, reads in 65,536-frame chunks
-/// (trusting only the frame count each read actually returned, never the header's length), downmixes to mono,
-/// replaces non-finite samples with silence, and stops at `maxDurationSec` so a multi-hour file cannot exhaust
-/// memory. Never traps: every failure is a thrown `AudioDecodeError` with a message a player can read.
+/// The decoder for user-supplied audio. Trusts only the frame count each read returned, never the header; caps
+/// duration so a long file cannot exhaust memory; never traps: every failure is a thrown `AudioDecodeError`.
 func loadMonoAudioBounded(url: URL, maxDurationSec: Double? = nil, cancelCheck: () -> Bool = { false }) throws -> BoundedMonoAudio {
     var isDirectory: ObjCBool = false
     guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory) else {
@@ -3092,8 +2804,7 @@ func loadMonoAudioBounded(url: URL, maxDurationSec: Double? = nil, cancelCheck: 
     } catch {
         throw AudioDecodeError.unreadable(describeAudioFileError(error))
     }
-    // Only linear PCM declares an exact frame count. A compressed file's length is an estimate (VBR MP3, AAC
-    // priming / remainder frames), so "the decoder stopped before the header said it would" is normal there.
+    // Only linear PCM declares an exact length; a compressed file's is an estimate, so stopping early is normal there.
     let lengthIsExact = file.fileFormat.streamDescription.pointee.mFormatID == kAudioFormatLinearPCM
     let fmt = file.processingFormat
     let sr = fmt.sampleRate
@@ -3119,8 +2830,7 @@ func loadMonoAudioBounded(url: URL, maxDurationSec: Double? = nil, cancelCheck: 
             truncated = file.framePosition < declaredLength
             break
         }
-        // AVAudioFile.read can throw Foundation.nilError for a read initiated exactly at EOF.
-        // Stop before that read; every error while decoding actual frames is a failure.
+        // AVAudioFile.read can throw Foundation.nilError for a read begun exactly at EOF: stop before it.
         if declaredLength > 0 && file.framePosition == declaredLength { break }
         do {
             try file.read(into: buf, frameCount: chunkFrames)
@@ -3158,9 +2868,6 @@ func loadMonoAudioBounded(url: URL, maxDurationSec: Double? = nil, cancelCheck: 
     return BoundedMonoAudio(samples: samples, sampleRate: sr, truncated: truncated)
 }
 
-// MARK: - Offline Studio Mix Renderer (Exact Live Graph Parity: StudioDrumRack -> bandMixer -> Reverb -> PeakLimiter!)
-
-/// Offline mixing must have 48 kHz PCM or fail the export.
 func resampleMonoTo48k(_ samples: [Float], fromRate: Double,
                        convert: (AVAudioPCMBuffer, AVAudioFormat, (AVAudioPCMBuffer) -> Void) -> Bool = convertWholeBuffer) throws -> [Float] {
     let targetRate = 48000.0
@@ -3192,16 +2899,11 @@ func resampleMonoTo48k(_ samples: [Float], fromRate: Double,
     return out
 }
 
-/// What an offline render played and how loud the band got.
 struct OfflineStudioMix {
-    /// Max raw peak of the band before the guitar is mixed in (the headroom self-test reads this).
     let bandPeak: Float
-    /// The drum source that loaded: one of the `DrumSourceLabel` values.
     let drumSource: String
 }
 
-/// Renders the exact live audio graph offline. `externalKitURL` is the studio kit tried first; pass nil to
-/// render with the built-in acoustic kit.
 @discardableResult
 func renderOfflineStudioMix(
     guitarSamples: [Float],
@@ -3238,7 +2940,6 @@ func renderOfflineStudioMix(
     let drumSource = studioKitLabel ?? DrumSourceLabel.appleGM
     let studioDrumNode: AVAudioSourceNode? = useStudioDrums ? rack.makeSourceNode(format: fmt) : nil
 
-    // Exact same 5-bus studio mix chain as LiveJamEngine: both call the one shared builder.
     let nodes = StudioBandNodes(
         drumSource: studioDrumNode ?? fallbackDrums, bass: bass, keys: keys, keysEQ: makeRhodesEQ(), horns: horns, winds: winds,
         mixer: mixer, masterEQ: makeMasterStudioEQ(), reverb: AVAudioUnitReverb(), glueComp: makeBusGlueCompressor(), limiter: makeApplePeakLimiter()
@@ -3363,7 +3064,6 @@ func renderOfflineStudioMix(
     }
     guard let outURL = outURL else { return OfflineStudioMix(bandPeak: bandPeak, drumSource: drumSource) }
 
-    // Properly resample guitar via AVAudioConverter (zero aliasing!) and mix into stereo stage
     let guitar48 = try resampleMonoTo48k(guitarSamples, fromRate: guitarSampleRate)
     let gCount = min(Int(totalSamples), guitar48.count)
     for i in 0..<gCount {

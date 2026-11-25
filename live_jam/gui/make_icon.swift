@@ -2,13 +2,7 @@ import AppKit
 import CoreGraphics
 import Foundation
 
-// MARK: - LiveJam app icon generator
-//
-// Draws the icon procedurally (no binary assets in the repo): a sunburst acoustic top, its soundhole
-// glowing with the app's four-beat ring, six strings across it. `build_app.sh` compiles and runs this
-// to produce `AppIcon.iconset`, then `iconutil` turns it into `AppIcon.icns`.
-//
-// Usage: make_icon <output.iconset directory>
+// Usage: make_icon <output.iconset directory> (run by `build_app.sh`; `iconutil` then makes `AppIcon.icns`).
 
 func color(_ r: CGFloat, _ g: CGFloat, _ b: CGFloat, _ a: CGFloat = 1.0) -> CGColor {
     CGColor(colorSpace: CGColorSpace(name: CGColorSpace.sRGB)!, components: [r, g, b, a])!
@@ -37,7 +31,6 @@ func drawIcon(into ctx: CGContext, canvas s: CGFloat) {
     let squircle = CGPath(roundedRect: plate, cornerWidth: 186, cornerHeight: 186, transform: nil)
     let center = CGPoint(x: 512, y: 512)
 
-    // Soft drop shadow under the plate
     ctx.saveGState()
     ctx.setShadow(offset: CGSize(width: 0, height: -12), blur: 28, color: color(0, 0, 0, 0.38))
     ctx.addPath(squircle)
@@ -45,7 +38,6 @@ func drawIcon(into ctx: CGContext, canvas s: CGFloat) {
     ctx.fillPath()
     ctx.restoreGState()
 
-    // Sunburst spruce top
     ctx.saveGState()
     ctx.addPath(squircle)
     ctx.clip()
@@ -60,7 +52,6 @@ func drawIcon(into ctx: CGContext, canvas s: CGFloat) {
         endCenter: CGPoint(x: 512, y: 512), endRadius: 600,
         options: [.drawsAfterEndLocation])
 
-    // Fine wood grain
     for i in 0..<46 {
         let x = 100 + CGFloat(i) * 18.2 + (i % 3 == 0 ? 4 : 0)
         ctx.setStrokeColor(color(0.35, 0.14, 0.06, i % 2 == 0 ? 0.055 : 0.03))
@@ -71,13 +62,11 @@ func drawIcon(into ctx: CGContext, canvas s: CGFloat) {
         ctx.strokePath()
     }
 
-    // Top sheen
     ctx.drawLinearGradient(
         gradient([(0.0, color(1, 1, 1, 0.22)), (0.45, color(1, 1, 1, 0.0))]),
         start: CGPoint(x: 512, y: 924), end: CGPoint(x: 512, y: 420), options: [])
     ctx.restoreGState()
 
-    // Rosette
     let rosette: [(CGFloat, CGFloat, CGColor)] = [
         (300, 10, color(0.24, 0.09, 0.06, 0.92)),
         (282, 7, color(1.00, 0.93, 0.76, 0.95)),
@@ -90,7 +79,6 @@ func drawIcon(into ctx: CGContext, canvas s: CGFloat) {
         ctx.strokeEllipse(in: CGRect(x: center.x - r, y: center.y - r, width: r * 2, height: r * 2))
     }
 
-    // Soundhole
     let holeR: CGFloat = 238
     let hole = CGRect(x: center.x - holeR, y: center.y - holeR, width: holeR * 2, height: holeR * 2)
     ctx.saveGState()
@@ -100,13 +88,11 @@ func drawIcon(into ctx: CGContext, canvas s: CGFloat) {
         gradient([(0.0, color(0.17, 0.08, 0.06)), (0.72, color(0.07, 0.035, 0.035)), (1.0, color(0.02, 0.01, 0.01))]),
         startCenter: CGPoint(x: 512, y: 470), startRadius: 0,
         endCenter: center, endRadius: holeR, options: [.drawsAfterEndLocation])
-    // Warm glow rising from inside the body
     ctx.drawRadialGradient(
         gradient([(0.0, color(1.0, 0.72, 0.32, 0.55)), (1.0, color(1.0, 0.60, 0.25, 0.0))]),
         startCenter: center, startRadius: 0, endCenter: center, endRadius: 200, options: [])
     ctx.restoreGState()
 
-    // The four-beat ring (three beats played, playhead entering the fourth)
     let ringR: CGFloat = 150
     let gap: CGFloat = 0.022
     ctx.setLineCap(.round)
@@ -125,7 +111,6 @@ func drawIcon(into ctx: CGContext, canvas s: CGFloat) {
         ctx.strokePath()
         ctx.restoreGState()
     }
-    // Playhead
     let headTurn: CGFloat = 0.75 + gap + 0.045
     let headAngle = CGFloat.pi / 2 - headTurn * 2 * .pi
     let head = CGPoint(x: center.x + ringR * cos(headAngle), y: center.y + ringR * sin(headAngle))
@@ -135,7 +120,6 @@ func drawIcon(into ctx: CGContext, canvas s: CGFloat) {
     ctx.fillEllipse(in: CGRect(x: head.x - 21, y: head.y - 21, width: 42, height: 42))
     ctx.restoreGState()
 
-    // Six strings (bass on the left, a touch thicker), clipped to the plate
     ctx.saveGState()
     ctx.addPath(squircle)
     ctx.clip()
@@ -151,7 +135,6 @@ func drawIcon(into ctx: CGContext, canvas s: CGFloat) {
         ctx.addLine(to: CGPoint(x: x, y: 934))
         ctx.strokePath()
         ctx.restoreGState()
-        // Specular edge
         ctx.setLineWidth(max(1.2, widths[i] * 0.28))
         ctx.setStrokeColor(color(1, 1, 1, 0.55))
         ctx.move(to: CGPoint(x: x - widths[i] * 0.22, y: 90))
@@ -160,7 +143,6 @@ func drawIcon(into ctx: CGContext, canvas s: CGFloat) {
     }
     ctx.restoreGState()
 
-    // Hairline rim so the plate reads on any wallpaper
     ctx.addPath(squircle)
     ctx.setStrokeColor(color(1, 1, 1, 0.16))
     ctx.setLineWidth(3)

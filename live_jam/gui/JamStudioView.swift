@@ -2,16 +2,6 @@ import SwiftUI
 import UniformTypeIdentifiers
 import AppKit
 
-// MARK: - Main Studio Window (v2.0)
-//
-// One stage, three lenses, zero reflow:
-//
-//   Stage        top bar · stage bar · soundhole (≈ 60%) · narration · dock (chart · setup/cues · active players)
-//   Piano        exactly the same frame, with the Rousseau piano in place of the soundhole
-//   Fretboard    exactly the same frame again, with the vibrating six-string neck
-//   Solo Glow    the piano or the fretboard takes ≈ 85% of the window; the dock collapses into one 58 pt
-//                footer that carries the mic meter and the Piano | Fretboard toggle
-//
 // The dock stays ≤ 30% of the window in Idle and Jamming, and its slots never change height.
 
 struct JamStudioView: View {
@@ -33,8 +23,6 @@ struct JamStudioView: View {
                 .ignoresSafeArea()
 
                 VStack(spacing: 7) {
-                    // Top chrome is one tight block (top bar + stage bar, 3 pt apart) so the stage — and the
-                    // rising ribbons in the Piano and Fretboard lenses — get every point of height the window can spare.
                     VStack(spacing: 3) {
                         TopBar(vm: vm, width: window.size.width)
                         if !solo {
@@ -46,8 +34,6 @@ struct JamStudioView: View {
                             .transition(.move(edge: .top).combined(with: .opacity))
                     }
                     if solo {
-                        // Piano ⇄ Fretboard is only a change of picture: the mic, the tracker and the take
-                        // keep running, and both stages draw the same notes from the same state.
                         glowStage(vm.soloVisualizer)
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
                             .animation(.easeOut(duration: 0.2), value: vm.soloVisualizer)
@@ -56,8 +42,6 @@ struct JamStudioView: View {
                         stage
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
                         NarrationStrip(vm: vm)
-                        // Long charts are phrased four bars to a row: a 12-bar blues shows all three rows and,
-                        // at the default window, sixteen bars show all four; anything longer scrolls with the bar you are on.
                         ChartLane(vm: vm, maxVisibleRows: window.size.height >= 840 ? 4 : (window.size.height >= 760 ? 3 : 2))
                         deck(compact: window.size.width < 1180)
                         BandRow(vm: vm, compact: window.size.width < 1180)
@@ -102,7 +86,6 @@ struct JamStudioView: View {
                     dropped = nil
                 }
                 guard let url = dropped, url.isFileURL else {
-                    // The drop was accepted, so say why nothing happened instead of failing silently.
                     let reason = error?.localizedDescription
                     Task { @MainActor in vm.reportDropFailure(reason: reason) }
                     return
@@ -116,7 +99,6 @@ struct JamStudioView: View {
         }
     }
 
-    /// The stage frame: soundhole, piano or fretboard — the same size every way (one click, zero reflow).
     @ViewBuilder
     private var stage: some View {
         if let visualizer = vm.stageVisualizer {
@@ -139,7 +121,6 @@ struct JamStudioView: View {
         }
     }
 
-    /// Setup tiles while you are choosing; cue pads the moment the band is live. Same slot, same height.
     @ViewBuilder
     private func deck(compact: Bool) -> some View {
         switch vm.phase {
@@ -216,8 +197,6 @@ struct JamStudioView: View {
     }
 }
 
-// MARK: - Top Bar (brand · venue tabs / solo label · audio route capsule · shortcuts)
-
 struct TopBar: View {
     @ObservedObject var vm: JamStudioViewModel
     let width: CGFloat
@@ -228,14 +207,11 @@ struct TopBar: View {
 
     var body: some View {
         let theme = vm.theme
-        // The centre piece lives in its own ZStack layer, pinned to the window midpoint: nothing on either
-        // side can push it. Underneath, brand and route share the leftover space equally around an invisible
-        // twin of the centre piece, and the route capsule sheds parts (never letters) when its half is tight.
+        // The centre piece is pinned to the window midpoint in its own layer: nothing on either side can push it.
         ZStack {
             HStack(spacing: TopBar.rowSpacing) {
                 brand(theme: theme)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                // Always the tabs' width, even in Solo Glow, so the route capsule keeps one form across modes.
                 venueTabs(theme: theme, ghost: true)
                     .hidden()
                     .accessibilityHidden(true)
@@ -264,13 +240,10 @@ struct TopBar: View {
                 .foregroundStyle(theme.ink.opacity(0.90))
                 .fixedSize()
         }
-        .padding(.leading, 64)      // the top bar shares the title-bar band with the traffic lights
+        .padding(.leading, 64)
         .accessibilityHidden(true)
     }
 
-    /// Band styles while there is a band to choose. In Solo Glow the same spot names the mode and carries
-    /// its lens (Piano | Fretboard): what you look at is always chosen from the top of the window, never
-    /// from the footer.
     @ViewBuilder
     private func center(theme: StageTheme) -> some View {
         if vm.phase == .soloMonitor {
@@ -351,39 +324,21 @@ struct TopBar: View {
         .background(Capsule().fill(Color.black.opacity(0.30)))
         .overlay(Capsule().strokeBorder(StageTheme.hairline, lineWidth: 1))
         .fixedSize()
-        // Subtly dimmed while live: still legible, clearly not the thing to touch right now.
         .opacity(locked ? 0.82 : 1.0)
     }
 
-    // MARK: Audio route capsule — one calm sentence: mic → output · Couch · BT Safe · latency
-    //
-    // Three states, three distinct marks (never two green ticks side by side):
-    //   • `🛡 Couch`    warm amber  — the Speaker-Bleed Guard (Couch Mode) is shaping the mic
-    //   • `🛡 BT Safe`  emerald shield, no tick — a Bluetooth mic was bypassed, headphones stay hi-fi
-    //   • `✓ 24 ms`    the one tick — latency is measured; an estimate reads `~145 ms` in warm amber
-    //
-    // A device is called the same thing in every state (`MacBook Mic`, `MacBook Speakers`): names are
-    // never re-abbreviated to make room. When the half beside the centred tabs is tight the sentence
-    // sheds whole parts instead — the latency read-out, then the badge words, then the mic — and the
-    // capsule always stays `tabClearance` clear of the tabs.
-
-    /// Minimum clear space between the centred venue tabs and the route capsule.
     static let tabClearance: CGFloat = 24
-    /// The underlying row's own spacing, which already separates the (ghost) tabs from the route group.
     static let rowSpacing: CGFloat = 10
 
-    /// How much of the route sentence fits in the space left beside the centred tabs.
     private enum RouteDetail {
-        case full          // Mic → Output · `Couch` / `BT Safe` · latency
-        case labelled      // Mic → Output · `Couch` / `BT Safe`
-        case icons         // Mic → Output · shield icons
-        case outputOnly    // Output · `Couch` / `BT Safe` — the last resort: its name may tail-truncate
+        case full
+        case labelled
+        case icons
+        case outputOnly
     }
 
     private func routeCapsule(theme: StageTheme) -> some View {
         let avoided = vm.avoidedBluetoothMicName != nil
-        // In Solo Glow the footer already names the microphone beside the one real meter, and there is no
-        // band to stay in time with: the capsule says only where you are listening (output · BT shield).
         let showMic = vm.phase != .soloMonitor
         let guardNote = showsSpeakerGuard ? " Speaker-Bleed Guard (Couch Mode) is on." : ""
         return Button { showRoute.toggle() } label: {
@@ -405,12 +360,9 @@ struct TopBar: View {
         .accessibilityLabel(Text("Audio route: \(vm.resolvedInputName) to \(vm.outputDeviceName), \(vm.latencyLabel)"))
     }
 
-    /// The Speaker-Bleed Guard only matters where a band can bleed: never in Solo Glow.
     private var showsSpeakerGuard: Bool { vm.couchMode && vm.phase != .soloMonitor }
 
     private func routeLabel(theme: StageTheme, detail: RouteDetail, showMic: Bool = true) -> some View {
-        // The three little bars ride the mic only while the band is live. In Solo Glow the footer carries
-        // the one real meter, and at rest there is nothing to meter.
         let metering = vm.phase == .jamming || isCalibrating
         let listening = metering || vm.phase == .soloMonitor
         let labelled = detail != .icons
@@ -428,7 +380,6 @@ struct TopBar: View {
                     .foregroundStyle(theme.ink.opacity(0.86))
                 deviceName(vm.outputDeviceName, theme: theme)
             }
-            // Statuses, not controls: the guard itself lives in the popover (`Speaker-Bleed Guard (Couch Mode)`).
             if showsSpeakerGuard {
                 routeBadge(symbol: "shield.lefthalf.filled", label: labelled ? "Couch" : nil, tint: StageTheme.caution)
             }
@@ -442,7 +393,6 @@ struct TopBar: View {
                         Image(systemName: "checkmark").font(.system(size: 8.5, weight: .heavy))
                             .foregroundStyle(theme.ink.opacity(0.92))
                     }
-                    // Measured: plain ink. Still the route's estimate: warm amber, an invitation to calibrate.
                     Text(vm.latencyShortLabel)
                         .font(.system(size: 11.5, weight: .bold, design: .rounded))
                         .monospacedDigit()
@@ -462,8 +412,6 @@ struct TopBar: View {
         .overlay(Capsule().strokeBorder(StageTheme.hairline, lineWidth: 1))
     }
 
-    /// One name per device, everywhere (`shortDeviceName`); only an unusually long third-party name is
-    /// capped, with a tail ellipsis.
     private func deviceName(_ raw: String, theme: StageTheme) -> some View {
         Text(JamStudioViewModel.shortDeviceName(raw))
             .font(.system(size: 12, weight: .semibold, design: .rounded))
@@ -473,7 +421,6 @@ struct TopBar: View {
             .frame(maxWidth: 150)
     }
 
-    /// `🛡 Couch` / `🛡 BT Safe`: the same quiet mark in two colours — a shield, and its word where there is room.
     private func routeBadge(symbol: String, label: String?, tint: Color) -> some View {
         HStack(spacing: 3.5) {
             Image(systemName: symbol).font(.system(size: 9.5, weight: .bold))
@@ -523,12 +470,9 @@ struct TopBar: View {
     }
 }
 
-/// The mic glyph, plus three tiny bars that ride the live level while the band is playing.
 private struct MicLevelMini: View {
     let signal: StageSignal
-    /// A mic is open (the glyph turns emerald).
     let active: Bool
-    /// Show the level bars (off wherever another meter already does the job).
     var metering: Bool = true
 
     var body: some View {
@@ -556,8 +500,6 @@ private struct MicLevelMini: View {
         .accessibilityHidden(true)
     }
 }
-
-// MARK: - Audio Route Popover (input picker · output · latency calibration)
 
 struct AudioRoutePopover: View {
     @ObservedObject var vm: JamStudioViewModel
@@ -596,8 +538,6 @@ struct AudioRoutePopover: View {
                 inputLevelRow(theme: theme, idle: idle)
             }
 
-            // System output: a read-out, not a picker — macOS decides where the band plays, so this row is
-            // deliberately flat (no card, no chevron, no checkmark).
             VStack(alignment: .leading, spacing: 7) {
                 HStack(alignment: .firstTextBaseline, spacing: 6) {
                     Text("SYSTEM OUTPUT").stageLabel(theme.ink.opacity(0.80), size: 10)
@@ -715,8 +655,6 @@ struct AudioRoutePopover: View {
         .onDisappear { vm.stopMicTest() }
     }
 
-    /// A quick "is the guitar reaching the Mac?" check. The bar rides the open mic during a jam, Solo Glow
-    /// or calibration; at rest, Test Mic opens the mic alone — no band, nothing recorded.
     private func inputLevelRow(theme: StageTheme, idle: Bool) -> some View {
         let live = vm.isInputLevelLive
         return HStack(spacing: 10) {
@@ -744,7 +682,6 @@ struct AudioRoutePopover: View {
             }
             if idle {
                 Button { vm.toggleMicTest() } label: {
-                    // One calm neutral button in both states: the dancing bar is the only thing that turns green.
                     HStack(spacing: 5) {
                         Image(systemName: vm.isMicTesting ? "stop.fill" : "mic.fill").font(.system(size: vm.isMicTesting ? 8.5 : 9.5, weight: .bold))
                         Text(vm.isMicTesting ? "Stop Test" : "Test Mic").font(.system(size: 11.5, weight: .bold, design: .rounded))
@@ -768,7 +705,6 @@ struct AudioRoutePopover: View {
         .padding(.top, 2)
     }
 
-    /// Speaker-Bleed Guard (Couch Mode): the one routing decision that used to sit on the stage.
     private func speakerGuardRow(theme: StageTheme) -> some View {
         let on = vm.couchMode
         let locked = !vm.canChangeCouchMode
@@ -861,8 +797,6 @@ struct AudioRoutePopover: View {
     }
 }
 
-/// A drawn on/off switch in the stage's own light (popover rows; never an AppKit control): a crisp
-/// white knob that slides across a deep warm track when on, and rests on a quiet grey one when off.
 struct StageSwitch: View {
     let isOn: Bool
     var tint: Color = StageTheme.emerald
@@ -870,7 +804,6 @@ struct StageSwitch: View {
     var body: some View {
         Capsule()
             .fill(isOn ? tint : Color.white.opacity(0.14))
-            // Deepen the lit track so the white knob keeps a clean edge against it.
             .overlay(Capsule().fill(Color.black.opacity(isOn ? 0.26 : 0.0)))
             .overlay(Capsule().strokeBorder(isOn ? tint.opacity(0.70) : Color.white.opacity(0.22), lineWidth: 1))
             .frame(width: 36, height: 21)
@@ -885,8 +818,6 @@ struct StageSwitch: View {
     }
 }
 
-// MARK: - Keyboard Shortcut Sheet
-
 struct ShortcutSheet: View {
     @ObservedObject var vm: JamStudioViewModel
 
@@ -896,9 +827,6 @@ struct ShortcutSheet: View {
         let text: String
     }
 
-    // Four short sections in two even columns, in the order a session runs:
-    //   left  — SETTING UP (it ends with the key that starts the band) · THE BAND
-    //   right — WHILE JAMMING · THE STAGE
     private let setup: [Row] = [
         Row(keys: ["⌘1", "–", "⌘4"], text: "Switch venue style"),
         Row(keys: ["T"], text: "Tap tempo"),
@@ -914,7 +842,6 @@ struct ShortcutSheet: View {
         Row(keys: ["⇧1", "–", "⇧5"], text: "Solo a player"),
     ]
     private let jam: [Row] = [
-        // Named exactly as the cue pads name them.
         Row(keys: ["space", "N"], text: "Nod — ask the band to answer"),
         Row(keys: ["B"], text: "Breakdown — drop to a hush"),
         Row(keys: ["E"], text: "Shared Ending — land it together"),
@@ -930,7 +857,6 @@ struct ShortcutSheet: View {
     var body: some View {
         let theme = vm.theme
         ZStack {
-            // A deep scrim: the sheet is the only thing to read while it is up.
             Color.black.opacity(0.76)
                 .ignoresSafeArea()
                 .onTapGesture { vm.showShortcuts = false }
@@ -1002,8 +928,6 @@ struct ShortcutSheet: View {
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
-
-// MARK: - Post-Jam Pocket & Phrasing Debrief
 
 struct DebriefSheet: View {
     let debrief: JamDebrief
@@ -1089,8 +1013,6 @@ struct DebriefSheet: View {
     private func cardTitle(_ text: String, theme: StageTheme) -> some View {
         Text(text).stageLabel(theme.ink.opacity(0.80), size: 10)
     }
-
-    // Timing pocket: where your picks landed against the grid
 
     private func pocketCard(theme: StageTheme) -> some View {
         let d = debrief
@@ -1210,7 +1132,6 @@ private struct TrailingIconLabelStyle: LabelStyle {
     }
 }
 
-/// Distribution of pick timing against the grid (-60 ms ... +60 ms), with median and middle-half band.
 private struct PocketHistogram: View {
     let bins: [Int]
     let median: Double?

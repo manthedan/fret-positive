@@ -1,8 +1,6 @@
 import Foundation
 import Accelerate
 
-// MARK: - Data Types
-
 struct OnsetEvent: Codable {
     let timeSec: Double
     let barIdx: Int
@@ -53,8 +51,6 @@ struct LickNote: Codable {
     let strength: Double
 }
 
-// MARK: - Rhythm Similarity
-
 func rhythmSimilarity(_ a: [Double], _ b: [Double]) -> Double {
     let na = sqrt(a.reduce(0) { $0 + $1 * $1 })
     let nb = sqrt(b.reduce(0) { $0 + $1 * $1 })
@@ -73,8 +69,6 @@ func rhythmSimilarity(_ a: [Double], _ b: [Double]) -> Double {
     return min(1.0, max(0.0, dot / denom))
 }
 
-// MARK: - Causal Musical Ear (Accelerate/vDSP + Explicit PlayerActivityFSM + Zero Per-Hop Allocations)
-
 final class LiveMusicalEar {
     let sampleRate: Double
     let hopSize: Int
@@ -86,13 +80,10 @@ final class LiveMusicalEar {
     private var beatSec: Double { grid.beatSec }
     private var barSec: Double { grid.barSec }
 
-    /// Mirrored analysis ring: `2 * winSize` samples in which slot `p` and slot `p + winSize` always
-    /// hold the same value, so the most recent window is the contiguous run starting at `ringHead`
-    /// and a hop costs `hopSize` writes instead of sliding the whole window.
+    /// Mirrored ring: slots p and p + winSize hold the same value, so the newest window is contiguous at `ringHead`.
     private var ring: [Float]
     private var ringHead: Int = 0
-    /// Hann window pre-scaled by 0.5 (the `vDSP_fft_zrip` forward normalisation), so the spectrum
-    /// needs no per-hop rescale.
+    /// Hann pre-scaled by 0.5 (vDSP_fft_zrip's forward normalisation), so the spectrum needs no per-hop rescale.
     private var hann: [Float]
     private var fftSetup: FFTSetup
     private let log2n: vDSP_Length
@@ -100,7 +91,6 @@ final class LiveMusicalEar {
     private var prevMag: [Float]
     private var hasPrevMag: Bool = false
 
-    // Pre-allocated spectral FFT & role scratch buffers (ZERO per-hop allocations!)
     private var windowed: [Float]
     private var realp: [Float]
     private var imagp: [Float]
@@ -115,7 +105,6 @@ final class LiveMusicalEar {
     private var fluxWriteIdx = 0
     private var fluxSortScratch = [Double](repeating: 0.0, count: 45)
 
-    // Acoustic-safe 75 Hz 2nd-order Butterworth High-Pass Filter
     private let hpfB0: Float
     private let hpfB1: Float
     private let hpfA1: Float
@@ -123,7 +112,6 @@ final class LiveMusicalEar {
     private var hpfZ1: Float = 0.0
     private var hpfZ2: Float = 0.0
 
-    // Pre-allocated YIN FFT scratch buffers (scaled for 96 kHz low E2 support!)
     private let yinFFTSize: Int
     private let yinLog2n: vDSP_Length
     private let yinHalf: Int
@@ -137,21 +125,17 @@ final class LiveMusicalEar {
     private var yinD: [Double]
     private var yinCMNDF: [Double]
 
-    // Explicit PlayerActivityFSM + causal accumulators
     private(set) var activityFSM = PlayerActivityFSM()
     private var fastEnergy = 0.0
     private var slowEnergy = 0.0
     private var lastOnsetTime = -10.0
 
-    // Keep the last 45 voiced hops in chronological order across the ring wrap.
     private var roleHistory = [SIMD8<Double>](repeating: .zero, count: 45)
     private var roleWrite = 0
     private var roleCount = 0
 
     private var currentBar = 0
-    /// The furthest one hop may move the bar clock: just past the longest gap the recording pads (30 s).
     static let maxHopJumpSec = 32.0
-    /// Longer than any take (a WAV tops out near 12.4 h at 48 kHz): a stamp past this is not a time.
     static let maxSessionSec = 86_400.0
     private var frameCount = 0, activeCount = 0, heldCount = 0, leadCount = 0, compCount = 0
     private var energySum = 0.0
@@ -163,8 +147,6 @@ final class LiveMusicalEar {
     private var notes: [LickNote] = []
     private var completions: [BarSummary] = []
 
-    // Onsets already retain every accent and pitch. Archive their range alongside the
-    // scalar metrics, and materialize independent arrays only for session export.
     private var archive: [(metrics: BarSummary, onsets: Range<Int>)] = []
     var barSummaries: [BarSummary] {
         archive.map { entry in
@@ -188,8 +170,7 @@ final class LiveMusicalEar {
         self.silenceThresh = silenceThresh
         self.latencyOffsetSec = latencyOffsetSec
 
-        // Keep the analysis window near 43 ms at every device rate: 44.1/48 kHz -> 1x, 88.2/96 kHz -> 2x,
-        // 176.4/192 kHz -> 4x (a 2x window at 192 kHz would halve the low-E resolution).
+        // Keep the window near 43 ms at every device rate (1x, 2x, 4x): a 2x window at 192 kHz would halve the low-E resolution.
         let scaleFactor = sampleRate > 128000.0 ? 4 : (sampleRate > 64000.0 ? 2 : 1)
         self.hopSize = 512 * scaleFactor
         self.winSize = 2048 * scaleFactor
@@ -264,12 +245,10 @@ final class LiveMusicalEar {
         vDSP_destroy_fftsetup(yinFFTSetup)
     }
 
-    /// Process exactly `hopSize` mono samples causally.
     func processHop(_ hop: UnsafeBufferPointer<Float>, rawTimeSec: Double) -> (EarFrame, [BarSummary]) {
         let h = hopSize
         let w = winSize
 
-        // High-pass the hop straight into the ring (over the oldest hop) and into its mirror.
         let copyCount = min(h, hop.count)
         var hopMeanSq: Float = 0
         ring.withUnsafeMutableBufferPointer { dst in
@@ -293,18 +272,14 @@ final class LiveMusicalEar {
         if ringHead == w { ringHead = 0 }
 
         let stamp = rawTimeSec - latencyOffsetSec
-        // A corrupt hop cannot manufacture hours of empty bars or overflow a conversion to Int: a stamp that
-        // is not a session time at all holds the clock where it is. A finite jump is a capture gap — the
-        // writer pads one with up to `MonoRecordingWriter.maxGapSec` (30 s) of silence — so the clock follows
-        // it, at most `maxHopJumpSec` (or 17 bars, whichever is longer) per hop. Holding instead would wedge
-        // the ear on the pre-gap bar for the rest of the take, because every later stamp is past the limit too.
+        // A non-finite stamp holds the clock. A finite jump is a capture gap: follow it, at most `maxHopJumpSec` per hop,
+        // or the ear would stay wedged on the pre-gap bar for the rest of the take.
         let barStart = Double(currentBar) * barSec
         let t = stamp.isFinite && stamp < Self.maxSessionSec
             ? min(max(0.0, stamp), barStart + max(17.0 * barSec, Self.maxHopJumpSec)) : barStart
         let barIdx = Int(floor(t / barSec))
         let barPos = t - Double(barIdx) * barSec
         let beatInBar = barPos / beatSec
-        // Style-aware groove grid quantization (fixes Blues shuffle offbeat bias!)
         let (slot16, slotOffsetMs) = grid.nearestSlot(barPosSec: barPos)
 
         completions.removeAll(keepingCapacity: true)
@@ -314,14 +289,12 @@ final class LiveMusicalEar {
             currentBar += 1
         }
 
-        // 1) Hop RMS (post-HPF)
         let hopRMS = sqrt(Double(hopMeanSq) + 1e-12)
         let rmsDb = 20.0 * log10(hopRMS + 1e-9)
 
         fastEnergy = 0.30 * hopRMS + 0.70 * fastEnergy
         slowEnergy = 0.025 * hopRMS + 0.975 * slowEnergy
 
-        // 2) Spectral Flux + HFC Onset Detection (zero heap allocations)
         ring.withUnsafeBufferPointer { window in
             vDSP_vmul(window.baseAddress! + ringHead, 1, hann, 1, &windowed, 1, vDSP_Length(w))
         }
@@ -333,7 +306,6 @@ final class LiveMusicalEar {
                         vDSP_ctoz($0, 2, &split, 1, vDSP_Length(halfN))
                     }
                 }
-                // The 0.5 forward normalisation is already folded into `hann`.
                 vDSP_fft_zrip(fftSetup, &split, 1, log2n, FFTDirection(FFT_FORWARD))
 
                 let dcMag = abs(rp[0])
@@ -355,12 +327,10 @@ final class LiveMusicalEar {
         }
         hasPrevMag = true
 
-        // Circular flux buffer + in-place median (zero array allocations!)
         fluxRing[fluxWriteIdx] = flux
         fluxWriteIdx = (fluxWriteIdx + 1) % 45
         if fluxCount < 45 { fluxCount += 1 }
         for k in 0..<fluxCount { fluxSortScratch[k] = fluxRing[k] }
-        // Fast insertion sort on <=45 elements (no heap alloc)
         if fluxCount > 1 {
             for i in 1..<fluxCount {
                 let key = fluxSortScratch[i]
@@ -385,7 +355,6 @@ final class LiveMusicalEar {
             onsetStrength = min(1.0, max(0.18, (flux - baseline) / 0.28))
         }
 
-        // Step explicit PlayerActivityFSM (handles silence hysteresis, held-sustain, and stale role reset!)
         let actStep = activityFSM.step(timeSec: t, fastEnergy: fastEnergy, silenceThresh: silenceThresh, newOnset: isOnset)
         if actStep.shouldClearStaleRoleHistory {
             roleCount = 0
@@ -393,7 +362,6 @@ final class LiveMusicalEar {
         }
         let isSilent = actStep.state.isSilent
 
-        // Brightness (centroid excluding DC bin 0)
         var specSum: Float = 0
         var weightedSum: Float = 0
         mag.withUnsafeBufferPointer { mp in
@@ -405,7 +373,6 @@ final class LiveMusicalEar {
         let centroid = Double(weightedSum / (specSum + 1e-9))
         let brightness = min(1.0, max(0.0, (centroid - 350.0) / 3200.0))
 
-        // 3) Causal YIN Pitch Tracker
         var f0Hz = 0.0
         var f0Conf = 0.0
         var f0Midi: Int? = nil
@@ -445,11 +412,9 @@ final class LiveMusicalEar {
             pendingPitchOnsetIdx = allOnsets.count - 1
         }
 
-        // 4) Acoustic-Ready Comping vs. Lead Role Classifier (zero heap alloc + octave/entropy guard!)
         for k in 0..<12 { chromaScratch[k] = 0.0 }
         var loEnergy = 0.0
         var hiEnergy = 0.0
-        // No role or chroma feature uses energy above 2.5 kHz.
         for i in roleBins {
             let f = freqs[i]
             let p2 = Double(mag[i] * mag[i])
@@ -471,8 +436,7 @@ final class LiveMusicalEar {
         chromaEnt /= log2(12.0)
         let hiRatio = hiEnergy / (loEnergy + 1e-12)
 
-        // Octave-dyad guard: if f0 is low (<220 Hz) and its 2nd harmonic (2*f0) is stronger than f0
-        // while 3rd harmonic (3*f0) is tiny, it's likely a two-string octave dyad rather than a lead melody!
+        // Octave-dyad guard: a low f0 with a stronger 2nd harmonic and a tiny 3rd is two strings an octave apart, not a lead line.
         var octaveDyadScore = 0.0
         if f0Hz >= 75.0 && f0Hz <= 220.0 {
             let binHz = sampleRate / Double(winSize)
