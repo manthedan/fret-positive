@@ -73,17 +73,14 @@ struct BandDecision: Codable {
     var quotedLick: [Int]
 }
 
+/// Reads a key name ("D", "F#m", "Bb", "f♯m", "bb"): any natural / sharp / flat root, optional trailing `m`.
+/// Unicode accidentals and lowercase roots are accepted; the returned name is canonical ("F#m", "Bb").
 func parseKeyName(_ key: String) -> (rootMidi: Int, keyName: String, recognized: Bool) {
-    let norm = key.trimmingCharacters(in: .whitespacesAndNewlines)
-    let map: [String: Int] = [
-        "C": 36, "Cm": 36, "C#": 37, "C#m": 37, "Db": 37, "Dbm": 37,
-        "D": 38, "Dm": 38, "D#": 39, "Eb": 39, "Ebm": 39,
-        "E": 40, "Em": 40, "F": 41, "Fm": 41, "F#": 42, "F#m": 42, "Gb": 42,
-        "G": 43, "Gm": 43, "G#": 44, "Ab": 44, "Abm": 44,
-        "A": 45, "Am": 45, "A#": 46, "Bb": 46, "Bbm": 46, "B": 47, "Bm": 47,
-    ]
-    if let root = map[norm] { return (root, norm, true) }
-    return (45, "Am", false)
+    let norm = ChordSymbol.normalizeAccidentals(key.trimmingCharacters(in: .whitespacesAndNewlines))
+    guard let (pc, used) = ChordSymbol.parseNotePC(norm) else { return (45, "Am", false) }
+    let suffix = norm.dropFirst(used)
+    guard suffix.isEmpty || suffix == "m" else { return (45, "Am", false) }
+    return (36 + pc, norm.prefix(1).uppercased() + norm.dropFirst().prefix(used - 1) + suffix, true)
 }
 
 /// Pitch-class sets as 12-bit masks (bit `pc` set = pitch class present), so the answer paths can test
@@ -205,8 +202,8 @@ final class LiveBandBrain {
     private typealias ChordContext = (bassRoot: Int, degreeSemis: Int, chordA: [Int], chordB: [Int], isMajor3rd: Bool)
     private var harmonies: [(first: ChordContext, second: ChordContext)] = []
     private var batch: [ScheduledMIDIEvent] = []
-    /// Chart-bar scale of the Beat-3 chord, resolved once per chart bar (empty without a chart).
-    private var chartScaleMasks: [PitchClassMask] = []
+    /// Scales of each chart bar's Beat-1 and Beat-3 chords, resolved once per chart bar (empty without a chart).
+    private var chartScaleMasks: [(first: PitchClassMask, second: PitchClassMask)] = []
     private struct GroovePattern {
         // One entry per 16th slot; velocity 0 = rest.
         let kicks: [Int]
@@ -228,8 +225,10 @@ final class LiveBandBrain {
         self.grid = GrooveGrid(style: style, bpm: bpm)
         self.chordChart = chordChart
         if let firstChord = chordChart?.bar(at: 0).first {
-            self.rootMidi = firstChord.bassRootMidi
-            self.keyName = firstChord.displayName
+            // The key is the first chord's ROOT. A chart that opens on a slash chord (D/F#) is still in D:
+            // taking the slash bass here transposed every scale degree and the shared ending to F#.
+            self.rootMidi = 36 + firstChord.rootPC
+            self.keyName = ChordSymbol.splitSlashBass(firstChord.displayName).main
         } else {
             self.rootMidi = rootMidi
             self.keyName = keyName
@@ -237,13 +236,15 @@ final class LiveBandBrain {
         var kr = 60 + (self.rootMidi % 12)
         if kr > 66 { kr -= 12 }
         self.keysRoot = kr
-        // The chart repeats. Resolve both voicings once per chart bar.
-        let cycle = chordChart?.bars.count ?? (style == .blues ? 12 : style == .orchestra ? 4 : 2)
+        // The chart repeats. Resolve both voicings once per chart bar (guard empty hand-built charts).
+        let cycle = max(1, chordChart?.bars.count ?? (style == .blues ? 12 : style == .orchestra ? 4 : 2))
         for i in 0..<cycle {
             let first = resolveHarmony(i)
             let second = chordChart?.bar(at: i).second == nil ? first : resolveHarmony(i, slot: 8)
             harmonies.append((first, second))
-            if let chart = chordChart { chartScaleMasks.append(pitchClassMask(chart.chord(at: i, slot: 8).scalePCs)) }
+            if let chart = chordChart {
+                chartScaleMasks.append((pitchClassMask(chart.chord(at: i, slot: 0).scalePCs), pitchClassMask(chart.chord(at: i, slot: 8).scalePCs)))
+            }
         }
         if style != .orchestra {
             for tier in 1...3 {
@@ -320,6 +321,8 @@ final class LiveBandBrain {
     }
 
     func requestBreakdown(nowJamSec: Double) -> String {
+        // The ending owns the rest of the jam: a late 'B' must not arm a breakdown behind the final chord.
+        guard !endingCompleted else { return "Ending already scheduled" }
         // Target the exact next bar that has NOT yet had its baseline scheduled!
         let targetBar = max(1, highestScheduledBar + 1)
         pendingBreakdownTargetBar = targetBar
@@ -675,7 +678,13 @@ final class LiveBandBrain {
             for iv in [0, 7, 12] {
                 batch.append(makeEvent("horns", barIdx: endBar, slot: 99, timeSec: endT, note: UInt8(min(74, max(48, hBase + iv))), vel: 102, durSec: 2.20))
             }
-            let fluteTop = min(86, (endingChordNotes.last ?? (keysRoot + 12)) + 4)
+            // The flute crowns the final chord on its tonic root or fifth. (A major third stacked on the
+            // voicing's top note — the 9th — used to land a tritone over the root: G# on D, D# on Am.)
+            let tonicPC = ((rootMidi % 12) + 12) % 12
+            let tonicQuality = chordChart?.bar(at: 0).first.quality
+            let hasPerfectFifth = tonicQuality != .dim && tonicQuality != .halfDim && tonicQuality != .aug
+            let fifthPC = hasPerfectFifth ? (tonicPC + 7) % 12 : tonicPC
+            let fluteTop = (72...86).last(where: { $0 % 12 == tonicPC || $0 % 12 == fifthPC }) ?? 86
             batch.append(makeEvent("winds", barIdx: endBar, slot: 99, timeSec: endT, note: UInt8(fluteTop), vel: 96, durSec: 2.00))
         } else if style != .neosoul {
             for iv in [0, 7, 10, 12] {
@@ -750,10 +759,18 @@ final class LiveBandBrain {
     private func appendBreakdownSlice(barIdx: Int, startSlot: Int, endSlot: Int, into out: inout [ScheduledMIDIEvent]) {
         if style == .orchestra {
             // Subito piano orchestral whisper: sustained pianissimo String Ensemble pad + gentle rim pulse!
+            // A split bar changes chord on Beat 3: the pad holds the first chord for two beats, then the second.
             let (_, _, chordA, _, _) = chordContextForBar(barIdx)
+            let hasSplitBar = (chordChart?.bar(at: barIdx).second != nil)
             if startSlot == 0 {
                 for n in chordA.prefix(3) {
-                    out.append(makeEvent("keys", barIdx: barIdx, slot: 0, timeSec: grid.slotTime(barIdx: barIdx, slot: 0), note: UInt8(min(84, max(48, n))), vel: 48, durSec: barSec * 0.96))
+                    out.append(makeEvent("keys", barIdx: barIdx, slot: 0, timeSec: grid.slotTime(barIdx: barIdx, slot: 0), note: UInt8(min(84, max(48, n))), vel: 48, durSec: hasSplitBar ? beatSec * 1.92 : barSec * 0.96))
+                }
+            }
+            if hasSplitBar && startSlot <= 8 && endSlot > 8 {
+                let (_, _, chordA2, _, _) = chordContextForBar(barIdx, slot: 8)
+                for n in chordA2.prefix(3) {
+                    out.append(makeEvent("keys", barIdx: barIdx, slot: 8, timeSec: grid.slotTime(barIdx: barIdx, slot: 8), note: UInt8(min(84, max(48, n))), vel: 48, durSec: beatSec * 1.92))
                 }
             }
             for s in startSlot..<endSlot where s % 4 == 0 {
@@ -1044,10 +1061,26 @@ final class LiveBandBrain {
         // Leave beat 4 clean during drum fills so bass/keys don't clutter the fill
         let maxAccompSlot = doFill ? min(endSlot, 12) : endSlot
         let hasSplitBar = (chordChart?.bar(at: barIdx).second != nil)
-        let (br2, _, chordA2, _, _) = hasSplitBar ? chordContextForBar(barIdx, slot: 8) : (br, 0, chordA, chordB, isMaj)
-        for (s, interval, vel, dur) in pattern.bass where s >= startSlot && s < maxAccompSlot {
-            let adjNote = (hasSplitBar && s >= 8 ? br2 : br) + interval
-            out.append(makeEvent("bass", barIdx: barIdx, slot: s, timeSec: grid.slotTime(barIdx: barIdx, slot: s), note: UInt8(min(72, max(28, adjNote))), vel: vel, durSec: dur, nudgeMs: humanMicroMs(slot: s, track: "bass")))
+        let (br2, _, chordA2, _, isMaj2) = hasSplitBar ? chordContextForBar(barIdx, slot: 8) : (br, 0, chordA, chordB, isMaj)
+        // After a Beat-3 chord change the bass line takes its third / fifth from the SECOND chord's quality.
+        let pattern2 = isMaj2 == isMaj ? pattern : patterns[((min(3, tier) - 1) * 2 + (isMaj2 ? 1 : 0)) * 4 + phraseBar]
+        for half in 0..<2 {
+            let late = half == 1
+            for (s, stockInterval, vel, dur) in (late ? pattern2 : pattern).bass where s >= startSlot && s < maxAccompSlot && (s >= 8) == late {
+                let activeSym = chordChart?.chord(at: barIdx, slot: s)
+                let interval = activeSym.map { Self.fitBassInterval(stockInterval, to: $0.quality) } ?? stockInterval
+                // On slash chords (e.g. D/F#), play the slash bass on root/pedal notes (interval == 0)
+                // while upper walking intervals remain rooted in the chord's true root (D, not F#).
+                let anchorMidi: Int
+                if let sym = activeSym, sym.bassPC != sym.rootPC, interval != 0 {
+                    let chordRootBase = 36 + sym.rootPC
+                    anchorMidi = chordRootBase >= 45 ? chordRootBase - 12 : chordRootBase
+                } else {
+                    anchorMidi = (hasSplitBar && late ? br2 : br)
+                }
+                let adjNote = anchorMidi + interval
+                out.append(makeEvent("bass", barIdx: barIdx, slot: s, timeSec: grid.slotTime(barIdx: barIdx, slot: s), note: UInt8(min(72, max(28, adjNote))), vel: vel, durSec: dur, nudgeMs: humanMicroMs(slot: s, track: "bass")))
+            }
         }
         for (s, alternate, vel, dur) in pattern.keys where s >= startSlot && s < maxAccompSlot {
             let activeChord = (hasSplitBar && s >= 8) ? chordA2 : (alternate ? chordB : chordA)
@@ -1074,6 +1107,36 @@ final class LiveBandBrain {
             }
         }
         return
+    }
+
+    /// The stock bass lines are written for the built-in vamps (dominant / Dorian colours). Over a chart chord
+    /// the third, fifth and seventh follow the chord actually written: no C# under Am, no Bb under Cmaj7.
+    static func fitBassInterval(_ interval: Int, to quality: ChordQuality) -> Int {
+        let octave = interval >= 12 ? 12 : 0
+        switch interval - octave {
+        case 3, 4:
+            switch quality {
+            case .sus2: return octave + 2
+            case .sus4: return octave + 5
+            case .power: return octave + 7
+            default: return octave + (quality.isMajor3rd ? 4 : 3)
+            }
+        case 7:
+            switch quality {
+            case .dim, .halfDim: return octave + 6
+            case .aug: return octave + 8
+            default: return interval
+            }
+        case 10, 11:
+            switch quality {
+            case .major7, .minorMajor7: return octave + 11
+            case .major6: return octave + 9
+            case .dim: return octave + 9
+            default: return octave + 10
+            }
+        default:
+            return interval
+        }
     }
 
     // Relative pitches and the A/B voicing selection stay valid across chord changes.
@@ -1216,9 +1279,12 @@ final class LiveBandBrain {
     /// The returned slot list is the decision record; it is the only array this builds.
     private func appendDrummerRiffQuote(barIdx: Int, riffAccents: [Double], into out: inout [ScheduledMIDIEvent]) -> [Int] {
         let nudge = phaseNudgeMs
-        let (br, _, _, _, isMaj) = chordContextForBar(barIdx)
-        let third = isMaj ? 4 : 3
-        let fifth = isMaj ? 7 : 5
+        // Anchors on Beat 2 belong to the bar's first chord; Beats 3.5 and 4 to its second (a split bar's Beat-3 chord).
+        let (br, _, _, _, _) = chordContextForBar(barIdx, slot: 4)
+        let (brLate, _, _, _, isMaj) = chordContextForBar(barIdx, slot: 10)
+        let quality = chordChart?.chord(at: barIdx, slot: 10).quality
+        let third = quality.map { Self.fitBassInterval(4, to: $0) } ?? (isMaj ? 4 : 3)
+        let fifth = quality.map { Self.fitBassInterval(7, to: $0) } ?? (isMaj ? 7 : 5)
 
         // Cap anchor bass durations relative to next slot time so zero overlap even at 180 BPM!
         let t4 = grid.slotTime(barIdx: barIdx, slot: 4)
@@ -1227,8 +1293,8 @@ final class LiveBandBrain {
         let t12 = grid.slotTime(barIdx: barIdx, slot: 12)
         out.append(makeEvent("drums", barIdx: barIdx, slot: 8, timeSec: t8, note: GMDrum.kick, vel: 94, durSec: 0.16))
         out.append(makeEvent("bass", barIdx: barIdx, slot: 4, timeSec: t4, note: UInt8(br + 12), vel: 90, durSec: min(0.28, (t10 - t4) - 0.02)))
-        out.append(makeEvent("bass", barIdx: barIdx, slot: 10, timeSec: t10, note: UInt8(br + third), vel: 88, durSec: max(0.06, min(0.20, (t12 - t10) - 0.015))))
-        out.append(makeEvent("bass", barIdx: barIdx, slot: 12, timeSec: t12, note: UInt8(br + fifth), vel: 92, durSec: min(0.28, beatSec * 0.8)))
+        out.append(makeEvent("bass", barIdx: barIdx, slot: 10, timeSec: t10, note: UInt8(brLate + third), vel: 88, durSec: max(0.06, min(0.20, (t12 - t10) - 0.015))))
+        out.append(makeEvent("bass", barIdx: barIdx, slot: 12, timeSec: t12, note: UInt8(brLate + fifth), vel: 92, durSec: min(0.28, beatSec * 0.8)))
 
         var targetSlots: [Int] = []
         targetSlots.reserveCapacity(12)
@@ -1255,11 +1321,14 @@ final class LiveBandBrain {
     /// Appends the drummer quote plus the melodic answer to the player's last lead lick.
     /// Returns the two decision-record lists (quoted slots, quoted notes).
     private func appendLickAndRiffAnswer(barIdx: Int, into out: inout [ScheduledMIDIEvent]) -> ([Int], [Int]) {
+        // Answer notes on Beat 2 are quantized to the bar's first chord, Beats 3-4 to its second.
         let (_, deg, chordA, _, _) = chordContextForBar(barIdx, slot: 8)
-        let scaleMask = chartScaleMasks.isEmpty
-            ? scalePitchClassMask(rootMidi: rootMidi, style: style, chordDegreeSemitones: deg)
-            : chartScaleMasks[Self.wrap(barIdx, chartScaleMasks.count)]
-        let chordMask = pitchClassMask(chordA)
+        let (_, degEarly, chordAEarly, _, _) = chordContextForBar(barIdx, slot: 4)
+        let chartMasks = chartScaleMasks.isEmpty ? nil : chartScaleMasks[Self.wrap(barIdx, chartScaleMasks.count)]
+        let lateScaleMask = chartMasks?.second ?? scalePitchClassMask(rootMidi: rootMidi, style: style, chordDegreeSemitones: deg)
+        let earlyScaleMask = chartMasks?.first ?? scalePitchClassMask(rootMidi: rootMidi, style: style, chordDegreeSemitones: degEarly)
+        let lateChordMask = pitchClassMask(chordA)
+        let earlyChordMask = pitchClassMask(chordAEarly)
         let quotedSlots = appendDrummerRiffQuote(barIdx: barIdx, riffAccents: rememberedRiff ?? Self.lickFallbackRiff, into: &out)
         var quotedNotes: [Int] = []
         quotedNotes.reserveCapacity(8)
@@ -1274,6 +1343,8 @@ final class LiveBandBrain {
             while note > 81 { note -= 12 }
             // Prefer active bar chord tones on strong accented beats (Beat 2/3/4 or first/last answer note)!
             let preferChord = (respSlot % 4 == 0) || (i == 0)
+            let scaleMask = respSlot < 8 ? earlyScaleMask : lateScaleMask
+            let chordMask = respSlot < 8 ? earlyChordMask : lateChordMask
             note = quantizeToChordAwareScale(note, scaleMask: scaleMask, chordMask: chordMask, preferChordTone: preferChord)
             let vel = Int(min(108, max(76, 76 + ln.strength * 28)))
             let t = grid.slotTime(barIdx: barIdx, slot: respSlot)
@@ -1305,35 +1376,44 @@ final class LiveBandBrain {
                 : "Nod -> Band quoted your \(notes.count)-note lick + drum fill!"
             return (.lickAnswer, slots, notes, r)
         }
-        // Featured instrumental flourish over active bar harmony (works even when strumming chords!)
-        let (br, _, chordA, chordB, _) = chordContextForBar(barIdx, slot: 8)
+        // Featured instrumental flourish over the bar's harmony (works even when strumming chords!). A split
+        // bar changes chord on Beat 3, so every hit takes the chord sounding at ITS slot: Beat 2 stays on the
+        // bar's first chord instead of anticipating the second by two beats.
+        let early = chordContextForBar(barIdx, slot: 4)
+        let late = chordContextForBar(barIdx, slot: 8)
+        let hasSplitBar = (chordChart?.bar(at: barIdx).second != nil)
         let slots = appendDrummerRiffQuote(barIdx: barIdx, riffAccents: rememberedRiff ?? Self.nodFallbackRiff, into: &out)
         var featuredNotes: [Int] = []
         featuredNotes.reserveCapacity(6)
 
         if style == .orchestra {
             // Soaring Solo Flute ascending flourish + noble French Horn swell + lush String pad!
-            // The flourish climbs the bar's two voicings merged in pitch order (sorted on the stack).
-            let poolCount = chordA.count + chordB.count
-            withUnsafeTemporaryAllocation(of: Int.self, capacity: max(1, poolCount)) { pool in
+            // The flourish climbs each chord's two voicings merged in pitch order (sorted on the stack):
+            // the first chord's pool fills `0..<earlyCount`, the second chord's the rest.
+            let earlyCount = early.chordA.count + early.chordB.count
+            let lateCount = late.chordA.count + late.chordB.count
+            withUnsafeTemporaryAllocation(of: Int.self, capacity: max(1, earlyCount + lateCount)) { pool in
                 var filled = 0
-                func insertSorted(_ chord: [Int]) {
+                func insertSorted(_ chord: [Int], from base: Int) {
                     for n in chord {
                         var at = filled
                         pool.initializeElement(at: at, to: n)
-                        while at > 0 && pool[at - 1] > n {
+                        while at > base && pool[at - 1] > n {
                             pool.swapAt(at, at - 1)
                             at -= 1
                         }
                         filled += 1
                     }
                 }
-                insertSorted(chordA)
-                insertSorted(chordB)
-                guard poolCount > 0 else { return }
+                insertSorted(early.chordA, from: 0)
+                insertSorted(early.chordB, from: 0)
+                insertSorted(late.chordA, from: earlyCount)
+                insertSorted(late.chordB, from: earlyCount)
                 for idx in 0..<6 {
                     let s = 4 + 2 * idx
-                    var fn = pool[idx % poolCount] + 12
+                    let (base, count) = s < 8 ? (0, earlyCount) : (earlyCount, lateCount)
+                    guard count > 0 else { continue }
+                    var fn = pool[base + idx % count] + 12
                     while fn > 86 { fn -= 12 }
                     while fn < 69 { fn += 12 }
                     let t = grid.slotTime(barIdx: barIdx, slot: s)
@@ -1341,20 +1421,29 @@ final class LiveBandBrain {
                     featuredNotes.append(fn)
                 }
             }
-            let hRoot = min(69, max(48, (br > 48 ? br - 12 : br) + 12))
+            let hRoot = min(69, max(48, (early.bassRoot > 48 ? early.bassRoot - 12 : early.bassRoot) + 12))
+            let hRootLate = min(69, max(48, (late.bassRoot > 48 ? late.bassRoot - 12 : late.bassRoot) + 12))
             let t4 = grid.slotTime(barIdx: barIdx, slot: 4)
             let t10 = grid.slotTime(barIdx: barIdx, slot: 10)
-            out.append(makeEvent("horns", barIdx: barIdx, slot: 4, timeSec: t4, note: UInt8(hRoot), vel: 104, durSec: beatSec * 1.4))
-            out.append(makeEvent("horns", barIdx: barIdx, slot: 4, timeSec: t4, note: UInt8(min(74, hRoot + 7)), vel: 96, durSec: beatSec * 1.4))
-            out.append(makeEvent("horns", barIdx: barIdx, slot: 10, timeSec: t10, note: UInt8(min(74, hRoot + 12)), vel: 108, durSec: beatSec * 1.4))
-            for n in chordA.prefix(3) {
-                out.append(makeEvent("keys", barIdx: barIdx, slot: 4, timeSec: t4, note: UInt8(min(84, max(48, n))), vel: 90, durSec: beatSec * 2.9))
+            // In a split bar the Beat-2 horns and strings release at the Beat-3 chord change.
+            let earlyHold = hasSplitBar ? beatSec * 0.95 : beatSec * 1.4
+            out.append(makeEvent("horns", barIdx: barIdx, slot: 4, timeSec: t4, note: UInt8(hRoot), vel: 104, durSec: earlyHold))
+            out.append(makeEvent("horns", barIdx: barIdx, slot: 4, timeSec: t4, note: UInt8(min(74, hRoot + 7)), vel: 96, durSec: earlyHold))
+            out.append(makeEvent("horns", barIdx: barIdx, slot: 10, timeSec: t10, note: UInt8(min(74, hRootLate + 12)), vel: 108, durSec: beatSec * 1.4))
+            for n in early.chordA.prefix(3) {
+                out.append(makeEvent("keys", barIdx: barIdx, slot: 4, timeSec: t4, note: UInt8(min(84, max(48, n))), vel: 90, durSec: hasSplitBar ? beatSec * 0.95 : beatSec * 2.9))
+            }
+            if hasSplitBar {
+                for n in late.chordA.prefix(3) {
+                    out.append(makeEvent("keys", barIdx: barIdx, slot: 8, timeSec: grid.slotTime(barIdx: barIdx, slot: 8), note: UInt8(min(84, max(48, n))), vel: 90, durSec: beatSec * 1.9))
+                }
             }
             return (.lickAnswer, slots, featuredNotes, "Nod -> Solo Flute flourish + French Horn swell + tom fill!")
         } else {
             // Punchy Horn Section + Rhodes call-and-response answer + tom cascade!
             for (idx, s) in Self.nodHitSlots.enumerated() {
-                let chord = (idx % 2 == 0) ? chordA : chordB
+                let ctx = s < 8 ? early : late
+                let chord = (idx % 2 == 0) ? ctx.chordA : ctx.chordB
                 let t = grid.slotTime(barIdx: barIdx, slot: s)
                 for n in chord.prefix(3) {
                     out.append(makeEvent("keys", barIdx: barIdx, slot: s, timeSec: t, note: UInt8(min(81, max(52, n))), vel: 92, durSec: beatSec * 0.45))

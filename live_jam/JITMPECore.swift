@@ -201,7 +201,14 @@ final class JITMPECore {
     }
 
     init?(sampleRate: Double = 48000.0, weightsURL: URL? = JITMPECore.resolveWeightsURL()) {
-        guard let url = weightsURL, let data = try? Data(contentsOf: url), data.count >= 12 else {
+        // The frontend sizes its windows from the rate: a zero, negative, NaN or absurd device rate must fail
+        // the init (the tracker then runs DSP-only) instead of trapping on a nonsensical buffer size.
+        guard sampleRate >= 8000.0 && sampleRate <= 384000.0 else { return nil }
+        guard let url = weightsURL,
+              let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+              let fileSize = (attrs[.size] as? NSNumber)?.intValue,
+              fileSize >= 12 && fileSize <= 32 * 1024 * 1024,
+              let data = try? Data(contentsOf: url), data.count >= 12 else {
             return nil
         }
         // Check header "JMPE", version=1, floatCount
@@ -226,6 +233,8 @@ final class JITMPECore {
         guard Int(totalFloats) >= expectedTotalFloats else { return nil }
         var allFloats = [Float](repeating: 0, count: expectedTotalFloats)
         _ = allFloats.withUnsafeMutableBytes { data.copyBytes(to: $0, from: 12..<(12 + $0.count)) }
+        // One NaN / Inf weight poisons every activation after it: a corrupt file is rejected, never run.
+        guard allFloats.allSatisfy(\.isFinite) else { return nil }
 
         var cursor = 0
         func take(_ n: Int) -> [Float] {
@@ -1172,7 +1181,7 @@ final class JITMPECore {
     @inline(__always)
     func calibratedPresence(midi: Int, delayIdx: Int) -> Float {
         let p = midi - 21
-        guard p >= 0 && p < Self.numNotes else { return -10.0 }
+        guard p >= 0 && p < Self.numNotes, delayIdx >= 0 && delayIdx < Self.numDelays else { return -10.0 }
         let idx = p * Self.numDelays + delayIdx
         return presenceLogits[idx] + calibrationBias[idx]
     }
@@ -1180,7 +1189,7 @@ final class JITMPECore {
     @inline(__always)
     func onsetProbability(midi: Int, delayIdx: Int) -> Float {
         let p = midi - 21
-        guard p >= 0 && p < Self.numNotes else { return 0.0 }
+        guard p >= 0 && p < Self.numNotes, delayIdx >= 0 && delayIdx < Self.numOnsetDelays else { return 0.0 }
         return onsetProbs[p * Self.numOnsetDelays + delayIdx]
     }
 }

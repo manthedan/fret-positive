@@ -138,6 +138,7 @@ struct GuitarShape: Equatable {
 
 enum GuitarShapes {
     enum Kind: String {
+        case major6, minorMajor7
         case major, minor, dom7, maj7, min7, sus2, sus4, dim, halfDim, aug, power, dom9, min9
     }
 
@@ -174,10 +175,10 @@ enum GuitarShapes {
     }
 
     static func kind(for sym: ChordSymbol) -> Kind {
-        let lower = sym.rawSymbol.lowercased()
-        let main = lower.split(separator: "/", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? lower
-        let hasNine = main.contains("9") && !main.contains("add9") && !main.contains("6/9") && !main.contains("69")
+        let hasNine = sym.spellsNaturalNinth
         switch sym.quality {
+        case .major6:    return .major6
+        case .minorMajor7: return .minorMajor7
         case .major:     return .major
         case .minor:     return .minor
         case .dominant7: return hasNine ? .dom9 : .dom7
@@ -206,6 +207,12 @@ enum GuitarShapes {
         func a(_ g: (Int) -> [Int]) { out.append(g(fA)) }
         func d(_ g: (Int) -> [Int]) { out.append(g(fD)) }
         switch k {
+        case .major6:
+            e { [$0, $0 + 2, x, $0 + 1, $0 + 2, x] }
+            a { [x, $0, $0 + 2, $0 + 2, $0 + 2, $0 + 2] }
+        case .minorMajor7:
+            a { [x, $0, $0 + 2, $0 + 1, $0 + 1, $0] }
+            e { [$0, $0 + 2, $0 + 1, $0, $0, $0] }
         case .major:
             e { [$0, $0 + 2, $0 + 2, $0 + 1, $0, $0] }
             a { [x, $0, $0 + 2, $0 + 2, $0 + 2, $0] }

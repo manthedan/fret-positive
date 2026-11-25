@@ -193,17 +193,23 @@ final class GuitarFingeringMapper: ObservableObject {
         let conf = confidence(at: t, hand: base)
         let solution = solve(notes: notes, locked: locked, hand: base, conf: conf, at: t)
 
+        // An unplayable cluster (two pitches that only exist on the low E) has no one-note-per-string
+        // voicing, and the solver's fallback then puts both on that string. A string still sounds ONE
+        // pitch: the newest note owns it, its strum-mate is shown as handed over.
+        let owners = singleOwnerPerString(strings: solution.map { $0.string }, preferred: notes.firstIndex { $0.id == r.voiceID })
+
         var stolen = Set<Int>()
         for (i, n) in notes.enumerated() {
             let p = solution[i]
             if var v = voices[n.id] {
                 v.string = p.string
                 v.fret = p.fret
+                v.ownsString = owners[i]
                 voices[n.id] = v
             } else {
                 voices[n.id] = Voice(
                     voiceID: n.id, midi: n.midi, string: p.string, fret: p.fret, onset: t,
-                    release: r.releaseHostSec, ownsString: true, cluster: clusterID, octaveFolded: folded
+                    release: r.releaseHostSec, ownsString: owners[i], cluster: clusterID, octaveFolded: folded
                 )
             }
             pitchMemory[n.midi] = (pos: p, at: t)

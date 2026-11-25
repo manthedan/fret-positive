@@ -176,7 +176,7 @@ final class StageSignal: @unchecked Sendable {
     func setPreviewFrame(_ f: Frame?, bpm: Double? = nil) {
         lock.lock(); defer { lock.unlock() }
         previewFrame = f
-        if let b = bpm { beatSec = 60.0 / max(30.0, b) }
+        if let b = bpm { beatSec = sanitizedBeatSec(60.0 / max(30.0, b)) }
     }
 
     private static func now() -> Double { ProcessInfo.processInfo.systemUptime }
@@ -186,7 +186,7 @@ final class StageSignal: @unchecked Sendable {
     func setIdle(bpm: Double) {
         let t = Self.now()
         lock.lock(); defer { lock.unlock() }
-        let newBeat = 60.0 / max(30.0, bpm)
+        let newBeat = sanitizedBeatSec(60.0 / max(30.0, bpm))
         if clock == .idle {
             // Keep the visual metronome's phase while the tempo is being dragged.
             let beats = (t - anchorUptime) / beatSec
@@ -234,7 +234,9 @@ final class StageSignal: @unchecked Sendable {
     }
 
     /// Count-in / calibration beat `index` (0-based) sounded right now.
-    func step(index: Int, beatSec newBeatSec: Double) {
+    func step(index: Int, beatSec rawBeatSec: Double) {
+        // The render loop divides by the beat length every frame: a zero / NaN tempo may never reach it.
+        let newBeatSec = sanitizedBeatSec(rawBeatSec)
         let t = Self.now()
         lock.lock(); defer { lock.unlock() }
         clock = .steps
@@ -243,7 +245,8 @@ final class StageSignal: @unchecked Sendable {
         anchorUptime = t
     }
 
-    func goLive(jamStartUptime: Double, beatSec newBeatSec: Double, visualLatencySec latency: Double) {
+    func goLive(jamStartUptime: Double, beatSec rawBeatSec: Double, visualLatencySec latency: Double) {
+        let newBeatSec = sanitizedBeatSec(rawBeatSec)
         lock.lock(); defer { lock.unlock() }
         clock = .live
         beatSec = newBeatSec

@@ -89,11 +89,25 @@ struct JamStudioView: View {
         .animation(.easeOut(duration: 0.18), value: vm.showShortcuts)
         .animation(.easeOut(duration: 0.15), value: isDropTargeted)
         .onDrop(of: [UTType.fileURL], isTargeted: $isDropTargeted) { providers in
-            guard vm.phase == .idle, let item = providers.first else { return false }
-            item.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { data, _ in
-                if let urlData = data as? Data, let url = URL(dataRepresentation: urlData, relativeTo: nil) {
-                    Task { @MainActor in vm.detectChordsFromFile(url: url) }
+            // One file at a time: a second drop while the first is still being analysed is refused, not queued.
+            guard vm.phase == .idle, !vm.isDetectingChords, let item = providers.first else { return false }
+            item.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { data, error in
+                // Finder hands over the file URL as Data; other drag sources pass a URL / NSURL object.
+                let dropped: URL?
+                if let url = data as? URL {
+                    dropped = url
+                } else if let urlData = data as? Data {
+                    dropped = URL(dataRepresentation: urlData, relativeTo: nil)
+                } else {
+                    dropped = nil
                 }
+                guard let url = dropped, url.isFileURL else {
+                    // The drop was accepted, so say why nothing happened instead of failing silently.
+                    let reason = error?.localizedDescription
+                    Task { @MainActor in vm.reportDropFailure(reason: reason) }
+                    return
+                }
+                Task { @MainActor in vm.detectChordsFromFile(url: url) }
             }
             return true
         }
@@ -150,6 +164,19 @@ struct JamStudioView: View {
                 .foregroundStyle(theme.ink)
                 .lineLimit(2)
             Spacer()
+            if vm.errorBannerOffersMicSettings {
+                Button { vm.openMicrophoneSettings() } label: {
+                    Text("Open Microphone Settings")
+                        .font(.system(size: 11.5, weight: .semibold, design: .rounded))
+                        .foregroundStyle(theme.ink.opacity(0.94))
+                        .padding(.horizontal, 11)
+                        .frame(height: 24)
+                        .background(Capsule().fill(Color.white.opacity(0.14)))
+                        .contentShape(Capsule())
+                }
+                .buttonStyle(StagePressStyle())
+                .help("Opens System Settings → Privacy & Security → Microphone")
+            }
             Button { vm.errorBanner = nil } label: {
                 Image(systemName: "xmark")
                     .font(.system(size: 10, weight: .heavy))
@@ -555,6 +582,16 @@ struct AudioRoutePopover: View {
                     Text("Stop to choose a different microphone.")
                         .font(.system(size: 11, weight: .medium, design: .rounded))
                         .foregroundStyle(theme.ink.opacity(0.74))
+                }
+                if vm.resolvedInputChannelCount > 1 {
+                    Picker("Input Channel", selection: Binding(get: { vm.selectedInputChannel }, set: { vm.selectInputChannel($0) })) {
+                        Text("Auto").tag(nil as Int?)
+                        ForEach(0..<vm.resolvedInputChannelCount, id: \.self) { channel in
+                            Text("Ch \(channel + 1)").tag(Optional(channel))
+                        }
+                    }
+                    .controlSize(.small)
+                    .disabled(!idle)
                 }
                 inputLevelRow(theme: theme, idle: idle)
             }

@@ -627,7 +627,7 @@ struct StageBar: View {
             RecPill(isOn: vm.recordSession, live: vm.isRecordingLive, ink: theme.ink, locked: !idle) { vm.toggleRecording() }
                 .help(idle
                       ? (vm.recordSession ? "Armed — each jam is recorded to Documents/FretPositiveSessions (⌘R)" : "Not recording (⌘R)")
-                      : (vm.recordSession ? "Recording this jam to Documents/FretPositiveSessions" : "This jam is not being recorded"))
+                      : (vm.isRecordingLive ? "Recording this jam to Documents/FretPositiveSessions" : (vm.recordSession ? "Recording stopped due to an error" : "This jam is not being recorded")))
         }
         .frame(height: StageBar.height)
         .animation(.easeOut(duration: 0.18), value: idle)

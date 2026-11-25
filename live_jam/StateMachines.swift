@@ -14,9 +14,33 @@ struct StateTransitionRecord: Codable {
 
 // MARK: - Shared Groove Grid (Unifies Ear & Brain across Funk / Blues Shuffle / Neo-Soul)
 
+/// A beat length handed to any clock (the band grid, the stage's visual metronome): finite and inside the
+/// playable 30...300 BPM range, so nothing downstream can divide by zero or spin on a NaN phase.
+func sanitizedBeatSec(_ beatSec: Double) -> Double {
+    guard beatSec.isFinite else { return 0.5 }
+    return min(2.0, max(0.2, beatSec))
+}
+
+/// A guitar string sounds ONE pitch at a time. Given the string each note of a simultaneous cluster was placed
+/// on, returns which notes own their string: when several share one (an unplayable cluster — two pitches that
+/// only exist on the low E), the `preferred` note wins if it is among them, otherwise the last one listed.
+func singleOwnerPerString(strings: [Int], preferred: Int? = nil) -> [Bool] {
+    var ownerOfString: [Int: Int] = [:]
+    for (i, s) in strings.enumerated() { ownerOfString[s] = i }
+    if let p = preferred, strings.indices.contains(p) { ownerOfString[strings[p]] = p }
+    return strings.indices.map { ownerOfString[strings[$0]] == $0 }
+}
+
 struct GrooveGrid {
     let style: JamStyle
     let bpm: Double
+
+    /// Every slot time divides by the tempo: a zero, negative, absurd or non-finite BPM is clamped to a
+    /// playable 30...300 here, once, instead of becoming NaN / infinite bar lengths downstream.
+    init(style: JamStyle, bpm: Double) {
+        self.style = style
+        self.bpm = bpm.isFinite ? min(300.0, max(30.0, bpm)) : 120.0
+    }
 
     var beatSec: Double { 60.0 / bpm }
     var barSec: Double { beatSec * 4.0 }
@@ -223,11 +247,19 @@ struct PlayerActivityStep {
 
 struct PlayerActivityFSM {
     private(set) var state: PlayerActivityState = .silent(sinceSec: 0.0)
-    private var quietFrames: Int = 14
+    private var quietFrames: Int
     private var clearedRoleDuringThisSilence: Bool = true
-    private let silenceEnterFrames: Int = 14        // ~150 ms quiet -> silent
+    private let silenceEnterFrames: Int             // ~150 ms quiet -> silent (14 hops at 512 / 48 kHz)
     private let sustainHoldSec: Double = 0.42       // >420 ms active without new pick -> held sustain
     private let staleHistoryResetSec: Double = 0.45 // >450 ms silence clears old role votes!
+
+    /// The silence hysteresis is a duration, not a hop count: derive it from the caller's real hop length so
+    /// 44.1 / 88.2 / 192 kHz devices gate after the same ~150 ms as 48 kHz.
+    init(hopSec: Double = 512.0 / 48000.0) {
+        let frames = max(1, Int((0.150 / max(1e-4, hopSec)).rounded()))
+        silenceEnterFrames = frames
+        quietFrames = frames
+    }
 
     mutating func step(timeSec: Double, fastEnergy: Double, silenceThresh: Double, newOnset: Bool) -> PlayerActivityStep {
         if fastEnergy < silenceThresh {
@@ -339,6 +371,8 @@ struct MidiVoiceLedger {
     mutating func recordScheduled() { stats.scheduledCount += 1 }
     mutating func recordCanceled(count: Int) { stats.canceledCount += count }
     mutating func recordDroppedLate() { stats.droppedLateCount += 1 }
+    /// A one-shot that sounded without becoming a held voice (studio drum hits own their decay).
+    mutating func recordSounded() { stats.soundedCount += 1 }
 
     /// Returns true if an active note on the same track+pitch must be stopped before triggering `noteId`.
     mutating func beginSounding(track: String, pitch: UInt8, noteId: UInt64) -> Bool {
@@ -356,6 +390,11 @@ struct MidiVoiceLedger {
         active[track]?.removeValue(forKey: pitch)
         stats.releasedCount += 1
         return true
+    }
+
+    /// Pitches currently sounding on `track` (read-only: ownership is unchanged).
+    func activePitches(forTrack track: String) -> [UInt8] {
+        active[track].map { Array($0.keys) } ?? []
     }
 
     mutating func drainAllActive(forTrack track: String? = nil) -> [(track: String, pitch: UInt8)] {

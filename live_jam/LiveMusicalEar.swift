@@ -155,6 +155,10 @@ final class LiveMusicalEar {
     private var roleCount = 0
 
     private var currentBar = 0
+    /// The furthest one hop may move the bar clock: just past the longest gap the recording pads (30 s).
+    static let maxHopJumpSec = 32.0
+    /// Longer than any take (a WAV tops out near 12.4 h at 48 kHz): a stamp past this is not a time.
+    static let maxSessionSec = 86_400.0
     private var frameCount = 0, activeCount = 0, heldCount = 0, leadCount = 0, compCount = 0
     private var energySum = 0.0
     private var firstBarOnset = 0
@@ -190,9 +194,12 @@ final class LiveMusicalEar {
         self.silenceThresh = silenceThresh
         self.latencyOffsetSec = latencyOffsetSec
 
-        let scaleFactor = sampleRate > 64000.0 ? 2 : 1
+        // Keep the analysis window near 43 ms at every device rate: 44.1/48 kHz -> 1x, 88.2/96 kHz -> 2x,
+        // 176.4/192 kHz -> 4x (a 2x window at 192 kHz would halve the low-E resolution).
+        let scaleFactor = sampleRate > 128000.0 ? 4 : (sampleRate > 64000.0 ? 2 : 1)
         self.hopSize = 512 * scaleFactor
         self.winSize = 2048 * scaleFactor
+        self.activityFSM = PlayerActivityFSM(hopSec: Double(self.hopSize) / sampleRate)
         self.halfN = self.winSize / 2
         self.log2n = vDSP_Length(log2(Double(self.winSize)))
         let binHz = Float(sampleRate) / Float(self.winSize)
@@ -297,7 +304,15 @@ final class LiveMusicalEar {
         ringHead += h
         if ringHead == w { ringHead = 0 }
 
-        let t = max(0.0, rawTimeSec - latencyOffsetSec)
+        let stamp = rawTimeSec - latencyOffsetSec
+        // A corrupt hop cannot manufacture hours of empty bars or overflow a conversion to Int: a stamp that
+        // is not a session time at all holds the clock where it is. A finite jump is a capture gap — the
+        // writer pads one with up to `MonoRecordingWriter.maxGapSec` (30 s) of silence — so the clock follows
+        // it, at most `maxHopJumpSec` (or 17 bars, whichever is longer) per hop. Holding instead would wedge
+        // the ear on the pre-gap bar for the rest of the take, because every later stamp is past the limit too.
+        let barStart = Double(currentBar) * barSec
+        let t = stamp.isFinite && stamp < Self.maxSessionSec
+            ? min(max(0.0, stamp), barStart + max(17.0 * barSec, Self.maxHopJumpSec)) : barStart
         let barIdx = Int(floor(t / barSec))
         let barPos = t - Double(barIdx) * barSec
         let beatInBar = barPos / beatSec
