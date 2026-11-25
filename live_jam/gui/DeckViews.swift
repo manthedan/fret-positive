@@ -153,7 +153,9 @@ private struct PlayerStrip: View {
     /// The patch without the instrument's own name in front of it: `French Horns Legato` under
     /// `French Horns` reads `Legato`, so the subtitle never repeats (or crowds) the title.
     private var patch: String {
-        let source = player.source.replacingOccurrences(of: " (Logic EXS)", with: "")
+        var source = player.source.replacingOccurrences(of: " (Logic EXS)", with: "")
+        // `Studio Kit (Built-in Acoustic)` under `Drums` reads `Built-in Acoustic`: the strip is narrow.
+        if source.hasPrefix("Studio Kit ("), source.hasSuffix(")") { source = String(source.dropFirst(12).dropLast()) }
         for prefix in [player.name, String(player.name.dropLast())] where prefix.count >= 4 {
             if source.count > prefix.count + 1, source.lowercased().hasPrefix(prefix.lowercased() + " ") {
                 return String(source.dropFirst(prefix.count + 1))

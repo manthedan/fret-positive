@@ -140,7 +140,7 @@ struct StageTheme: Equatable {
         style: .funk,
         venue: "Electric Studio",
         shortName: "Funk",
-        blurb: "Tight SoCal kit, electric bass, Rhodes & horn stabs",
+        blurb: "Tight studio kit, electric bass, Rhodes & horn stabs",
         icon: "bolt.fill",
         baseTop: Color(red: 0.094, green: 0.050, blue: 0.128),
         baseBottom: Color(red: 0.036, green: 0.024, blue: 0.058),

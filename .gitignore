@@ -15,3 +15,4 @@ fixtures/_decoded/
 fixtures/drop_the_funk*.wav
 fixtures/funk_*.wav
 fixtures/acoustic_bench/
+dist/
