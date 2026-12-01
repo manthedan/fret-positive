@@ -48,4 +48,4 @@ The lint proves it on the binary. If a feature needs data in a callback, design 
 **Fix causes, in the core.** When a property test finds a bug, fix the function, not the test or the caller.
 Logic that both the CLI and the app need lives in `live_jam/*.swift`, where the self-tests can reach it.
 
-**Leave the tree clean.** Scratch files go in a temp dir, never in the repo. Do not commit unless asked.
+**Leave the tree clean; write plain commit messages.** Scratch files go in a temp dir, never in the repo. Commit verified checkpoints locally (push only when asked) using plain, external-facing messages—describe what changed for a reader, with no internal jargon, codenames, or agent names.
