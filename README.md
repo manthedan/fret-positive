@@ -14,10 +14,6 @@
   <a href="LICENSE"><img alt="MIT licence" src="https://img.shields.io/badge/licence-MIT-1e120e?labelColor=1e120e&color=3a2a20"></a>
 </p>
 
-<p align="center">
-  <img src="docs/media/demo.gif" width="760" alt="A lead line on the fretboard, then the player stops, the horns answer the lick, and the whole band comes back in">
-</p>
-
 Fret Positive is a native Mac app that listens to an acoustic guitar through the
 microphone and plays a backing band that follows it. Pick gently and the band stays
 out of the way. Strum and it digs in. Take a solo and it lifts behind you. Stop for a
